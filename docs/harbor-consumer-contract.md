@@ -70,6 +70,14 @@ to the whole subprocess. Each task gets a cleared, disjoint job directory;
 Harbor and Docker own container teardown and the in-container sandbox. The
 mechanical directory guarantees and their limits are in [docs/AGENTS.md](AGENTS.md).
 
+Host preflight and missing/ambiguous trial receipts still refuse the run because
+no task outcome exists. Once Harbor writes a trial `result.json`, a non-null
+`exception_info` is a completed failed attempt: Crucible records zero reward,
+counts the task in the denominator, and retains the typed exception in
+`evidence_json`. This prevents agent timeouts and other incomplete attempts from
+disappearing from capability metrics, even if Harbor also emitted a stale or
+partial verifier reward.
+
 The `HarborRunConfig` currently applies `agent`, optional `agent_import_path`, `model`, and
 `job_timeout_ms`. A declared `resource_envelope` is persisted for comparison
 caveats but is not translated into Harbor CPU or memory flags. Reasoning

@@ -1,0 +1,6 @@
+{
+  "schema_version": "crucible.environment.v1",
+  "id": "opencode-deepseek-v4-flash",
+  "description": "Pinned OpenCode 1.17.15 with the approved Olympus DeepSeek V4 Flash model through OpenRouter.",
+  "model": "openrouter/deepseek/deepseek-v4-flash"
+}

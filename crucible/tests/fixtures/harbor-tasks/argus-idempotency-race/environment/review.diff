@@ -1,0 +1,32 @@
+diff --git a/src/worker.py b/src/worker.py
+index 1122334..2233445 100644
+--- a/src/worker.py
++++ b/src/worker.py
+@@ -3,9 +3,10 @@ from typing import Callable
+ def process_next(store, handle: Callable):
+     """Process one queued item."""
+-    item = store.claim_next()
++    item = store.peek()
+     if item is None:
+         return False
+     handle(item)
++    store.delete(item.id)
+     return True
+
+diff --git a/src/logging.py b/src/logging.py
+index 3344556..4455667 100644
+--- a/src/logging.py
++++ b/src/logging.py
+@@ -1,2 +1,2 @@
+ def log_completion(item_id, logger):
+-    logger.info("queue item %s complete", item_id)
++    logger.info("completed queue item %s", item_id)
+
+diff --git a/tests/test_worker.py b/tests/test_worker.py
+index 5566778..6677889 100644
+--- a/tests/test_worker.py
++++ b/tests/test_worker.py
+@@ -1,2 +1,2 @@
+-def test_processes_one(store, handle):
++def test_processes_one_item(store, handle):
+     assert process_next(store, handle) is True

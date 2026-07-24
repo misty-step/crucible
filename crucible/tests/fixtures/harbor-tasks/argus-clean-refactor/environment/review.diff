@@ -1,0 +1,33 @@
+diff --git a/src/formatter.py b/src/formatter.py
+index 1234567..2345678 100644
+--- a/src/formatter.py
++++ b/src/formatter.py
+@@ -1,2 +1,10 @@
++def normalize_spaces(text):
++    return " ".join(text.split())
++
++
++def title_case(text):
++    return text.title()
++
++
+ def format_title(text):
+-    return " ".join(text.split()).title()
++    return title_case(normalize_spaces(text))
+
+diff --git a/tests/test_formatter.py b/tests/test_formatter.py
+index 3456789..456789a 100644
+--- a/tests/test_formatter.py
++++ b/tests/test_formatter.py
+@@ -1,2 +1,2 @@
+-def test_formats_title():
++def test_format_title_collapses_space_and_capitalizes():
+     assert format_title("  hello   world ") == "Hello World"
+
+diff --git a/README.txt b/README.txt
+index 56789ab..6789abc 100644
+--- a/README.txt
++++ b/README.txt
+@@ -1 +1 @@
+-The formatter normalizes and capitalizes titles.
++The formatter keeps title formatting in one public function.

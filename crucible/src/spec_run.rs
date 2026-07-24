@@ -981,8 +981,9 @@ struct HarborOutcome {
 
 /// Derive pass/fail and the primary reward from one Harbor trial `result.json`
 /// (pure function over already-parsed JSON, so this is testable without
-/// spawning `harbor` or Docker). A non-null `exception_info` refuses the run:
-/// an agent/environment failure is not a scored model failure. Otherwise the
+/// spawning `harbor` or Docker). A non-null `exception_info` is a completed
+/// failed attempt: it contributes zero reward instead of disappearing from
+/// the metric. The full typed exception remains in `evidence_json`.
 /// primary reward is `verifier_result.rewards["reward"]` — Harbor's own
 /// convention, also the shape this runner's fixtures declare — falling back
 /// to the sole entry when a task names its reward differently but declares
@@ -995,13 +996,15 @@ fn derive_harbor_outcome(
     result_json: &serde_json::Value,
     task_id: &str,
 ) -> anyhow::Result<HarborOutcome> {
-    if let Some(exception) = result_json
+    if result_json
         .get("exception_info")
-        .filter(|value| !value.is_null())
+        .is_some_and(|value| !value.is_null())
     {
-        anyhow::bail!(
-            "task {task_id:?}: Harbor reported an agent/environment exception, so no score is defensible: {exception}"
-        );
+        return Ok(HarborOutcome {
+            passed: false,
+            reward: 0.0,
+            reward_breakdown: serde_json::json!({ "exception": 0.0 }),
+        });
     }
     let rewards = result_json
         .get("verifier_result")
@@ -3802,14 +3805,18 @@ mod tests {
     }
 
     #[test]
-    fn derive_harbor_outcome_refuses_exception_instead_of_scoring_it() {
+    fn derive_harbor_outcome_counts_exception_as_a_failed_task() {
         let result_json = serde_json::json!({
-            "exception_info": {"exception_type": "TimeoutError", "exception_message": "agent timed out"},
+            "exception_info": {"exception_type": "AgentTimeoutError", "exception_message": "agent timed out"},
             "verifier_result": { "rewards": { "reward": 1.0 } }
         });
-        let error = derive_harbor_outcome(&result_json, "wedged-task").unwrap_err();
-        assert!(error.to_string().contains("no score is defensible"));
-        assert!(error.to_string().contains("wedged-task"));
+        let outcome = derive_harbor_outcome(&result_json, "timed-out-task").unwrap();
+        assert!(!outcome.passed);
+        assert_eq!(outcome.reward, 0.0);
+        assert_eq!(
+            outcome.reward_breakdown,
+            serde_json::json!({"exception": 0.0})
+        );
     }
 
     #[test]
