@@ -1,0 +1,52 @@
+{
+  "schema_version": "crucible.eval_spec.v1",
+  "id": "asclepius-capability-v0",
+  "task": "asclepius-review-driven-pr-repair",
+  "inputs": "Three frozen synthetic repositories with concise review findings and failing behavioral surfaces",
+  "outputs": "Narrow repairs that satisfy each repository's deterministic safety and lifecycle contract",
+  "graders": {
+    "graders": [
+      {
+        "id": "asclepius_repair_oracle",
+        "kind": "deterministic"
+      }
+    ]
+  },
+  "aggregation": "proportion",
+  "uncertainty": {
+    "method": "wilson",
+    "confidence": 0.95
+  },
+  "decision": "Does the Asclepius repair agent reliably apply narrow, review-grounded fixes across repository preparation, dead-letter retry policy, and filesystem cleanup without broadening adjacent behavior?",
+  "runner": {
+    "kind": "harbor_task",
+    "corpus": {
+      "source": "harbor_tasks",
+      "config": {
+        "agent": "opencode",
+        "agent_import_path": "crucible.harbor_agents.pinned_opencode:PinnedOpenCode",
+        "model": "openrouter/z-ai/glm-5.2",
+        "job_timeout_ms": 900000,
+        "resource_envelope": {
+          "cpu_millicores": 2000,
+          "memory_mb": 2048,
+          "headroom_percent": 50
+        }
+      },
+      "tasks": [
+        {
+          "task_id": "asclepius-repository-slug",
+          "task_dir": "../crucible/tests/fixtures/harbor-tasks/asclepius-repository-slug"
+        },
+        {
+          "task_id": "asclepius-dead-letter-stage",
+          "task_dir": "../crucible/tests/fixtures/harbor-tasks/asclepius-dead-letter-stage"
+        },
+        {
+          "task_id": "asclepius-workspace-symlink",
+          "task_dir": "../crucible/tests/fixtures/harbor-tasks/asclepius-workspace-symlink"
+        }
+      ]
+    }
+  }
+}

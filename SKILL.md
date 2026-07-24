@@ -440,6 +440,49 @@ cargo run -p crucible -- run evals/cerberus-review-quality-v0.json \
   --json
 ```
 
+Run the Olympus production-agent capability pilots through Harbor with
+`crucible.harbor_agents.pinned_opencode:PinnedOpenCode`. The adapter pins the
+same OpenCode 1.17.15 release used by Olympus Sprites, and every task image is
+digest-pinned. Each spec has three operator-like tasks with deterministic
+reward oracles; a three-task pilot is diagnostic and must not by itself
+authorize a routing change. Argus graders hold file, line, verdict, and defect
+mechanism fixed while accepting semantically equivalent category and
+description wording; they measure review capability, not one lexical template:
+
+```sh
+cargo run -p crucible -- run evals/vulcan-capability-v0.json \
+  --out runs/local/vulcan-capability \
+  --db runs/local/crucible-runs.sqlite \
+  --json
+
+cargo run -p crucible -- run evals/argus-capability-v0.json \
+  --out runs/local/argus-capability \
+  --db runs/local/crucible-runs.sqlite \
+  --json
+
+cargo run -p crucible -- run evals/asclepius-capability-v0.json \
+  --out runs/local/asclepius-capability \
+  --db runs/local/crucible-runs.sqlite \
+  --json
+```
+
+Vulcan and Argus can compare the production GLM configuration against their
+already-approved cheap and deep model configurations without changing task
+content:
+
+```sh
+cargo run -p crucible -- run evals/argus-capability-v0.json \
+  --env evals/environments/opencode-glm-5.2.json \
+  --env evals/environments/opencode-deepseek-v4-flash.json \
+  --env evals/environments/opencode-claude-sonnet-5.json \
+  --db runs/local/crucible-runs.sqlite \
+  --json
+```
+
+The first environment is the baseline. Treat the comparison as actionable only
+when its paired verdict and `resolution` clear the noise floor; never promote a
+model from raw reward count alone.
+
 `pass^k` (`k` = trials per task) only reports when every selected task shares
 the same trial count ≥ 2 — it Wilson-scores the fraction of tasks where *every*
 trial fully matched the adjudicated key (zero missed, zero false positives).

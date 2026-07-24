@@ -1,0 +1,6 @@
+{
+  "schema_version": "crucible.environment.v1",
+  "id": "opencode-glm-5.2",
+  "description": "Pinned OpenCode 1.17.15 with the production Olympus GLM 5.2 model through OpenRouter.",
+  "model": "openrouter/z-ai/glm-5.2"
+}

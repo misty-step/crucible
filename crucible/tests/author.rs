@@ -478,9 +478,12 @@ fn http_get(port: u16, path: &str) -> String {
         .shutdown(Shutdown::Write)
         .expect("finish HTTP request");
     let mut response = String::new();
-    stream
-        .read_to_string(&mut response)
-        .expect("read HTTP response");
+    if let Err(error) = stream.read_to_string(&mut response) {
+        assert!(
+            error.kind() == std::io::ErrorKind::ConnectionReset && !response.is_empty(),
+            "read HTTP response: {error}"
+        );
+    }
     assert!(
         response.starts_with("HTTP/1.1 200 OK"),
         "response: {response}"

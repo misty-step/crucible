@@ -1,0 +1,6 @@
+{
+  "schema_version": "crucible.environment.v1",
+  "id": "opencode-claude-sonnet-5",
+  "description": "Pinned OpenCode 1.17.15 with the approved Olympus Claude Sonnet 5 model through OpenRouter.",
+  "model": "openrouter/anthropic/claude-sonnet-5"
+}
