@@ -97,6 +97,9 @@ pub struct ExchangeInput {
 #[serde(rename_all = "snake_case")]
 pub enum NetworkAuthority {
     Deny,
+    /// Network access without host restrictions, with no credential authority.
+    /// This is explicit because a local transport cannot infer anonymous access.
+    Anonymous,
     Allowlist,
 }
 
@@ -334,6 +337,22 @@ impl RunnerExchangeRequest {
                     "authority.allowed_hosts",
                     "network=deny cannot declare allowed hosts",
                 ))
+            }
+            NetworkAuthority::Anonymous => {
+                if !self.authority.allowed_hosts.is_empty() {
+                    errors.push(ExchangeValidationError::new(
+                        "contradictory_authority",
+                        "authority.allowed_hosts",
+                        "network=anonymous cannot declare allowed hosts",
+                    ));
+                }
+                if !self.authority.credential_refs.is_empty() {
+                    errors.push(ExchangeValidationError::new(
+                        "contradictory_authority",
+                        "authority.credential_refs",
+                        "network=anonymous cannot declare credential authority",
+                    ));
+                }
             }
             NetworkAuthority::Allowlist if self.authority.allowed_hosts.is_empty() => {
                 errors.push(ExchangeValidationError::new(
@@ -630,6 +649,107 @@ impl RunnerExchangeResult {
             validate_nonempty(&mut errors, "error.message", &error.message);
         }
         finish(errors)
+    }
+}
+
+/// Adapt one Harbor trial receipt into the existing runner exchange result envelope.
+///
+/// Harbor remains responsible for provisioning and verifier semantics. This
+/// adapter only projects an already completed trial onto Crucible's exchange
+/// envelope; it does not claim that the live Harbor runner emits this result.
+pub fn harbor_task_result_to_exchange(
+    request: &RunnerExchangeRequest,
+    trial: &Value,
+    evidence: Vec<EvidenceReference>,
+    usage: Option<ExchangeUsage>,
+    provenance: ExchangeResultProvenance,
+) -> RunnerExchangeResult {
+    let mut adapter_payload = serde_json::json!({"harbor_trial": trial});
+    let reward = trial
+        .pointer("/verifier_result/rewards/reward")
+        .and_then(Value::as_f64)
+        .or_else(|| {
+            trial
+                .pointer("/verifier_result/rewards")
+                .and_then(Value::as_object)
+                .filter(|rewards| rewards.len() == 1)
+                .and_then(|rewards| rewards.values().next())
+                .and_then(Value::as_f64)
+        });
+    let task_name = trial.get("task_name").and_then(Value::as_str);
+    let (status, error) = if task_name != Some(request.task_id.as_str()) {
+        (
+            ExchangeStatus::MalformedOutput,
+            Some(ExchangeError {
+                code: "harbor_task_mismatch".to_string(),
+                message: "Harbor receipt task identity does not match the exchange request"
+                    .to_string(),
+                retryable: false,
+                detail: serde_json::json!({
+                    "expected_task_id": request.task_id,
+                    "receipt_task_name": task_name,
+                }),
+            }),
+        )
+    } else if let Some(exception) = trial.get("exception_info").filter(|value| !value.is_null()) {
+        (
+            ExchangeStatus::ExecutionError,
+            Some(ExchangeError {
+                code: "harbor_exception".to_string(),
+                message: "Harbor reported an agent or environment exception".to_string(),
+                retryable: true,
+                detail: exception.clone(),
+            }),
+        )
+    } else if reward.is_none() {
+        (
+            ExchangeStatus::MalformedOutput,
+            Some(ExchangeError {
+                code: "harbor_reward_missing".to_string(),
+                message: "Harbor trial has no unambiguous verifier reward".to_string(),
+                retryable: false,
+                detail: trial.get("verifier_result").cloned().unwrap_or(Value::Null),
+            }),
+        )
+    } else {
+        (ExchangeStatus::Success, None)
+    };
+    if let Some(reward) = reward {
+        adapter_payload["reward"] = serde_json::json!(reward);
+        adapter_payload["passed"] = serde_json::json!(reward >= 1.0);
+    }
+    let output = if status == ExchangeStatus::Success {
+        evidence.iter().find(|item| item.kind == "final_state").or_else(|| evidence.first()).map(|primary| ExchangeOutput { summary: "Harbor trial completed".to_string(), primary_artifact: primary.path.clone(), metadata: serde_json::json!({"reward": reward, "task_name": trial.get("task_name")}) })
+    } else {
+        None
+    };
+    let (status, error) = if status == ExchangeStatus::Success && output.is_none() {
+        (
+            ExchangeStatus::MalformedOutput,
+            Some(ExchangeError {
+                code: "missing_final_state".to_string(),
+                message: "Harbor success requires at least one referenced evidence artifact"
+                    .to_string(),
+                retryable: false,
+                detail: Value::Null,
+            }),
+        )
+    } else {
+        (status, error)
+    };
+    RunnerExchangeResult {
+        schema_version: RUNNER_EXCHANGE_RESULT_SCHEMA.to_string(),
+        exchange_id: request.exchange_id.clone(),
+        adapter: request.adapter.clone(),
+        candidate: request.candidate.clone(),
+        status,
+        output,
+        evidence,
+        usage,
+        error,
+        provenance,
+        adapter_payload,
+        extra: BTreeMap::new(),
     }
 }
 

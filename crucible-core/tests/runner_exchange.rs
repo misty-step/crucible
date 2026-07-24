@@ -258,6 +258,28 @@ fn credential_values_and_url_shaped_hosts_are_not_authority_references() {
 }
 
 #[test]
+fn anonymous_network_authority_cannot_carry_hosts_or_credentials() {
+    let mut valid = harbor_request();
+    valid.authority.network = crucible_core::NetworkAuthority::Anonymous;
+    valid.authority.allowed_hosts.clear();
+    valid.authority.credential_refs.clear();
+    valid.validate().expect("explicit anonymous authority");
+
+    let mut contradictory = valid;
+    contradictory.authority.allowed_hosts = vec!["api.example.test".into()];
+    contradictory.authority.credential_refs = vec!["ref:broker/token".into()];
+    let errors = contradictory
+        .validate()
+        .expect_err("anonymous authority cannot smuggle network or credential scope");
+    assert!(errors.iter().any(|error| {
+        error.code == "contradictory_authority" && error.field == "authority.allowed_hosts"
+    }));
+    assert!(errors.iter().any(|error| {
+        error.code == "contradictory_authority" && error.field == "authority.credential_refs"
+    }));
+}
+
+#[test]
 fn success_honors_cost_and_response_model_trust_requirements() {
     let request = harbor_request();
     let mut result = harbor_result();
@@ -270,4 +292,79 @@ fn success_honors_cost_and_response_model_trust_requirements() {
     assert!(errors
         .iter()
         .any(|error| error.field == "provenance.response_model"));
+}
+
+#[test]
+fn harbor_trial_receipt_projects_onto_existing_exchange() {
+    let request = harbor_request();
+    let trial = serde_json::json!({
+        "task_name": "build-publication-assistant",
+        "verifier_result": {"rewards": {"reward": 1.0}},
+        "exception_info": null
+    });
+    let mut evidence = vec![crucible_core::EvidenceReference {
+        kind: "final_state".to_string(),
+        path: "artifacts/final-state.tar.zst".to_string(),
+        sha256: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string(),
+        media_type: "application/zstd".to_string(),
+    }];
+    evidence.push(crucible_core::EvidenceReference {
+        kind: "transcript".to_string(),
+        path: "artifacts/transcript.jsonl".to_string(),
+        sha256: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".to_string(),
+        media_type: "application/x-ndjson".to_string(),
+    });
+    let result = crucible_core::harbor_task_result_to_exchange(
+        &request,
+        &trial,
+        evidence,
+        Some(crucible_core::ExchangeUsage {
+            input_tokens: None,
+            output_tokens: None,
+            cache_tokens: None,
+            cost_usd: Some(0.0),
+            latency_ms: 10,
+        }),
+        crucible_core::ExchangeResultProvenance {
+            response_model: Some("gpt-5.6-sol-2026-07-01".to_string()),
+            started_at: "2026-07-13T20:38:12Z".to_string(),
+            finished_at: "2026-07-13T20:38:44Z".to_string(),
+        },
+    );
+    result
+        .validate_against(&request)
+        .expect("adapter result conforms");
+    assert_eq!(result.status, crucible_core::ExchangeStatus::Success);
+    assert_eq!(
+        result.output.expect("output").primary_artifact,
+        "artifacts/final-state.tar.zst"
+    );
+    assert_eq!(result.adapter_payload["passed"], true);
+}
+
+#[test]
+fn harbor_trial_receipt_refuses_a_different_task_identity() {
+    let request = harbor_request();
+    let trial = serde_json::json!({
+        "task_name": "different-task",
+        "verifier_result": {"rewards": {"reward": 1.0}},
+        "exception_info": null
+    });
+    let result = crucible_core::harbor_task_result_to_exchange(
+        &request,
+        &trial,
+        Vec::new(),
+        None,
+        crucible_core::ExchangeResultProvenance {
+            response_model: None,
+            started_at: "2026-07-13T20:38:12Z".to_string(),
+            finished_at: "2026-07-13T20:38:44Z".to_string(),
+        },
+    );
+
+    assert_eq!(
+        result.status,
+        crucible_core::ExchangeStatus::MalformedOutput
+    );
+    assert_eq!(result.error.expect("error").code, "harbor_task_mismatch");
 }

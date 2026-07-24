@@ -6,7 +6,7 @@
 //! handed off with receipt bundles. New runner families should earn their own
 //! explicit branch in the spec schema and here.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::BufRead;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -27,7 +27,7 @@ use crucible_core::{
 use serde::{Deserialize, Serialize};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
-use crate::eval_run::{EvalReport, RunReport, Score, RUN_REPORT_SCHEMA};
+use crate::eval_run::{EvalReport, PassAtKScore, RunReport, Score, RUN_REPORT_SCHEMA};
 use crate::wilson_score;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -331,6 +331,7 @@ fn run_key_recall_daedalus(
             candidate_kind: trial.candidate_kind,
             arena_id: trial.arena_id,
             arena_version: trial.arena_version,
+            composition_hash: trial.composition_hash,
             key: key_path.display().to_string(),
             findings: candidate_rows.len(),
             dropped_invalid: 0,
@@ -379,8 +380,10 @@ fn run_key_recall_daedalus(
         }
     }
 
+    let execution_identity = validate_execution_identity(&task_results)?;
     let score = wilson_score("pr_review_key_recall", total_matched, total_expected);
-    let pass_k = compute_pass_k(&task_results);
+    let pass_k = compute_pass_k(&task_results)?;
+    let pass_at_k = compute_pass_at_k(&task_results)?;
     let evidence_path = out.join("task-results.json");
     write_json(
         &evidence_path,
@@ -389,16 +392,19 @@ fn run_key_recall_daedalus(
             spec_id: spec_id(spec, spec_path),
             spec: spec_path.display().to_string(),
             runner: runner.kind,
-            corpus: CorpusEvidence::DaedalusTrials {
+            corpus: CorpusEvidence::DaedalusTrials(Box::new(DaedalusTrialsEvidence {
                 arena_dir: arena_dir.display().to_string(),
                 trials_jsonl: trials_jsonl.display().to_string(),
                 declared_arena_dir: arena_dir_resolution.declared,
                 declared_trials_jsonl: trials_jsonl_resolution.declared,
                 arena_dir_alias: arena_dir_resolution.alias.map(str::to_string),
                 trials_jsonl_alias: trials_jsonl_resolution.alias.map(str::to_string),
-                candidate_id: candidate_id.to_string(),
+                arena_id: execution_identity.arena_id.to_string(),
+                arena_version: execution_identity.arena_version.to_string(),
+                composition_hash: execution_identity.composition_hash.to_string(),
+                candidate_id: execution_identity.candidate_id.to_string(),
                 selected_tasks: tasks.to_vec(),
-            },
+            })),
             score: &score,
             totals: Totals {
                 trials: selected_trial_count,
@@ -409,6 +415,7 @@ fn run_key_recall_daedalus(
             },
             tasks: &task_results,
             pass_k: pass_k.as_ref(),
+            pass_at_k: pass_at_k.as_ref(),
         },
     )?;
 
@@ -440,6 +447,7 @@ fn run_key_recall_daedalus(
         id: spec_id(spec, spec_path),
         title: eval_report_title(spec, "Declared eval spec"),
         score,
+        pass_at_k,
         artifacts: vec![
             spec_path.display().to_string(),
             evidence_path.display().to_string(),
@@ -511,6 +519,7 @@ fn run_key_recall_cerberus_receipts(
             candidate_kind: Some("cerberus".to_string()),
             arena_id: None,
             arena_version: None,
+            composition_hash: None,
             key: expected_path.display().to_string(),
             findings: candidate_rows.len(),
             dropped_invalid,
@@ -558,6 +567,7 @@ fn run_key_recall_cerberus_receipts(
                 disputed: total_disputed,
                 recoverable_misses: total_recoverable,
             },
+            pass_at_k: None,
             tasks: &task_results,
             // Cerberus receipt bundles are one artifact per task, not repeated
             // trials — there is no k to measure consistency over here.
@@ -569,6 +579,7 @@ fn run_key_recall_cerberus_receipts(
         id: spec_id(spec, spec_path),
         title: eval_report_title(spec, "Declared eval spec"),
         score,
+        pass_at_k: None,
         artifacts: vec![spec_path.display().to_string(), evidence_path.display().to_string()],
         notes: vec![
             "Executed from a declared Crucible EvalSpec runner, not a built-in receipt.".to_string(),
@@ -665,6 +676,7 @@ fn run_harbor_task(
         id: spec_id(spec, spec_path),
         title: eval_report_title(spec, "Harbor task benchmark"),
         score,
+        pass_at_k: None,
         artifacts: vec![spec_path.display().to_string(), evidence_path.display().to_string()],
         notes: vec![
             "Executed from a Crucible-authored harbor_task runner, shelling out to the `harbor` CLI per task (backlog/Powder crucible-034).".to_string(),
@@ -1291,6 +1303,7 @@ fn run_prompt_benchmark_with_client(
         id: spec_id(spec, spec_path),
         title: eval_report_title(spec, "Prompt benchmark"),
         score,
+        pass_at_k: None,
         artifacts: vec![spec_path.display().to_string(), evidence_path.display().to_string()],
         notes: vec![
             "Executed from a Crucible-authored prompt benchmark runner with a live model boundary, not Threshold."
@@ -1944,6 +1957,7 @@ fn run_agentic_judge_with_client(
         id: spec_id(spec, spec_path),
         title: eval_report_title(spec, "Agentic judge"),
         score,
+        pass_at_k: None,
         artifacts: vec![
             spec_path.display().to_string(),
             evidence_path.display().to_string(),
@@ -2115,49 +2129,137 @@ fn build_calibration_record(input: BuildCalibrationInput<'_>) -> Option<Calibrat
     })
 }
 
-/// Compute pass^k task consistency (backlog 015) over a batch of graded
-/// trials: group by `task_id`, require every task to share the same trial
-/// count `k ≥ 2` (otherwise there is no single `k` to report — returns
-/// `None`), and Wilson-score the fraction of tasks where *every* trial fully
-/// matched the key (zero missed, zero false positives).
-fn compute_pass_k(task_results: &[TaskResult]) -> Option<PassKScore> {
-    let mut by_task: std::collections::BTreeMap<&str, Vec<&TaskResult>> =
-        std::collections::BTreeMap::new();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExecutionIdentity<'a> {
+    arena_id: &'a str,
+    arena_version: &'a str,
+    composition_hash: &'a str,
+    candidate_id: &'a str,
+}
+
+fn required_identity_component<'a>(
+    value: &'a Option<String>,
+    field: &str,
+) -> anyhow::Result<&'a str> {
+    let value = value
+        .as_deref()
+        .with_context(|| format!("scored trial is missing required {field}"))?;
+    if value.trim().is_empty() {
+        anyhow::bail!("scored trial has empty required {field}");
+    }
+    Ok(value)
+}
+
+fn validate_execution_identity(
+    task_results: &[TaskResult],
+) -> anyhow::Result<ExecutionIdentity<'_>> {
+    let mut expected: Option<ExecutionIdentity<'_>> = None;
+    for result in task_results {
+        if result.candidate_id.trim().is_empty() {
+            anyhow::bail!("scored trial has empty required candidate_id");
+        }
+        let identity = ExecutionIdentity {
+            arena_id: required_identity_component(&result.arena_id, "arena_id")?,
+            arena_version: required_identity_component(&result.arena_version, "arena_version")?,
+            composition_hash: required_identity_component(
+                &result.composition_hash,
+                "composition_hash",
+            )?,
+            candidate_id: &result.candidate_id,
+        };
+        if let Some(expected) = expected {
+            if identity.arena_id != expected.arena_id {
+                anyhow::bail!("scored trials have mixed arena_id identities");
+            }
+            if identity.arena_version != expected.arena_version {
+                anyhow::bail!("scored trials have mixed arena_version identities");
+            }
+            if identity.composition_hash != expected.composition_hash {
+                anyhow::bail!("scored trials have mixed composition_hash identities");
+            }
+            if identity.candidate_id != expected.candidate_id {
+                anyhow::bail!("scored trials have mixed candidate_id identities");
+            }
+        } else {
+            expected = Some(identity);
+        }
+    }
+    expected.context("cannot score an empty trial selection")
+}
+
+type TrialGroups<'a> = BTreeMap<&'a str, Vec<&'a TaskResult>>;
+type ValidatedTrialGroups<'a> = Option<(u64, TrialGroups<'a>)>;
+
+fn validated_trial_groups(task_results: &[TaskResult]) -> anyhow::Result<ValidatedTrialGroups<'_>> {
+    validate_execution_identity(task_results)?;
+    let mut by_task: BTreeMap<&str, Vec<&TaskResult>> = BTreeMap::new();
     for result in task_results {
         by_task
             .entry(result.task_id.as_str())
             .or_default()
             .push(result);
     }
-
-    let mut k: Option<u64> = None;
+    let mut expected_trial_ids: Option<BTreeSet<u64>> = None;
     for trials in by_task.values() {
-        let n = trials.len() as u64;
-        match k {
-            None => k = Some(n),
-            Some(existing) if existing != n => return None,
+        let Some(trial_ids) = trials
+            .iter()
+            .map(|trial| trial.trial)
+            .collect::<Option<BTreeSet<_>>>()
+        else {
+            return Ok(None);
+        };
+        if trial_ids.len() != trials.len() {
+            return Ok(None);
+        }
+        match &expected_trial_ids {
+            None => expected_trial_ids = Some(trial_ids),
+            Some(expected) if expected != &trial_ids => return Ok(None),
             _ => {}
         }
     }
-    let k = k?;
-    if k < 2 {
-        return None;
-    }
+    let Some(k) = expected_trial_ids.map(|trial_ids| trial_ids.len() as u64) else {
+        return Ok(None);
+    };
+    Ok((k >= 2).then_some((k, by_task)))
+}
 
+fn trial_fully_passed(trial: &TaskResult) -> bool {
+    trial.error.is_none()
+        && trial.scorer_error.is_none()
+        && trial.dropped_invalid == 0
+        && trial.missed == 0
+        && trial.false_positives == 0
+}
+
+/// Compute pass^k task consistency over repeated, identity-checked trials.
+fn compute_pass_k(task_results: &[TaskResult]) -> anyhow::Result<Option<PassKScore>> {
+    let Some((k, by_task)) = validated_trial_groups(task_results)? else {
+        return Ok(None);
+    };
     let n_tasks = by_task.len() as u64;
     let n_tasks_all_passed = by_task
         .values()
-        .filter(|trials| {
-            trials
-                .iter()
-                .all(|t| t.missed == 0 && t.false_positives == 0)
-        })
+        .filter(|trials| trials.iter().all(|trial| trial_fully_passed(trial)))
         .count() as u64;
-
-    Some(PassKScore {
+    Ok(Some(PassKScore {
         k,
         score: wilson_score("pass_k_task_consistency", n_tasks_all_passed, n_tasks),
-    })
+    }))
+}
+
+/// Compute empirical pass@k over repeated, identity-checked trials.
+fn compute_pass_at_k(task_results: &[TaskResult]) -> anyhow::Result<Option<PassAtKScore>> {
+    let Some((k, by_task)) = validated_trial_groups(task_results)? else {
+        return Ok(None);
+    };
+    let successes = by_task
+        .values()
+        .filter(|trials| trials.iter().any(|trial| trial_fully_passed(trial)))
+        .count() as u64;
+    Ok(Some(PassAtKScore {
+        k,
+        score: wilson_score("pass_at_k", successes, by_task.len() as u64),
+    }))
 }
 
 fn grade_key_recall_task(findings: &[KeyFinding], expected: &ExpectedKey) -> KeyRecallTaskScore {
@@ -2910,6 +3012,8 @@ struct DaedalusTrial {
     arena_id: Option<String>,
     #[serde(default)]
     arena_version: Option<String>,
+    #[serde(default)]
+    composition_hash: Option<String>,
     task_id: String,
     #[serde(default)]
     trial: Option<u64>,
@@ -2974,6 +3078,9 @@ struct SpecRunEvidence<'a> {
     /// has no single `k` to report a consistency rate for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pass_k: Option<&'a PassKScore>,
+    /// Empirical pass@k: at least one successful trial per task.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pass_at_k: Option<&'a PassAtKScore>,
 }
 
 /// pass^k over one run's tasks: `k` repeated trials per task, scored as
@@ -2990,20 +3097,26 @@ struct PassKScore {
 }
 
 #[derive(Debug, Serialize)]
+struct DaedalusTrialsEvidence {
+    arena_dir: String,
+    trials_jsonl: String,
+    declared_arena_dir: String,
+    declared_trials_jsonl: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arena_dir_alias: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trials_jsonl_alias: Option<String>,
+    arena_id: String,
+    arena_version: String,
+    composition_hash: String,
+    candidate_id: String,
+    selected_tasks: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
 #[serde(tag = "source", rename_all = "snake_case")]
 enum CorpusEvidence {
-    DaedalusTrials {
-        arena_dir: String,
-        trials_jsonl: String,
-        declared_arena_dir: String,
-        declared_trials_jsonl: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        arena_dir_alias: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        trials_jsonl_alias: Option<String>,
-        candidate_id: String,
-        selected_tasks: Vec<String>,
-    },
+    DaedalusTrials(Box<DaedalusTrialsEvidence>),
     CerberusReceiptBundles {
         candidate_id: String,
         tasks: Vec<CerberusReceiptEvidence>,
@@ -3261,6 +3374,7 @@ struct TaskResult {
     candidate_kind: Option<String>,
     arena_id: Option<String>,
     arena_version: Option<String>,
+    composition_hash: Option<String>,
     key: String,
     findings: usize,
     #[serde(skip_serializing_if = "is_zero_usize")]
@@ -6109,8 +6223,9 @@ mod tests {
             trial: Some(1),
             candidate_id: "incumbent".to_string(),
             candidate_kind: None,
-            arena_id: None,
-            arena_version: None,
+            arena_id: Some("review-arena".to_string()),
+            arena_version: Some("v1".to_string()),
+            composition_hash: Some("sha256:composition".to_string()),
             key: String::new(),
             findings: 0,
             dropped_invalid: 0,
@@ -6143,11 +6258,17 @@ mod tests {
         // task "b" has one trial with a missed defect. pass^5 = 1/2.
         let mut results = Vec::new();
         for trial in 0..5 {
-            results.push(task_result("a", 0, 0));
+            let mut a = task_result("a", 0, 0);
+            a.trial = Some(trial);
+            results.push(a);
             let miss = if trial == 2 { 1 } else { 0 };
-            results.push(task_result("b", miss, 0));
+            let mut b = task_result("b", miss, 0);
+            b.trial = Some(trial);
+            results.push(b);
         }
-        let pass_k = compute_pass_k(&results).expect("uniform k=5 reports pass^k");
+        let pass_k = compute_pass_k(&results)
+            .expect("identity validation succeeds")
+            .expect("uniform k=5 reports pass^k");
         assert_eq!(pass_k.k, 5);
         assert_eq!(pass_k.score.successes, 1);
         assert_eq!(pass_k.score.n, 2);
@@ -6157,12 +6278,15 @@ mod tests {
     #[test]
     fn pass_k_counts_a_false_positive_trial_as_not_passed() {
         let mut results = Vec::new();
-        for _ in 0..3 {
-            results.push(task_result("a", 0, 0));
+        for trial in 0..5 {
+            let false_positives = u64::from(trial == 4);
+            let mut result = task_result("a", 0, false_positives);
+            result.trial = Some(trial);
+            results.push(result);
         }
-        results.push(task_result("a", 0, 0));
-        results.push(task_result("a", 0, 1)); // one trial has a false positive
-        let pass_k = compute_pass_k(&results).expect("uniform k=5 reports pass^k");
+        let pass_k = compute_pass_k(&results)
+            .expect("identity validation succeeds")
+            .expect("uniform k=5 reports pass^k");
         assert_eq!(
             pass_k.score.successes, 0,
             "one FP trial fails the whole task"
@@ -6171,14 +6295,100 @@ mod tests {
     }
 
     #[test]
-    fn pass_k_is_none_for_uneven_trial_counts() {
-        let results = vec![
-            task_result("a", 0, 0),
-            task_result("a", 0, 0),
-            task_result("b", 0, 0),
-        ];
+    fn pass_k_refuses_duplicate_or_mismatched_trial_identities() {
+        let mut duplicate_a = task_result("a", 0, 0);
+        duplicate_a.trial = Some(1);
+        let mut duplicate_b = task_result("a", 0, 0);
+        duplicate_b.trial = Some(1);
+        assert!(compute_pass_k(&[duplicate_a, duplicate_b])
+            .expect("execution identity is valid")
+            .is_none());
+
+        let mut a0 = task_result("a", 0, 0);
+        a0.trial = Some(0);
+        let mut a1 = task_result("a", 0, 0);
+        a1.trial = Some(1);
+        let mut b1 = task_result("b", 0, 0);
+        b1.trial = Some(1);
+        let mut b2 = task_result("b", 0, 0);
+        b2.trial = Some(2);
+        assert!(compute_pass_k(&[a0, a1, b1, b2])
+            .expect("execution identity is valid")
+            .is_none());
+    }
+
+    #[test]
+    fn pass_k_refuses_mixed_arena_versions() {
+        let mut first = task_result("a", 0, 0);
+        first.trial = Some(0);
+        let mut second = task_result("a", 0, 0);
+        second.trial = Some(1);
+        second.arena_version = Some("v2".to_string());
+
+        let error = compute_pass_k(&[first, second]).expect_err("mixed arena versions refused");
         assert!(
-            compute_pass_k(&results).is_none(),
+            error.to_string().contains("mixed arena_version"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn pass_k_refuses_mixed_or_missing_composition_hashes() {
+        let mut first = task_result("a", 0, 0);
+        first.trial = Some(0);
+        let mut mixed = task_result("a", 0, 0);
+        mixed.trial = Some(1);
+        mixed.composition_hash = Some("sha256:other".to_string());
+        let error = compute_pass_k(&[first, mixed]).expect_err("mixed compositions refused");
+        assert!(
+            error.to_string().contains("mixed composition_hash"),
+            "{error:#}"
+        );
+
+        let mut first = task_result("a", 0, 0);
+        first.trial = Some(0);
+        let mut missing = task_result("a", 0, 0);
+        missing.trial = Some(1);
+        missing.composition_hash = None;
+        let error = compute_pass_k(&[first, missing]).expect_err("missing composition refused");
+        assert!(
+            error
+                .to_string()
+                .contains("missing required composition_hash"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn pass_k_counts_error_and_dropped_finding_trials_as_failures() {
+        let mut error = task_result("a", 0, 0);
+        error.trial = Some(0);
+        error.error = Some("runner failed".to_string());
+        let mut dropped = task_result("a", 0, 0);
+        dropped.trial = Some(1);
+        dropped.dropped_invalid = 1;
+
+        let score = compute_pass_k(&[error, dropped])
+            .expect("identity validation succeeds")
+            .expect("two distinct trials");
+
+        assert_eq!(score.score.successes, 0);
+        assert_eq!(score.score.n, 1);
+    }
+
+    #[test]
+    fn pass_k_is_none_for_uneven_trial_counts() {
+        let mut a0 = task_result("a", 0, 0);
+        a0.trial = Some(0);
+        let mut a1 = task_result("a", 0, 0);
+        a1.trial = Some(1);
+        let mut b0 = task_result("b", 0, 0);
+        b0.trial = Some(0);
+        let results = vec![a0, a1, b0];
+        assert!(
+            compute_pass_k(&results)
+                .expect("identity validation succeeds")
+                .is_none(),
             "task a has 2 trials, task b has 1 — no single k to report"
         );
     }
@@ -6187,8 +6397,67 @@ mod tests {
     fn pass_k_is_none_for_a_single_trial_per_task() {
         let results = vec![task_result("a", 0, 0), task_result("b", 0, 0)];
         assert!(
-            compute_pass_k(&results).is_none(),
+            compute_pass_k(&results)
+                .expect("identity validation succeeds")
+                .is_none(),
             "k=1 has no repetition to measure consistency over"
         );
+    }
+
+    #[test]
+    fn pass_at_k_counts_any_successful_trial_per_task() {
+        let mut results = Vec::new();
+        for trial in 0..3 {
+            let mut a = task_result("a", if trial == 1 { 1 } else { 0 }, 0);
+            let mut b = task_result("b", 1, 0);
+            a.trial = Some(trial);
+            b.trial = Some(trial);
+            results.push(a);
+            results.push(b);
+        }
+        let score = compute_pass_at_k(&results)
+            .expect("identity validation succeeds")
+            .expect("uniform repeated tasks report pass@k");
+        assert_eq!(score.k, 3);
+        assert_eq!(score.score.successes, 1);
+        assert_eq!(score.score.n, 2);
+        assert_eq!(score.score.metric, "pass_at_k");
+    }
+    #[test]
+    fn pass_at_k_does_not_count_error_trials_as_passes() {
+        let mut error_trial = task_result("error", 0, 0);
+        error_trial.trial = Some(0);
+        error_trial.error = Some("runner failed".to_string());
+        let mut scorer_error_trial = task_result("scorer", 0, 0);
+        scorer_error_trial.trial = Some(0);
+        scorer_error_trial.scorer_error = Some("scorer failed".to_string());
+        let mut clean_trial = task_result("clean", 0, 0);
+        clean_trial.trial = Some(0);
+        let results = vec![error_trial, scorer_error_trial, clean_trial];
+        let score = compute_pass_at_k(&results).expect("identity validation succeeds");
+        assert!(
+            score.is_none(),
+            "single trials cannot report pass@k even when rows look clean"
+        );
+    }
+
+    #[test]
+    fn pass_at_k_error_trials_do_not_create_a_success() {
+        let mut results = Vec::new();
+        for trial in 0..2 {
+            let mut failed = task_result("failed", 0, 0);
+            failed.trial = Some(trial);
+            failed.error = Some("runner failed".to_string());
+            let mut scorer = task_result("scorer", 0, 0);
+            scorer.trial = Some(trial);
+            scorer.scorer_error = Some("scorer failed".to_string());
+            results.push(failed);
+            results.push(scorer);
+        }
+        let score = compute_pass_at_k(&results)
+            .expect("identity validation succeeds")
+            .expect("uniform trials report pass@k");
+        assert_eq!(score.score.successes, 0);
+        assert_eq!(score.score.n, 2);
     }
 }

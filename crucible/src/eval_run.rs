@@ -117,6 +117,7 @@ fn run_code_review_floor(out: &Path) -> anyhow::Result<EvalReport> {
         id: RunEval::CodeReviewDeterministicFloor.id().to_string(),
         title: "Code-review deterministic floor".to_string(),
         score,
+        pass_at_k: None,
         artifacts: vec![evidence_path.display().to_string()],
         notes: vec![
             "Grades the real Cerberus fixture against a Daedalus tests/expected.json scorer key."
@@ -154,6 +155,7 @@ fn run_recoverable_queue(out: &Path) -> anyhow::Result<EvalReport> {
         id: RunEval::RecoverableAdjudicationQueue.id().to_string(),
         title: "Recoverable adjudication queue".to_string(),
         score,
+        pass_at_k: None,
         artifacts: vec![
             queue_path.display().to_string(),
             panel.html_path.display().to_string(),
@@ -238,6 +240,7 @@ fn run_harbor_export(out: &Path) -> anyhow::Result<EvalReport> {
         id: RunEval::HarborExportAcceptance.id().to_string(),
         title: "Harbor export acceptance".to_string(),
         score,
+        pass_at_k: None,
         artifacts: vec![
             adjudications_path.display().to_string(),
             expected_path.display().to_string(),
@@ -284,8 +287,19 @@ pub struct EvalReport {
     pub id: String,
     pub title: String,
     pub score: Score,
+    /// Empirical probability that at least one of the repeated trials passed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass_at_k: Option<PassAtKScore>,
     pub artifacts: Vec<String>,
     pub notes: Vec<String>,
+}
+
+/// One repeated-trial pass@k estimate. Wilson scoring stays identical to the
+/// existing task-level score; tasks, not correlated trials, are the denominator.
+#[derive(Debug, Clone, Serialize)]
+pub struct PassAtKScore {
+    pub k: u64,
+    pub score: Score,
 }
 
 /// Defensible binary score with a Wilson interval.

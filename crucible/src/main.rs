@@ -76,6 +76,9 @@
 //!   printed report as skipped, with why (an unsupported assertion type, more
 //!   than one assertion, an unresolved `$ref`/`{{var}}`, ...) — never
 //!   silently dropped. See [`crucible_core::import`] for the projection.
+//! - `crucible runner-exchange execute --root <DIR> --json` reads one
+//!   `crucible.runner_exchange_request.v1` from stdin, runs the declared
+//!   executable under its isolated workspace policy, and emits one result.
 //! - `crucible doctor [--json]` (crucible-911) is the push-button,
 //!   verified-live onboarding check: it proves the CLI runs, the MCP server
 //!   initializes and lists tools, `crucible serve` binds a port and answers
@@ -139,6 +142,7 @@ mod run_fanout;
 mod run_matrix;
 mod run_prompt_variants;
 mod run_store;
+mod runner_exchange;
 mod serve;
 mod spec_run;
 mod spec_save;
@@ -348,6 +352,11 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         db: Option<PathBuf>,
     },
+    /// Execute one bounded runner-exchange process from one request on stdin.
+    RunnerExchange {
+        #[command(subcommand)]
+        command: RunnerExchangeCommand,
+    },
     /// Query Crucible's SQLite run ledger.
     Runs {
         #[command(subcommand)]
@@ -442,6 +451,26 @@ enum Command {
         /// Output directory for the emitted packet JSON file.
         #[arg(long, value_name = "DIR")]
         out: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RunnerExchangeCommand {
+    /// Read one request envelope from stdin and emit one result envelope.
+    Execute {
+        /// Exchange root. All request paths are resolved relative to this directory.
+        #[arg(long, value_name = "DIR", default_value = ".")]
+        root: PathBuf,
+        /// Optional executable override. Normally adapter_payload owns executable+args.
+        #[arg(long, value_name = "PATH")]
+        executable: Option<PathBuf>,
+        /// Keep stdout as the JSON result protocol. This flag is explicit for scripts.
+        #[arg(long)]
+        json: bool,
+        /// SQLite run ledger path. Defaults to CRUCIBLE_DB when set and
+        /// non-empty, else the local gitignored run store.
+        #[arg(long, value_name = "PATH")]
+        db: Option<PathBuf>,
     },
 }
 
@@ -614,6 +643,29 @@ fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(err) => err.exit(),
     };
+    // Runner-exchange authority applies to the complete CLI process. Dispatch
+    // it before telemetry setup so `network: deny` cannot leak a check-in or
+    // error report through Crucible's own ambient Canary configuration.
+    if let Command::RunnerExchange { command } = &cli.command {
+        let result = match command {
+            RunnerExchangeCommand::Execute {
+                root,
+                executable,
+                db,
+                ..
+            } => {
+                let db = db.clone().unwrap_or_else(run_store::default_db_path);
+                runner_exchange::execute_stdio_with(
+                    root,
+                    executable.as_deref(),
+                    |request, result| {
+                        run_store::persist_runner_exchange(&db, request, result).map(|_| ())
+                    },
+                )
+            }
+        };
+        return exit_without_canary(result);
+    }
     // Install the panic hook and tracing→Canary layer before anything else
     // runs, so a panic or `tracing::error!` anywhere below — including deep
     // inside `serve`/`mcp`'s standing-service loops — is captured. The fmt
@@ -697,6 +749,7 @@ fn main() -> ExitCode {
             alpha,
             &db.unwrap_or_else(run_store::default_db_path),
         ),
+        Command::RunnerExchange { .. } => unreachable!("runner-exchange dispatched before Canary"),
         Command::Runs { command } => run_runs(command),
         Command::Validate { spec, json } => run_validate(&spec, json),
         Command::Serve { db, specs, port } => serve::serve(serve::ServeOptions {
@@ -734,6 +787,16 @@ fn main() -> ExitCode {
     // network before this short-lived process exits.
     canary::flush();
     exit
+}
+
+fn exit_without_canary(result: anyhow::Result<()>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            ExitCode::from(EXIT_LOAD_ERROR)
+        }
+    }
 }
 
 /// `crucible run`: execute a declared spec when supplied, otherwise run built-in
