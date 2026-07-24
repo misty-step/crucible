@@ -6,7 +6,7 @@
 //! `RunRecord`/`EvaluationCard` materialization can migrate forward without
 //! reparsing chat or relying on a loose artifact still existing.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,9 +16,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use crucible_core::{
-    minimum_detectable_effect_paired, required_n_paired, DeltaVerdict, EvalSpec, EvaluationCard,
-    FixtureRef, McnemarOutcome, PairedComparison, Provenance, ResourceEnvelope, RunRecord,
-    RunScore, EVALUATION_CARD_SCHEMA, RUN_RECORD_SCHEMA, TRACE_SCHEMA,
+    minimum_detectable_effect_paired, required_n_paired, CandidateKind, DeltaVerdict, EvalSpec,
+    EvaluationCard, ExchangeStatus, FixtureRef, McnemarOutcome, PairedComparison, Provenance,
+    ResourceEnvelope, RunRecord, RunScore, RunnerExchangeRequest, RunnerExchangeResult,
+    EVALUATION_CARD_SCHEMA, RUN_RECORD_SCHEMA, TRACE_SCHEMA,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
@@ -69,6 +70,16 @@ pub struct PersistedReport {
     pub run_records: usize,
     pub prompt_task_results: usize,
     pub harbor_task_results: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PersistedRunnerExchange {
+    pub schema_version: &'static str,
+    pub db: String,
+    pub record_id: i64,
+    pub invocation_id: String,
+    pub exchange_id: String,
+    pub status: &'static str,
 }
 
 /// Filter for [`list_runs`]. `None` fields are unconstrained.
@@ -239,6 +250,10 @@ pub struct StoredPromptTask {
     pub task_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_metric: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_k: Option<u64>,
     pub passed: bool,
     pub latency_ms: Option<u64>,
     pub response_id: Option<String>,
@@ -586,6 +601,8 @@ pub struct JudgeLicenceStatus {
 struct PromptTaskInsert {
     task_id: String,
     class: Option<String>,
+    pass_metric: Option<String>,
+    pass_k: Option<u64>,
     passed: bool,
     latency_ms: Option<u64>,
     response_id: Option<String>,
@@ -767,11 +784,11 @@ pub fn persist_report(db_path: &Path, report: &RunReport) -> Result<PersistedRep
                 "INSERT INTO prompt_task_results (
                     run_id, task_id, task_class, passed, latency_ms, response_id,
                     requested_model, response_model, prompt_hash, rubric_hash,
-                    tracked_results_json, prompt_tokens, completion_tokens, total_tokens,
+                    pass_metric, pass_k, tracked_results_json, prompt_tokens, completion_tokens, total_tokens,
                     cost_usd, output_text, evidence_json
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                    ?14, ?15, ?16, ?17
+                    ?14, ?15, ?16, ?17, ?18, ?19
                 )",
                 params![
                     run_id,
@@ -784,6 +801,8 @@ pub fn persist_report(db_path: &Path, report: &RunReport) -> Result<PersistedRep
                     task.response_model,
                     task.prompt_hash,
                     task.rubric_hash,
+                    task.pass_metric,
+                    opt_i64(task.pass_k)?,
                     task.tracked_results_json,
                     opt_i64(task.input_units)?,
                     opt_i64(task.output_units)?,
@@ -836,6 +855,107 @@ pub fn persist_report(db_path: &Path, report: &RunReport) -> Result<PersistedRep
         prompt_task_results,
         harbor_task_results,
     })
+}
+
+/// Persist one exact runner-exchange request/result receipt in the shared run
+/// ledger. Invalid or refused requests are still receipts; only an identity
+/// mismatch between the pair is rejected.
+pub fn persist_runner_exchange(
+    db_path: &Path,
+    request: &RunnerExchangeRequest,
+    result: &RunnerExchangeResult,
+) -> Result<PersistedRunnerExchange> {
+    if result.exchange_id != request.exchange_id
+        || result.adapter != request.adapter
+        || result.candidate != request.candidate
+    {
+        anyhow::bail!("runner exchange request/result identity mismatch");
+    }
+    validate_db_write_path(db_path)?;
+    let conn = open_initialized(db_path)?;
+    let now_ms = now_unix_ms()?;
+    let request_json =
+        serde_json::to_string(request).context("serializing runner exchange request")?;
+    let result_json =
+        serde_json::to_string(result).context("serializing runner exchange result")?;
+    let status = exchange_status_label(result.status);
+    let error_code = result.error.as_ref().map(|error| error.code.as_str());
+    let retryable = result
+        .error
+        .as_ref()
+        .map(|error| i64::from(error.retryable));
+    let (model_provider, model_name) = request
+        .candidate
+        .model
+        .as_ref()
+        .map_or((None, None), |model| {
+            (Some(model.provider.as_str()), Some(model.name.as_str()))
+        });
+
+    conn.execute(
+        "INSERT INTO runner_exchange_records (
+            invocation_id, exchange_id, task_id, repo, git_sha, adapter_name,
+            adapter_version, adapter_digest, candidate_kind, harness,
+            harness_version, model_provider, model_name, status, error_code,
+            retryable, started_at, finished_at, request_json, result_json,
+            created_at_unix_ms
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+            ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
+        )",
+        params![
+            request.provenance.invocation_id,
+            request.exchange_id,
+            request.task_id,
+            request.provenance.repo,
+            request.provenance.git_sha,
+            request.adapter.name,
+            request.adapter.version,
+            request.adapter.digest,
+            candidate_kind_label(request.candidate.kind),
+            request.candidate.harness,
+            request.candidate.harness_version,
+            model_provider,
+            model_name,
+            status,
+            error_code,
+            retryable,
+            result.provenance.started_at,
+            result.provenance.finished_at,
+            request_json,
+            result_json,
+            now_ms,
+        ],
+    )
+    .context("inserting runner exchange receipt")?;
+    let record_id = conn.last_insert_rowid();
+
+    Ok(PersistedRunnerExchange {
+        schema_version: RUN_STORE_SCHEMA,
+        db: db_path.display().to_string(),
+        record_id,
+        invocation_id: request.provenance.invocation_id.clone(),
+        exchange_id: request.exchange_id.clone(),
+        status,
+    })
+}
+
+fn candidate_kind_label(kind: CandidateKind) -> &'static str {
+    match kind {
+        CandidateKind::Model => "model",
+        CandidateKind::Agent => "agent",
+        CandidateKind::Deterministic => "deterministic",
+    }
+}
+
+fn exchange_status_label(status: ExchangeStatus) -> &'static str {
+    match status {
+        ExchangeStatus::Success => "success",
+        ExchangeStatus::Refused => "refused",
+        ExchangeStatus::Timeout => "timeout",
+        ExchangeStatus::MalformedOutput => "malformed_output",
+        ExchangeStatus::ExecutionError => "execution_error",
+    }
 }
 
 /// Upsert a judge's calibration measurement into the standing `judge_licences`
@@ -1331,6 +1451,32 @@ pub fn compare_configs(
 
     let left_tasks = query_prompt_tasks(&conn, &left_run.run_id)?;
     let right_tasks = query_prompt_tasks(&conn, &right_run.run_id)?;
+    if let Some(incompatibility) = prompt_metric_incompatibility(&left_tasks, &right_tasks) {
+        let incompatibility_detail = match attribution_note.as_deref() {
+            Some(attribution) => format!("{incompatibility} Attribution context: {attribution}"),
+            None => incompatibility,
+        };
+        return Ok(ConfigComparison {
+            schema_version: RUN_STORE_SCHEMA,
+            db: db_path.display().to_string(),
+            benchmark: benchmark.to_string(),
+            left_query: left.to_string(),
+            right_query: right.to_string(),
+            left: left_run,
+            right: right_run,
+            delta_point: None,
+            common_tasks: 0,
+            paired: None,
+            resolution: None,
+            class_breakdowns: Vec::new(),
+            comparison_kind: "pass_k_incompatible",
+            note: "Refused incompatible McNemar pairing: pass^k metric identity and k must match exactly. See attribution_note for the observed identities.",
+            response_model_drift_warning: None,
+            attribution,
+            attribution_note: Some(incompatibility_detail),
+            resource_envelope_caveat: None,
+        });
+    }
     let (mut paired, mut common_tasks) = match paired_mcnemar(&left_tasks, &right_tasks, alpha) {
         Some((outcome, n)) => (Some(outcome), n),
         None => (None, 0),
@@ -1592,6 +1738,94 @@ pub fn pivot_by_model(db_path: &Path, benchmark: &str, harness: Option<&str>) ->
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PromptMetricIdentity {
+    metric: String,
+    k: u64,
+}
+
+fn normalized_prompt_metric(
+    tasks: &[StoredPromptTask],
+    side: &str,
+) -> std::result::Result<Option<PromptMetricIdentity>, String> {
+    let mut expected: Option<Option<PromptMetricIdentity>> = None;
+    for task in tasks {
+        let identity = match (&task.pass_metric, task.pass_k) {
+            (None, None)
+                if task
+                    .evidence_json
+                    .get("pass_k_all_trials_matched")
+                    .is_some() =>
+            {
+                return Err(format!(
+                    "{side} task {:?} is a legacy pass^k outcome without normalized pass_metric/pass_k; its k is unknown and cannot be paired safely",
+                    task.task_id
+                ));
+            }
+            (None, None) => None,
+            (Some(metric), Some(k)) if !metric.trim().is_empty() && k >= 2 => {
+                Some(PromptMetricIdentity {
+                    metric: metric.clone(),
+                    k,
+                })
+            }
+            (Some(metric), Some(k)) => {
+                return Err(format!(
+                    "{side} task {:?} has malformed pass^k identity metric={metric:?}, k={k}; metric must be non-empty and k must be at least 2",
+                    task.task_id
+                ));
+            }
+            (metric, k) => {
+                return Err(format!(
+                    "{side} task {:?} has partial pass^k identity metric={metric:?}, k={k:?}; both metric and k are required together",
+                    task.task_id
+                ));
+            }
+        };
+        match &expected {
+            None => expected = Some(identity),
+            Some(existing) if existing != &identity => {
+                return Err(format!(
+                    "{side} task rows contain inconsistent pass^k metric/k identities"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(expected.flatten())
+}
+
+fn prompt_metric_identity_label(identity: &Option<PromptMetricIdentity>) -> String {
+    match identity {
+        Some(identity) => format!("{} at k={}", identity.metric, identity.k),
+        None => "ordinary task outcome with null pass_metric/pass_k".to_string(),
+    }
+}
+
+fn prompt_metric_incompatibility(
+    left: &[StoredPromptTask],
+    right: &[StoredPromptTask],
+) -> Option<String> {
+    if left.is_empty() || right.is_empty() {
+        return None;
+    }
+    let left_identity = match normalized_prompt_metric(left, "left") {
+        Ok(identity) => identity,
+        Err(reason) => return Some(reason),
+    };
+    let right_identity = match normalized_prompt_metric(right, "right") {
+        Ok(identity) => identity,
+        Err(reason) => return Some(reason),
+    };
+    (left_identity != right_identity).then(|| {
+        format!(
+            "left uses {}; right uses {}",
+            prompt_metric_identity_label(&left_identity),
+            prompt_metric_identity_label(&right_identity)
+        )
+    })
+}
+
 /// McNemar outcome over the task ids common to both sides, or `None` when
 /// either side is empty or the two share no task id. Generic over
 /// [`TaskOutcome`] (backlog/Powder crucible-034) so the same join/pairing
@@ -1807,6 +2041,8 @@ fn init_schema(conn: &Connection) -> Result<()> {
             response_model TEXT,
             prompt_hash TEXT,
             rubric_hash TEXT,
+            pass_metric TEXT,
+            pass_k INTEGER,
             tracked_results_json TEXT NOT NULL DEFAULT '[]',
             prompt_tokens INTEGER,
             completion_tokens INTEGER,
@@ -1856,10 +2092,43 @@ fn init_schema(conn: &Connection) -> Result<()> {
             updated_at_unix_ms INTEGER NOT NULL,
             calibration_json TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS runner_exchange_records (
+            record_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            invocation_id TEXT NOT NULL,
+            exchange_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            repo TEXT NOT NULL,
+            git_sha TEXT NOT NULL,
+            adapter_name TEXT NOT NULL,
+            adapter_version TEXT NOT NULL,
+            adapter_digest TEXT NOT NULL,
+            candidate_kind TEXT NOT NULL,
+            harness TEXT NOT NULL,
+            harness_version TEXT NOT NULL,
+            model_provider TEXT,
+            model_name TEXT,
+            status TEXT NOT NULL,
+            error_code TEXT,
+            retryable INTEGER,
+            started_at TEXT NOT NULL,
+            finished_at TEXT NOT NULL,
+            request_json TEXT NOT NULL,
+            result_json TEXT NOT NULL,
+            created_at_unix_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_runner_exchange_invocation
+            ON runner_exchange_records(invocation_id, created_at_unix_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_runner_exchange_exchange
+            ON runner_exchange_records(exchange_id, created_at_unix_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_runner_exchange_task_status
+            ON runner_exchange_records(task_id, status, created_at_unix_ms DESC);
         ",
     )
     .context("initializing run-store schema")?;
     ensure_column(conn, "prompt_task_results", "task_class", "TEXT")?;
+    ensure_column(conn, "prompt_task_results", "pass_metric", "TEXT")?;
+    ensure_column(conn, "prompt_task_results", "pass_k", "INTEGER")?;
     ensure_column(
         conn,
         "prompt_task_results",
@@ -2028,7 +2297,7 @@ fn extract_metadata(eval: &EvalReport) -> Result<EvidenceMetadata> {
             } else if value["schema_version"] == "crucible.agentic_judge_evidence.v1" {
                 merge_prompt_metadata(&mut metadata, artifact, &value, "judge")?;
             } else if value["schema_version"] == "crucible.spec_run_evidence.v1" {
-                merge_spec_metadata(&mut metadata, artifact, &value);
+                merge_spec_metadata(&mut metadata, artifact, &value)?;
             } else if value["schema_version"] == "crucible.harbor_run_evidence.v1" {
                 merge_harbor_metadata(&mut metadata, artifact, &value);
             } else if value["schema_version"] == TRACE_SCHEMA {
@@ -2180,6 +2449,8 @@ fn merge_prompt_metadata(
         metadata.prompt_tasks.push(PromptTaskInsert {
             task_id: task_id.to_string(),
             class: opt_string(task.get("class")),
+            pass_metric: None,
+            pass_k: None,
             passed,
             latency_ms: opt_u64(task.get("latency_ms")),
             response_id: opt_string(task.get("response_id")),
@@ -2258,7 +2529,11 @@ fn judge_licence_from_evidence(value: &Value) -> Option<JudgeLicenceInsert> {
     })
 }
 
-fn merge_spec_metadata(metadata: &mut EvidenceMetadata, artifact: &str, value: &Value) {
+fn merge_spec_metadata(
+    metadata: &mut EvidenceMetadata,
+    artifact: &str,
+    value: &Value,
+) -> Result<()> {
     metadata.runner_kind = value
         .get("runner")
         .and_then(Value::as_str)
@@ -2270,55 +2545,168 @@ fn merge_spec_metadata(metadata: &mut EvidenceMetadata, artifact: &str, value: &
         .map(str::to_string)
         .or(metadata.spec_path.take());
     metadata.evidence_path = Some(artifact.to_string());
-    if metadata.config_id.is_none() {
+
+    if value.get("pass_k").is_some_and(|pass_k| !pass_k.is_null()) {
+        metadata.config_id = Some(merge_pass_k_task_rows(metadata, artifact, value)?);
+    } else if metadata.config_id.is_none() {
         metadata.config_id = value
             .get("corpus")
             .and_then(|corpus| corpus.get("candidate_id"))
             .and_then(Value::as_str)
             .map(str::to_string);
     }
-
-    // Backlog 023: when this run reports pass^k task consistency (present
-    // only when every task shares one trial count `k ≥ 2` — see
-    // `compute_pass_k`), index each task's pass^k outcome as a paired task
-    // row in the same `prompt_task_results` table `compare_configs`'s
-    // existing McNemar pairing already reads. That is the entire wire-up: a
-    // pass^k comparison across two configs/runs of the same benchmark gets
-    // the identical noise-floor verdict `paired_mcnemar` already computes,
-    // not a second kernel.
-    if value.get("pass_k").is_some_and(|pass_k| !pass_k.is_null()) {
-        merge_pass_k_task_rows(metadata, value);
-    }
+    Ok(())
 }
 
-/// Reduce a `crucible.spec_run_evidence.v1` run's per-trial `tasks` array to
-/// one paired-comparable row per `task_id`: passed iff *every* trial for that
-/// task had zero missed defects and zero false positives — the same bar
-/// `compute_pass_k` uses to decide whether a task counts toward pass^k.
-fn merge_pass_k_task_rows(metadata: &mut EvidenceMetadata, value: &Value) {
-    let Some(tasks) = value.get("tasks").and_then(Value::as_array) else {
-        return;
-    };
-    let mut by_task: BTreeMap<&str, bool> = BTreeMap::new();
+fn required_nonempty_str<'a>(value: Option<&'a Value>, field: &str) -> Result<&'a str> {
+    let value = value
+        .and_then(Value::as_str)
+        .with_context(|| format!("missing required {field}"))?;
+    if value.trim().is_empty() {
+        anyhow::bail!("required {field} is empty");
+    }
+    Ok(value)
+}
+
+fn pass_k_config_id(
+    arena_id: &str,
+    arena_version: &str,
+    composition_hash: &str,
+    candidate_id: &str,
+) -> Result<String> {
+    let identity_json =
+        serde_json::to_vec(&(arena_id, arena_version, composition_hash, candidate_id))
+            .context("serializing pass^k execution identity")?;
+    Ok(format!(
+        "{candidate_id}:execution={}",
+        stable_hash_bytes([identity_json.as_slice()])
+    ))
+}
+
+/// Reduce validated per-trial pass^k evidence to one comparable row per task.
+fn merge_pass_k_task_rows(
+    metadata: &mut EvidenceMetadata,
+    artifact: &str,
+    value: &Value,
+) -> Result<String> {
+    let pass_k = value
+        .get("pass_k")
+        .and_then(Value::as_object)
+        .with_context(|| format!("{artifact} pass_k is not an object"))?;
+    let metric = required_nonempty_str(
+        pass_k.get("score").and_then(|score| score.get("metric")),
+        "pass_k.score.metric",
+    )?;
+    let k = pass_k
+        .get("k")
+        .and_then(Value::as_u64)
+        .with_context(|| format!("{artifact} is missing numeric pass_k.k"))?;
+    if k < 2 {
+        anyhow::bail!("{artifact} has invalid pass_k.k={k}; k must be at least 2");
+    }
+    let tasks = value
+        .get("tasks")
+        .and_then(Value::as_array)
+        .with_context(|| format!("{artifact} pass^k evidence is missing tasks"))?;
+    if tasks.is_empty() {
+        anyhow::bail!("{artifact} pass^k evidence has no tasks");
+    }
+
+    let mut by_task: BTreeMap<&str, (BTreeSet<u64>, bool)> = BTreeMap::new();
+    let mut execution_identity: Option<(&str, &str, &str, &str)> = None;
     for task in tasks {
-        let Some(task_id) = task.get("task_id").and_then(Value::as_str) else {
-            continue;
-        };
-        let missed = task.get("missed").and_then(Value::as_u64).unwrap_or(0);
+        let task_id = required_nonempty_str(task.get("task_id"), "tasks[].task_id")?;
+        let trial = task
+            .get("trial")
+            .and_then(Value::as_u64)
+            .with_context(|| format!("{artifact} task {task_id:?} is missing numeric trial"))?;
+        let missed = task
+            .get("missed")
+            .and_then(Value::as_u64)
+            .with_context(|| format!("{artifact} task {task_id:?} is missing numeric missed"))?;
         let false_positives = task
             .get("false_positives")
             .and_then(Value::as_u64)
+            .with_context(|| {
+                format!("{artifact} task {task_id:?} is missing numeric false_positives")
+            })?;
+        let identity = (
+            required_nonempty_str(task.get("arena_id"), "tasks[].arena_id")?,
+            required_nonempty_str(task.get("arena_version"), "tasks[].arena_version")?,
+            required_nonempty_str(task.get("composition_hash"), "tasks[].composition_hash")?,
+            required_nonempty_str(task.get("candidate_id"), "tasks[].candidate_id")?,
+        );
+        match execution_identity {
+            None => execution_identity = Some(identity),
+            Some(expected) if expected != identity => {
+                anyhow::bail!(
+                    "{artifact} pass^k tasks contain mixed arena/candidate execution identities"
+                );
+            }
+            _ => {}
+        }
+        let dropped = task
+            .get("dropped_invalid")
+            .and_then(Value::as_u64)
             .unwrap_or(0);
-        let trial_passed = missed == 0 && false_positives == 0;
-        by_task
+        let trial_passed = task.get("error").is_none_or(Value::is_null)
+            && task.get("scorer_error").is_none_or(Value::is_null)
+            && dropped == 0
+            && missed == 0
+            && false_positives == 0;
+        let entry = by_task
             .entry(task_id)
-            .and_modify(|passed| *passed = *passed && trial_passed)
-            .or_insert(trial_passed);
+            .or_insert_with(|| (BTreeSet::new(), true));
+        if !entry.0.insert(trial) {
+            anyhow::bail!("{artifact} task {task_id:?} has duplicate trial id {trial}");
+        }
+        entry.1 &= trial_passed;
     }
-    for (task_id, passed) in by_task {
+
+    let mut expected_trials: Option<&BTreeSet<u64>> = None;
+    for (task_id, (trials, _)) in &by_task {
+        if trials.len() as u64 != k {
+            anyhow::bail!(
+                "{artifact} task {task_id:?} has {} distinct trials but pass_k.k is {k}",
+                trials.len()
+            );
+        }
+        match expected_trials {
+            None => expected_trials = Some(trials),
+            Some(expected) if expected != trials => {
+                anyhow::bail!("{artifact} pass^k tasks have mismatched trial id sets");
+            }
+            _ => {}
+        }
+    }
+
+    let (arena_id, arena_version, composition_hash, candidate_id) =
+        execution_identity.context("pass^k evidence has no execution identity")?;
+    let corpus = value.get("corpus");
+    for (field, expected) in [
+        ("arena_id", arena_id),
+        ("arena_version", arena_version),
+        ("composition_hash", composition_hash),
+        ("candidate_id", candidate_id),
+    ] {
+        if let Some(actual) = corpus
+            .and_then(|corpus| corpus.get(field))
+            .and_then(Value::as_str)
+        {
+            if actual != expected {
+                anyhow::bail!(
+                    "{artifact} corpus.{field} does not match the scored task execution identity"
+                );
+            }
+        }
+    }
+
+    for (task_id, (_, passed)) in by_task {
         metadata.prompt_tasks.push(PromptTaskInsert {
             task_id: task_id.to_string(),
             class: None,
+            pass_metric: Some(metric.to_string()),
+            pass_k: Some(k),
             passed,
             latency_ms: None,
             response_id: None,
@@ -2334,11 +2722,14 @@ fn merge_pass_k_task_rows(metadata: &mut EvidenceMetadata, value: &Value) {
             output_text: None,
             evidence_json: serde_json::json!({
                 "task_id": task_id,
+                "metric": metric,
+                "k": k,
                 "pass_k_all_trials_matched": passed,
             })
             .to_string(),
         });
     }
+    pass_k_config_id(arena_id, arena_version, composition_hash, candidate_id)
 }
 
 /// Extract config/harness/task-row metadata from a `harbor_task` runner's
@@ -2510,7 +2901,7 @@ fn query_prompt_tasks(conn: &Connection, run_id: &str) -> Result<Vec<StoredPromp
     let mut stmt = conn
         .prepare(
             "SELECT task_id, task_class, passed, latency_ms, response_id, requested_model,
-                response_model, prompt_hash, rubric_hash, tracked_results_json,
+                response_model, prompt_hash, rubric_hash, pass_metric, pass_k, tracked_results_json,
                 prompt_tokens, completion_tokens, total_tokens, cost_usd, output_text,
                 evidence_json
              FROM prompt_task_results
@@ -2520,11 +2911,13 @@ fn query_prompt_tasks(conn: &Connection, run_id: &str) -> Result<Vec<StoredPromp
         .context("preparing prompt task query")?;
     let tasks = stmt
         .query_map(params![run_id], |row| {
-            let tracked_results_json: String = row.get(9)?;
-            let evidence_json: String = row.get(15)?;
+            let tracked_results_json: String = row.get(11)?;
+            let evidence_json: String = row.get(17)?;
             Ok(StoredPromptTask {
                 task_id: row.get(0)?,
                 class: row.get(1)?,
+                pass_metric: row.get(9)?,
+                pass_k: opt_i64_to_u64(row.get(10)?),
                 passed: row.get::<_, i64>(2)? != 0,
                 latency_ms: opt_i64_to_u64(row.get(3)?),
                 response_id: row.get(4)?,
@@ -2534,11 +2927,11 @@ fn query_prompt_tasks(conn: &Connection, run_id: &str) -> Result<Vec<StoredPromp
                 rubric_hash: row.get(8)?,
                 tracked_results: serde_json::from_str(&tracked_results_json)
                     .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?,
-                input_units: opt_i64_to_u64(row.get(10)?),
-                output_units: opt_i64_to_u64(row.get(11)?),
-                total_units: opt_i64_to_u64(row.get(12)?),
-                cost_usd: row.get(13)?,
-                output_text: row.get(14)?,
+                input_units: opt_i64_to_u64(row.get(12)?),
+                output_units: opt_i64_to_u64(row.get(13)?),
+                total_units: opt_i64_to_u64(row.get(14)?),
+                cost_usd: row.get(15)?,
+                output_text: row.get(16)?,
                 evidence_json: serde_json::from_str(&evidence_json)
                     .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?,
             })
@@ -2622,7 +3015,7 @@ fn latest_for_config(conn: &Connection, benchmark: &str, config: &str) -> Result
             harness, tool_allowlist, trace_path, trusted, response_model,
             scoring_id, resource_envelope, git_sha, repo
          FROM run_records
-         WHERE benchmark_id = ?1 AND (config_id = ?2 OR model = ?2)
+         WHERE benchmark_id = ?1 AND (config_id = ?2 OR model = ?2 OR substr(config_id, 1, length(?2 || ':execution=')) = ?2 || ':execution=')
          ORDER BY created_at_unix_ms DESC, run_id DESC
          LIMIT 1",
         params![benchmark, config],
@@ -3067,6 +3460,59 @@ mod tests {
             .expect("show a pre-migration run after reopening the ledger");
         assert_eq!(detail.run.git_sha, None);
         assert_eq!(detail.run.repo, None);
+        let conn = Connection::open(&db).expect("reopen migrated ledger");
+        let exchange_table: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master
+                 WHERE type = 'table' AND name = 'runner_exchange_records'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query runner exchange migration");
+        assert_eq!(exchange_table, 1);
+    }
+
+    #[test]
+    fn opening_a_ledger_adds_nullable_pass_metric_and_k_columns() {
+        let root = temp_dir("pass-metric-migration");
+        let db = root.join("runs.sqlite");
+        {
+            let conn = Connection::open(&db).expect("open pre-migration ledger");
+            conn.execute_batch(
+                "CREATE TABLE prompt_task_results (
+                    run_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL,
+                    passed INTEGER NOT NULL,
+                    latency_ms INTEGER,
+                    response_id TEXT,
+                    requested_model TEXT,
+                    response_model TEXT,
+                    prompt_hash TEXT,
+                    rubric_hash TEXT,
+                    tracked_results_json TEXT NOT NULL DEFAULT '[]',
+                    prompt_tokens INTEGER,
+                    completion_tokens INTEGER,
+                    total_tokens INTEGER,
+                    cost_usd REAL,
+                    output_text TEXT,
+                    evidence_json TEXT NOT NULL,
+                    PRIMARY KEY (run_id, task_id)
+                );",
+            )
+            .expect("create pre-metric prompt task table");
+        }
+
+        let conn = open_initialized(&db).expect("migrate ledger");
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(prompt_task_results)")
+            .expect("prepare schema query");
+        let columns: Vec<String> = stmt
+            .query_map([], |row| row.get(1))
+            .expect("query columns")
+            .collect::<std::result::Result<_, _>>()
+            .expect("read columns");
+        assert!(columns.iter().any(|column| column == "pass_metric"));
+        assert!(columns.iter().any(|column| column == "pass_k"));
     }
 
     // ---- resolve_power / PowerResolution -------------------------------
@@ -3250,8 +3696,114 @@ mod tests {
                     confidence: 0.95,
                     method: "Wilson",
                 },
+                pass_at_k: None,
                 artifacts: vec![
                     root.join("prompt-smoke-v0.json").display().to_string(),
+                    evidence_path.display().to_string(),
+                ],
+                notes: Vec::new(),
+            }],
+        }
+    }
+
+    fn pass_k_report(
+        root: &Path,
+        candidate_id: &str,
+        arena_version: &str,
+        composition_hash: &str,
+        k: u64,
+        passed: bool,
+    ) -> RunReport {
+        let out = root.join(format!("pass-k-{}-{k}", candidate_id.replace('/', "-")));
+        std::fs::create_dir_all(&out).expect("create pass^k output dir");
+        let spec_path = root.join("key-recall-v0.json");
+        std::fs::write(
+            &spec_path,
+            r#"{"schema_version":"crucible.eval_spec.v1","task":"key-recall"}"#,
+        )
+        .expect("write pass^k spec artifact");
+        let tasks: Vec<Value> = (0..k)
+            .map(|trial| {
+                serde_json::json!({
+                    "task_id": "shared-task",
+                    "run_id": format!("{candidate_id}-{trial}"),
+                    "trial": trial,
+                    "candidate_id": candidate_id,
+                    "candidate_kind": "mutable-label",
+                    "arena_id": "review-arena",
+                    "arena_version": arena_version,
+                    "composition_hash": composition_hash,
+                    "missed": if passed { 0 } else { 1 },
+                    "false_positives": 0,
+                    "dropped_invalid": 0,
+                    "error": null,
+                    "scorer_error": null
+                })
+            })
+            .collect();
+        let evidence = serde_json::json!({
+            "schema_version": "crucible.spec_run_evidence.v1",
+            "spec_id": "key-recall-v0",
+            "spec": spec_path.display().to_string(),
+            "runner": "key_recall",
+            "corpus": {
+                "source": "daedalus_trials",
+                "arena_id": "review-arena",
+                "arena_version": arena_version,
+                "composition_hash": composition_hash,
+                "candidate_id": candidate_id
+            },
+            "score": {
+                "metric": "pr_review_key_recall",
+                "successes": if passed { 1 } else { 0 },
+                "n": 1,
+                "point": if passed { 1.0 } else { 0.0 },
+                "lower": 0.0,
+                "upper": 1.0,
+                "confidence": 0.95,
+                "method": "Wilson"
+            },
+            "tasks": tasks,
+            "pass_k": {
+                "k": k,
+                "score": {
+                    "metric": "pass_k_task_consistency",
+                    "successes": if passed { 1 } else { 0 },
+                    "n": 1,
+                    "point": if passed { 1.0 } else { 0.0 },
+                    "lower": 0.0,
+                    "upper": 1.0,
+                    "confidence": 0.95,
+                    "method": "Wilson"
+                }
+            }
+        });
+        let evidence_path = out.join("task-results.json");
+        std::fs::write(
+            &evidence_path,
+            format!("{}\n", serde_json::to_string_pretty(&evidence).unwrap()),
+        )
+        .expect("write pass^k evidence");
+
+        RunReport {
+            schema_version: RUN_REPORT_SCHEMA,
+            output_dir: out.display().to_string(),
+            evals: vec![EvalReport {
+                id: "key-recall-v0".to_string(),
+                title: "Key recall".to_string(),
+                score: Score {
+                    metric: "pr_review_key_recall",
+                    successes: if passed { 1 } else { 0 },
+                    n: 1,
+                    point: Some(if passed { 1.0 } else { 0.0 }),
+                    lower: 0.0,
+                    upper: 1.0,
+                    confidence: 0.95,
+                    method: "Wilson",
+                },
+                pass_at_k: None,
+                artifacts: vec![
+                    spec_path.display().to_string(),
                     evidence_path.display().to_string(),
                 ],
                 notes: Vec::new(),
@@ -3362,6 +3914,7 @@ mod tests {
                     confidence: 0.95,
                     method: "Wilson",
                 },
+                pass_at_k: None,
                 artifacts: vec![
                     root.join("harbor-smoke-v0.json").display().to_string(),
                     evidence_path.display().to_string(),
@@ -3503,6 +4056,7 @@ mod tests {
                     confidence: 0.95,
                     method: "Wilson",
                 },
+                pass_at_k: None,
                 artifacts: vec![
                     root.join("agentic-judge-smoke.json").display().to_string(),
                     evidence_path.display().to_string(),
@@ -4957,6 +5511,203 @@ mod tests {
             card["provenance"].get("fixture_refs").is_none(),
             "unreadable fixture refs are omitted: {card}"
         );
+    }
+
+    #[test]
+    fn pass_k_rows_persist_metric_k_and_stable_execution_config_identity() {
+        let root = temp_dir("pass-k-persist");
+        let db = root.join("runs.sqlite");
+        let report = pass_k_report(
+            &root,
+            "candidate-a",
+            "arena-v2",
+            "sha256:composition-a",
+            2,
+            true,
+        );
+        persist_report(&db, &report).expect("persist pass^2 report");
+        let runs = list_runs(
+            &db,
+            RunListFilter {
+                benchmark: Some("key-recall-v0"),
+                ..Default::default()
+            },
+        )
+        .expect("list pass^k run");
+        assert_eq!(runs.runs.len(), 1);
+        assert_eq!(
+            runs.runs[0].config_id,
+            pass_k_config_id(
+                "review-arena",
+                "arena-v2",
+                "sha256:composition-a",
+                "candidate-a",
+            )
+            .expect("compute expected stable config identity")
+        );
+        let detail = show_run(&db, &runs.runs[0].run_id).expect("show pass^k run");
+        assert_eq!(detail.prompt_tasks.len(), 1);
+        assert_eq!(
+            detail.prompt_tasks[0].pass_metric.as_deref(),
+            Some("pass_k_task_consistency")
+        );
+        assert_eq!(detail.prompt_tasks[0].pass_k, Some(2));
+    }
+
+    #[test]
+    fn pass_k_config_identity_does_not_pool_candidate_labels_across_compositions() {
+        let root = temp_dir("pass-k-config-identity");
+        let db = root.join("runs.sqlite");
+        let first = pass_k_report(
+            &root.join("first"),
+            "same-candidate-label",
+            "arena-v1",
+            "sha256:composition-a",
+            2,
+            true,
+        );
+        persist_report(&db, &first).expect("persist first composition");
+        let second = pass_k_report(
+            &root.join("second"),
+            "same-candidate-label",
+            "arena-v2",
+            "sha256:composition-b",
+            2,
+            true,
+        );
+        persist_report(&db, &second).expect("persist second composition");
+
+        let runs = list_runs(
+            &db,
+            RunListFilter {
+                benchmark: Some("key-recall-v0"),
+                ..Default::default()
+            },
+        )
+        .expect("list composition-specific configs");
+        assert_eq!(runs.runs.len(), 2);
+        assert_ne!(runs.runs[0].config_id, runs.runs[1].config_id);
+        assert!(runs
+            .runs
+            .iter()
+            .all(|run| run.config_id.starts_with("same-candidate-label:execution=")));
+        let label_only = score_history(&db, "key-recall-v0", "same-candidate-label")
+            .expect("querying mutable label alone is allowed but does not pool configs");
+        assert!(label_only.points.is_empty());
+    }
+
+    #[test]
+    fn compare_configs_refuses_pass_2_versus_pass_5_before_mcnemar_pairing() {
+        let root = temp_dir("pass-k-incompatible");
+        let db = root.join("runs.sqlite");
+        let left = pass_k_report(&root, "candidate-a", "arena-v1", "sha256:same", 2, false);
+        let right = pass_k_report(&root, "candidate-b", "arena-v1", "sha256:same", 5, true);
+        persist_report(&db, &left).expect("persist pass^2 run");
+        persist_report(&db, &right).expect("persist pass^5 run");
+
+        let left_config =
+            pass_k_config_id("review-arena", "arena-v1", "sha256:same", "candidate-a")
+                .expect("compute left config identity");
+        let right_config =
+            pass_k_config_id("review-arena", "arena-v1", "sha256:same", "candidate-b")
+                .expect("compute right config identity");
+        let comparison = compare_configs(
+            &db,
+            "key-recall-v0",
+            &left_config,
+            &right_config,
+            0.05,
+            false,
+        )
+        .expect("comparison returns a structured refusal");
+
+        assert_eq!(comparison.comparison_kind, "pass_k_incompatible");
+        assert!(comparison.paired.is_none());
+        assert_eq!(comparison.common_tasks, 0);
+        assert!(comparison.class_breakdowns.is_empty());
+        let detail = comparison
+            .attribution_note
+            .as_deref()
+            .expect("refusal includes observed identities");
+        assert!(
+            detail.contains("pass_k_task_consistency at k=2"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("pass_k_task_consistency at k=5"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn compare_configs_refuses_legacy_pass_k_rows_with_unknown_k() {
+        let root = temp_dir("legacy-pass-k-unknown");
+        let db = root.join("runs.sqlite");
+        let left = pass_k_report(&root, "candidate-a", "arena-v1", "sha256:same", 2, false);
+        let right = pass_k_report(&root, "candidate-b", "arena-v1", "sha256:same", 2, true);
+        persist_report(&db, &left).expect("persist left pass^k run");
+        persist_report(&db, &right).expect("persist right pass^k run");
+        let conn = open_initialized(&db).expect("open ledger");
+        conn.execute(
+            "UPDATE prompt_task_results SET pass_metric = NULL, pass_k = NULL",
+            [],
+        )
+        .expect("simulate pre-migration pass^k rows");
+        drop(conn);
+
+        let left_config =
+            pass_k_config_id("review-arena", "arena-v1", "sha256:same", "candidate-a")
+                .expect("compute left config identity");
+        let right_config =
+            pass_k_config_id("review-arena", "arena-v1", "sha256:same", "candidate-b")
+                .expect("compute right config identity");
+        let comparison = compare_configs(
+            &db,
+            "key-recall-v0",
+            &left_config,
+            &right_config,
+            0.05,
+            false,
+        )
+        .expect("comparison returns structured refusal");
+        assert_eq!(comparison.comparison_kind, "pass_k_incompatible");
+        assert!(comparison.paired.is_none());
+        let detail = comparison.attribution_note.as_deref().unwrap_or_default();
+        assert!(detail.contains("legacy pass^k outcome"), "{detail}");
+        assert!(detail.contains("k is unknown"), "{detail}");
+    }
+
+    #[test]
+    fn pass_k_persistence_rejects_missing_metric_or_k() {
+        for (case, remove_field, expected) in [
+            ("missing-metric", "metric", "pass_k.score.metric"),
+            ("missing-k", "k", "pass_k.k"),
+        ] {
+            let root = temp_dir(case);
+            let db = root.join("runs.sqlite");
+            let report = pass_k_report(&root, "candidate-a", "arena-v1", "sha256:same", 2, true);
+            let evidence_path = Path::new(&report.evals[0].artifacts[1]);
+            let mut evidence: Value = serde_json::from_str(
+                &std::fs::read_to_string(evidence_path).expect("read pass^k evidence"),
+            )
+            .expect("parse pass^k evidence");
+            if remove_field == "metric" {
+                evidence["pass_k"]["score"]
+                    .as_object_mut()
+                    .expect("score object")
+                    .remove(remove_field);
+            } else {
+                evidence["pass_k"]
+                    .as_object_mut()
+                    .expect("pass_k object")
+                    .remove(remove_field);
+            }
+            std::fs::write(evidence_path, evidence.to_string())
+                .expect("rewrite malformed evidence");
+
+            let error = persist_report(&db, &report).expect_err("malformed metric/k refused");
+            assert!(error.to_string().contains(expected), "{error:#}");
+        }
     }
 
     #[test]

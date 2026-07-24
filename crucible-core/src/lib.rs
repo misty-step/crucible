@@ -162,11 +162,12 @@ pub use provenance::{
     EvaluationCard, Provenance, RunRecord, RunScore, EVALUATION_CARD_SCHEMA, RUN_RECORD_SCHEMA,
 };
 pub use runner_exchange::{
-    AdapterIdentity, CandidateIdentity, CandidateKind, EvidenceReference, ExchangeAuthority,
-    ExchangeError, ExchangeInput, ExchangeLimits, ExchangeModelIdentity, ExchangeOutput,
-    ExchangeRequestProvenance, ExchangeResultProvenance, ExchangeStatus, ExchangeTrustRequirements,
-    ExchangeUsage, ExchangeValidationError, NetworkAuthority, RunnerExchangeRequest,
-    RunnerExchangeResult, RUNNER_EXCHANGE_REQUEST_SCHEMA, RUNNER_EXCHANGE_RESULT_SCHEMA,
+    harbor_task_result_to_exchange, AdapterIdentity, CandidateIdentity, CandidateKind,
+    EvidenceReference, ExchangeAuthority, ExchangeError, ExchangeInput, ExchangeLimits,
+    ExchangeModelIdentity, ExchangeOutput, ExchangeRequestProvenance, ExchangeResultProvenance,
+    ExchangeStatus, ExchangeTrustRequirements, ExchangeUsage, ExchangeValidationError,
+    NetworkAuthority, RunnerExchangeRequest, RunnerExchangeResult, RUNNER_EXCHANGE_REQUEST_SCHEMA,
+    RUNNER_EXCHANGE_RESULT_SCHEMA,
 };
 pub use spec::{
     AgenticJudgeConfig, AgenticJudgeTask, Aggregate, AggregationMethod, CerberusReceiptTask,

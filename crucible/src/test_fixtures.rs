@@ -127,6 +127,7 @@ fn persist_prompt_run(root: &Path, db: &Path, model: &str, passed: &impl Fn(usiz
                 confidence: 0.95,
                 method: "Wilson",
             },
+            pass_at_k: None,
             artifacts: vec![
                 spec_path.display().to_string(),
                 evidence_path.display().to_string(),

@@ -16,7 +16,9 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+use rusqlite::Connection;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -1814,6 +1816,7 @@ fn pass_k_comparison_reports_paired_noise_floor_verdict() {
                     "run_id": format!("fixture-{candidate_id}-{task_id}-{trial}"),
                     "arena_id": "fixture-arena",
                     "arena_version": "0.1.0",
+                    "composition_hash": format!("fixture-{candidate_id}-composition-v1"),
                     "task_id": task_id,
                     "trial": trial,
                     "candidate_id": candidate_id,
@@ -1886,6 +1889,14 @@ fn pass_k_comparison_reports_paired_noise_floor_verdict() {
                 .iter()
                 .any(|note| note.as_str().unwrap_or("").starts_with("pass^2:")),
             "{candidate_id} run must report a pass^2 score: {v}"
+        );
+        assert_eq!(
+            v["evals"][0]["pass_at_k"]["k"], 2,
+            "{candidate_id} run reports pass@2: {v}"
+        );
+        assert_eq!(
+            v["evals"][0]["pass_at_k"]["score"]["n"], 6,
+            "{candidate_id} run reports task-level pass@2 denominator: {v}"
         );
     };
     for (candidate_id, _) in candidates {
@@ -3466,5 +3477,337 @@ fn validate_exits_1_on_a_load_error_not_0_with_a_finding() {
         out.status.code(),
         Some(1),
         "a spec that fails to parse is a load error, not a validation finding"
+    );
+}
+
+fn exchange_digest_file(path: &Path) -> String {
+    let mut file = std::fs::File::open(path).expect("open exchange digest file");
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let n = file.read(&mut buffer).expect("read exchange digest file");
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn exchange_input_digest(workspace: &Path) -> String {
+    let mut names = std::fs::read_dir(workspace)
+        .expect("read exchange workspace")
+        .map(|entry| entry.expect("read exchange entry"))
+        .collect::<Vec<_>>();
+    names.sort_by_key(|entry| entry.file_name());
+    let mut hasher = Sha256::new();
+    hasher.update(b"crucible.runner-input.v1\n");
+    for entry in names {
+        let name = entry.file_name().to_string_lossy().replace('\\', "/");
+        hasher.update(name.as_bytes());
+        hasher.update([0]);
+        hasher.update([2]);
+        let bytes = std::fs::read(entry.path()).expect("read exchange input");
+        hasher.update(bytes);
+        hasher.update([0]);
+    }
+    format!("sha256:{:x}", hasher.finalize())
+}
+
+fn run_exchange_cli(
+    root: &Path,
+    db: &Path,
+    request: &serde_json::Value,
+) -> (std::process::Output, serde_json::Value) {
+    let mut child = crucible()
+        .arg("runner-exchange")
+        .arg("execute")
+        .arg("--root")
+        .arg(root)
+        .arg("--json")
+        .arg("--db")
+        .arg(db)
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_TOKEN")
+        .env_remove("AWS_ACCESS_KEY_ID")
+        .env_remove("AWS_SECRET_ACCESS_KEY")
+        .env_remove("AWS_SESSION_TOKEN")
+        .env_remove("CANARY_API_KEY")
+        .env_remove("CANARY_INGEST_KEY")
+        .env_remove("CRUCIBLE_SERVE_TOKEN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runner exchange CLI");
+    let mut stdin = child.stdin.take().expect("runner exchange stdin");
+    writeln!(stdin, "{request}").expect("write runner exchange request");
+    drop(stdin);
+    let output = child.wait_with_output().expect("wait runner exchange CLI");
+    let result =
+        serde_json::from_slice(&output.stdout).expect("runner exchange emits one JSON result");
+    (output, result)
+}
+
+#[test]
+fn runner_exchange_cli_smokes_success_refusal_and_malformed_authority() {
+    let root = temp_root("runner-exchange-cli");
+    let db = root.join("runner-exchange.sqlite");
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&workspace).expect("create exchange workspace");
+    let executable = workspace.join("runner.sh");
+    std::fs::write(
+        &executable,
+        "#!/bin/sh\nprintf 'done\\n' > final.txt\nwhile IFS= read -r line || [ -n \"$line\" ]; do printf '%s\\n' \"$line\"; done < result.json\n",
+    )
+    .expect("write exchange executable");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&executable)
+            .expect("executable metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&executable, permissions).expect("make exchange executable");
+    }
+    std::fs::write(workspace.join("task.txt"), "task\n").expect("write exchange task");
+    let mut request: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(repo_fixture(
+            "crucible-core/tests/fixtures/runner-exchange/generic-request.json",
+        ))
+        .expect("read exchange request fixture"),
+    )
+    .expect("parse exchange request fixture");
+    request["authority"]["network"] = json!("deny");
+    request["authority"]["allowed_hosts"] = json!([]);
+    request["authority"]["credential_refs"] = json!([]);
+    request["authority"]["filesystem_roots"] = json!(["workspace"]);
+    request["input"]["workspace"] = json!("workspace");
+    request["input"]["instruction"] = json!("workspace/task.txt");
+    request["trust"]["require_cost"] = json!(false);
+    request["trust"]["require_response_model"] = json!(false);
+    request["adapter_payload"] = json!({"executable":"runner.sh","args":[]});
+    request["adapter"]["digest"] = json!(format!("sha256:{}", exchange_digest_file(&executable)));
+    request["input"]["digest"] = json!(exchange_input_digest(&workspace));
+    let mut child_result: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(repo_fixture(
+            "crucible-core/tests/fixtures/runner-exchange/generic-result.json",
+        ))
+        .expect("read exchange result fixture"),
+    )
+    .expect("parse exchange result fixture");
+    child_result["adapter"]["digest"] = request["adapter"]["digest"].clone();
+    child_result["output"]["primary_artifact"] = json!("workspace/final.txt");
+    child_result["evidence"][0]["path"] = json!("workspace/final.txt");
+    child_result["evidence"][0]["sha256"] =
+        json!("d117fa006ba9208500b2930ce69cbde436c647afa917cb7396a9bc9111a46dd2");
+    std::fs::write(
+        workspace.join("result.json"),
+        serde_json::to_vec(&child_result).expect("serialize child result"),
+    )
+    .expect("write child result");
+    request["input"]["digest"] = json!(exchange_input_digest(&workspace));
+
+    let (success_output, success) = run_exchange_cli(&root, &db, &request);
+    assert!(
+        success_output.status.success(),
+        "success exchange exits zero: {}; result={success}",
+        String::from_utf8_lossy(&success_output.stderr)
+    );
+    assert_eq!(
+        success["status"], "success",
+        "success exchange result: {success}"
+    );
+    assert!(success["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["kind"] == "transcript"));
+
+    let mut allowlist = request.clone();
+    allowlist["authority"]["network"] = json!("allowlist");
+    allowlist["authority"]["allowed_hosts"] = json!(["api.example.invalid"]);
+    let (refusal_output, refusal) = run_exchange_cli(&root, &db, &allowlist);
+    assert!(!refusal_output.status.success());
+    assert_eq!(refusal["status"], "refused");
+    assert_eq!(refusal["error"]["code"], "network_allowlist_refused");
+
+    let mut anonymous = request.clone();
+    anonymous["authority"]["network"] = json!("anonymous");
+    anonymous["authority"]["allowed_hosts"] = json!([]);
+    let (anonymous_output, anonymous_result) = run_exchange_cli(&root, &db, &anonymous);
+    assert!(!anonymous_output.status.success());
+    assert_eq!(anonymous_result["status"], "refused");
+    assert_eq!(
+        anonymous_result["error"]["code"],
+        "anonymous_network_refused"
+    );
+
+    let mut malformed = request;
+    malformed["authority"]["network"] = json!("deny");
+    malformed["authority"]["allowed_hosts"] = json!(["not-allowed-under-deny"]);
+    let (malformed_output, malformed_result) = run_exchange_cli(&root, &db, &malformed);
+    assert!(!malformed_output.status.success());
+    assert_eq!(malformed_result["status"], "refused");
+    assert_eq!(malformed_result["error"]["code"], "invalid_request");
+
+    let conn = Connection::open(&db).expect("reopen runner exchange ledger");
+    let mut statement = conn
+        .prepare(
+            "SELECT status, error_code, request_json, result_json
+             FROM runner_exchange_records
+             ORDER BY created_at_unix_ms, record_id",
+        )
+        .expect("prepare runner exchange receipt query");
+    let receipts = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .expect("query runner exchange receipts")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("read runner exchange receipts");
+    assert_eq!(receipts.len(), 4);
+    assert_eq!(receipts[0].0, "success");
+    assert_eq!(receipts[0].1, None);
+    assert_eq!(receipts[1].0, "refused");
+    assert_eq!(receipts[1].1.as_deref(), Some("network_allowlist_refused"));
+    assert_eq!(receipts[2].0, "refused");
+    assert_eq!(receipts[2].1.as_deref(), Some("anonymous_network_refused"));
+    assert_eq!(receipts[3].0, "refused");
+    assert_eq!(receipts[3].1.as_deref(), Some("invalid_request"));
+    for (_, _, request_json, result_json) in receipts {
+        let stored_request: serde_json::Value =
+            serde_json::from_str(&request_json).expect("stored request JSON");
+        let stored_result: serde_json::Value =
+            serde_json::from_str(&result_json).expect("stored result JSON");
+        assert_eq!(stored_request["exchange_id"], stored_result["exchange_id"]);
+    }
+}
+
+#[test]
+fn runner_exchange_cli_emits_structured_result_for_malformed_stdin() {
+    let root = temp_root("runner-exchange-malformed");
+    let db = root.join("runner-exchange.sqlite");
+    let mut child = crucible()
+        .arg("runner-exchange")
+        .arg("execute")
+        .arg("--root")
+        .arg(&root)
+        .arg("--json")
+        .arg("--db")
+        .arg(&db)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn runner exchange malformed CLI");
+    child
+        .stdin
+        .take()
+        .expect("malformed stdin")
+        .write_all(b"not-json\n")
+        .expect("write malformed stdin");
+    let output = child
+        .wait_with_output()
+        .expect("wait malformed exchange CLI");
+    assert!(!output.status.success());
+    let result: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("malformed stdin still emits result JSON");
+    assert_eq!(result["status"], "refused");
+    assert_eq!(result["error"]["code"], "malformed_request");
+    let conn = Connection::open(&db).expect("reopen malformed exchange ledger");
+    let stored: (String, String, String) = conn
+        .query_row(
+            "SELECT invocation_id, status, error_code
+             FROM runner_exchange_records",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("malformed exchange receipt");
+    assert_eq!(
+        stored,
+        (
+            "unknown".into(),
+            "refused".into(),
+            "malformed_request".into()
+        )
+    );
+}
+
+#[test]
+fn runner_exchange_cli_fails_closed_when_receipt_cannot_persist() {
+    let root = temp_root("runner-exchange-ledger-failure");
+    let mut child = crucible()
+        .arg("runner-exchange")
+        .arg("execute")
+        .arg("--root")
+        .arg(&root)
+        .arg("--json")
+        .arg("--db")
+        .arg(&root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runner exchange with invalid ledger path");
+    child
+        .stdin
+        .take()
+        .expect("request stdin")
+        .write_all(b"not-json\n")
+        .expect("write malformed request");
+    let output = child.wait_with_output().expect("wait runner exchange CLI");
+    assert!(!output.status.success());
+    assert!(
+        output.stdout.is_empty(),
+        "an unpersisted execution must not emit a receipt"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("opening run database"));
+}
+
+#[test]
+fn runner_exchange_cli_never_initializes_canary_egress() {
+    let root = temp_root("runner-exchange-no-canary");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind Canary witness");
+    listener
+        .set_nonblocking(true)
+        .expect("set Canary witness nonblocking");
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let mut child = crucible()
+        .arg("runner-exchange")
+        .arg("execute")
+        .arg("--root")
+        .arg(&root)
+        .arg("--json")
+        .arg("--db")
+        .arg(root.join("runner-exchange.sqlite"))
+        .env("CANARY_ENDPOINT", endpoint)
+        .env("CANARY_API_KEY", "test-only")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn runner exchange CLI");
+    child
+        .stdin
+        .take()
+        .expect("request stdin")
+        .write_all(b"{}\n")
+        .expect("write invalid request");
+    let output = child.wait_with_output().expect("wait runner exchange CLI");
+    assert!(!output.status.success());
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(
+        listener
+            .accept()
+            .expect_err("runner exchange must not connect")
+            .kind(),
+        std::io::ErrorKind::WouldBlock
     );
 }

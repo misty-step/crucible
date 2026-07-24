@@ -1,7 +1,8 @@
 # Runner Exchange v1
 
-Status: core envelope implemented; process transport and runner integration are
-separate follow-up slices.
+Status: core envelope, bounded stdio process transport, durable SQLite receipts,
+and the explicit Harbor trial projection are implemented. The live Harbor
+runner path is unchanged.
 
 `crucible.runner_exchange_request.v1` and
 `crucible.runner_exchange_result.v1` are the language-neutral artifact waist
@@ -21,7 +22,7 @@ The request binds:
   and reasoning identities;
 - declared adapter capabilities;
 - a content-addressed workspace/input snapshot;
-- relative filesystem roots, deny-or-allowlist network authority, and
+- relative filesystem roots, explicit deny/anonymous/allowlist network authority, and
   credential **references** (`ref:<broker-path>`), never credential values;
 - timeout, output, CPU, memory, and storage limits;
 - repository, revision, and invocation provenance;
@@ -56,6 +57,75 @@ have none; a request that needs cost for its decision sets `require_cost=true`,
 which makes unknown cost a conformance failure while preserving explicit zero.
 The same rule applies to actual response-model identity.
 
+
+## Process transport
+
+The production process boundary is:
+
+    crucible runner-exchange execute --root <exchange-root> --db <ledger.sqlite> --json < request.json
+
+The request is the only stdin message. The executable and argument vector stay
+inside `adapter_payload` (`executable` plus `args`, or a `command` string/array)
+and are never interpreted through a shell. The driver accepts only this authority
+matrix:
+
+| Request authority | Local driver behavior |
+| --- | --- |
+| `network: "deny"` | Supported on macOS through an OS sandbox profile that denies network operations. |
+| `network: "anonymous"` | Refused before spawn. The local driver has no anonymous-network execution mode. |
+| `network: "allowlist"` | Refused before spawn. Host-name allowlists need a broker the local driver does not own. |
+| Credential references | Refused before spawn. The local driver never resolves or injects credentials. |
+| Filesystem roots exactly `input.workspace` | Supported. The workspace is the only writable root; symlinks are refused. The sandbox imports the OS runtime policy and denies user/config credential trees. |
+| Any other filesystem roots | Refused before spawn. |
+
+The driver clears the child environment and creates workspace-local HOME,
+USERPROFILE, XDG, TMP, AWS, Docker, and Kubernetes paths. The workspace must
+not contain a pre-existing `.crucible` directory. It verifies the streamed
+`crucible.runner-input.v1` manifest before it creates driver state.
+
+The driver opens the selected executable without following its final symlink,
+hashes and copies those bytes into a mode-`0500`, driver-owned temporary
+directory outside the workspace, rehashes the copy, and executes only that
+snapshot. The directory stays alive for the child lifetime and is removed
+afterward. The macOS sandbox grants that snapshot read/execute authority but
+not write authority, and denies process forks and network operations. Thus,
+local adapters must be single-process executables. A missing sandbox backend
+causes a refusal.
+
+`cpu_millicores` defines a cumulative CPU-time budget for the invocation:
+`timeout_ms * cpu_millicores / 1000`. It is not an instantaneous scheduler
+rate. A kernel CPU-time ceiling backs a process monitor, and final `wait4`
+resource usage prevents a short-lived process from escaping the CPU or peak-RSS
+check. Wall time, output size, process RSS, and aggregate workspace storage have
+bounded monitors; per-file output has a kernel size limit. The driver uses
+deadline-bounded pipe collection. It emits one result envelope for an invalid
+request or malformed stdin. Child JSON is validated against the request before
+success. A non-zero exit, timeout, missing evidence, or digest mismatch becomes
+an explicit failure status.
+
+Every successful invocation writes a JSON transcript with UTF-8 display fields
+and base64 byte fields. Before success, the driver opens each declared evidence
+file without following its final symlink. It copies the verified bytes into a
+read-only, content-addressed `.crucible/evidence/` snapshot and rewrites the
+result to those sealed paths. The driver adds measured process timing, exit
+code, requested and served model fields, and a transcript reference. Failed
+invocations return a structured result and remove partial `.crucible` state;
+they do not claim retained transcript evidence. Callers must provide a fresh
+workspace for each trial.
+
+Before stdout is emitted, the CLI stores the exact request and final typed
+result in the existing Crucible SQLite ledger. `--db` wins over
+`CRUCIBLE_DB`, which wins over `runs/local/crucible-runs.sqlite`. The
+`runner_exchange_records` table keeps queryable invocation, exchange, task,
+adapter, candidate, status, error, and timing columns plus lossless request and
+result JSON. A ledger write failure exits non-zero and emits no result
+envelope, so an unrecorded execution cannot masquerade as a durable receipt.
+
+`crucible_core::harbor_task_result_to_exchange` is the explicit Harbor adapter.
+It projects a completed Harbor receipt only when `trial.task_name` equals the
+request `task_id`. It does not add a `RunnerKind` or claim that the live
+`harbor_task` runner emits exchange results.
+
 ## Compatibility and validation
 
 The v1 reader rejects a different or missing `schema_version`. Additive unknown
@@ -82,12 +152,10 @@ execution error, additive fields, major-version mismatch, identity
 contradiction, path confinement, invalid limits/usage, and both example
 adapters.
 
-## Explicitly not implemented by this slice
+## Boundary still owned by Harbor
 
-This artifact contract does not spawn a subprocess, provision a sandbox,
-resolve a credential, copy an artifact, or mark a run trusted. Those are the
-next protocol children: a bounded stdin/stdout process driver, centralized
-capability/policy projection, and a real Harbor adapter that converts its trial
-receipt into this result. Until then, current `harbor_task` runs remain on their
-existing execution path and cannot claim the new receipt merely because this
-schema exists.
+The exchange driver does not reimplement Harbor or Docker. Harbor remains the
+authority for container provisioning and task-specific verifier behavior;
+`harbor_task` runs keep their existing execution path. The adapter projects a
+completed Harbor trial at the exchange boundary when a caller already has the
+trial receipt and content-addressed evidence.
