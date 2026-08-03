@@ -207,3 +207,5 @@ diffs that can embed proprietary code. Two standing rules, enforced differently:
   Eval run records — which embed real diffs and API-keyed transcripts — are
   written under `runs/` (gitignored in full), never committed raw; redact or
   allowlist before anything is published.
+
+Organization root context: @~/Development/misty-step/AGENTS.md
