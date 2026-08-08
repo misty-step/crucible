@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 use crate::eval_run::{EvalReport, PassAtKScore, RunReport, Score, RUN_REPORT_SCHEMA};
+use crate::runner_exchange::{canonical_agent_allowed_hosts_digest, canonical_agent_kwargs_digest};
 use crate::wilson_score;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -186,6 +187,15 @@ pub(crate) fn preflight_spec(spec: &EvalSpec, runner_kind: RunnerKind) -> anyhow
         anyhow::bail!(
             "{label} runner requires {article} {required:?} grader declared in graders.graders"
         );
+    }
+    if runner_kind == RunnerKind::HarborTask {
+        if let Some(RunnerSpec {
+            corpus: CorpusSpec::HarborTasks { config, .. },
+            ..
+        }) = spec.runner.as_ref()
+        {
+            validate_harbor_agent_selection(config)?;
+        }
     }
     Ok(())
 }
@@ -598,6 +608,51 @@ fn run_key_recall_cerberus_receipts(
 /// without letting a wedged container hang the whole benchmark run.
 const HARBOR_DEFAULT_JOB_TIMEOUT_MS: u64 = 1_800_000;
 
+#[derive(Debug)]
+struct HarborIdentity {
+    composition: String,
+    reasoning_effort: String,
+    network_authority: String,
+    agent_kwargs_digest: String,
+    agent_allowed_hosts_digest: String,
+}
+
+/// Derive only identity that the Harbor subprocess actually receives. Raw
+/// kwargs and host names stay out of the run report; canonical digests preserve
+/// exact differences without leaking configuration values into evidence.
+fn harbor_identity(config: &HarborRunConfig) -> anyhow::Result<HarborIdentity> {
+    let kwargs = serde_json::to_value(&config.agent_kwargs)
+        .context("serializing Harbor agent kwargs identity")?;
+    let hosts = serde_json::Value::Array(
+        config
+            .agent_allowed_hosts
+            .iter()
+            .cloned()
+            .map(serde_json::Value::String)
+            .collect(),
+    );
+    Ok(HarborIdentity {
+        composition: config
+            .agent_kwargs
+            .get("composition")
+            .cloned()
+            .unwrap_or_else(|| "unspecified".to_string()),
+        reasoning_effort: config
+            .agent_kwargs
+            .get("reasoning_effort")
+            .or_else(|| config.agent_kwargs.get("thinking"))
+            .cloned()
+            .unwrap_or_else(|| "unspecified".to_string()),
+        network_authority: if config.agent_allowed_hosts.is_empty() {
+            "none".to_string()
+        } else {
+            "agent_allowlist".to_string()
+        },
+        agent_kwargs_digest: canonical_agent_kwargs_digest(Some(&kwargs))?,
+        agent_allowed_hosts_digest: canonical_agent_allowed_hosts_digest(Some(&hosts))?,
+    })
+}
+
 fn run_harbor_task(
     spec: &EvalSpec,
     runner: &RunnerSpec,
@@ -629,13 +684,13 @@ fn run_harbor_task(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     validate_harbor_agent_selection(config)?;
+    let identity = harbor_identity(config)?;
     let spec_dir = config
         .agent_import_path
         .as_ref()
         .map(|_| resolve_harbor_spec_dir(spec_path))
         .transpose()?;
-    check_harbor_available()?;
-
+    let harbor_version = check_harbor_available()?;
     let jobs_root = out.join("harbor-jobs");
     let mut task_results = Vec::with_capacity(tasks.len());
     for (task, task_dir) in prepared_tasks {
@@ -661,6 +716,12 @@ fn run_harbor_task(
             agent: config.agent.clone(),
             agent_import_path: config.agent_import_path.clone(),
             model: config.model.clone(),
+            harbor_version,
+            composition: identity.composition,
+            reasoning_effort: identity.reasoning_effort,
+            network_authority: identity.network_authority,
+            agent_kwargs_digest: identity.agent_kwargs_digest,
+            agent_allowed_hosts_digest: identity.agent_allowed_hosts_digest,
             resource_envelope: config.resource_envelope,
             score: &score,
             totals: PromptTotals {
@@ -691,18 +752,30 @@ fn run_harbor_task(
 /// Refuse before spawning any subprocess when `harbor` or Docker aren't on
 /// this machine, with an actionable message instead of a raw spawn failure or
 /// a confusing mid-run Docker error.
-fn check_harbor_available() -> anyhow::Result<()> {
-    let harbor_ok = Command::new("harbor")
+const REQUIRED_HARBOR_VERSION: &str = "0.13.1";
+
+fn check_harbor_available() -> anyhow::Result<String> {
+    let harbor = Command::new("harbor")
         .arg("--version")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false);
-    if !harbor_ok {
+        .output()
+        .context("probing Harbor version")?;
+    let harbor_version = String::from_utf8_lossy(&harbor.stdout);
+    let harbor_version = format!(
+        "{}{}",
+        harbor_version,
+        String::from_utf8_lossy(&harbor.stderr)
+    );
+    if !harbor.status.success() {
         anyhow::bail!(
-            "harbor_task runner requires the `harbor` CLI on PATH (e.g. `uv tool install harbor` or `pip install harbor`); `harbor --version` did not succeed"
+            "harbor_task runner requires Harbor {REQUIRED_HARBOR_VERSION}; `harbor --version` failed: {}",
+            harbor_version.trim()
+        );
+    }
+    if harbor_version.split_whitespace().last() != Some(REQUIRED_HARBOR_VERSION) {
+        anyhow::bail!(
+            "harbor_task runner requires Harbor {REQUIRED_HARBOR_VERSION}; observed {:?}",
+            harbor_version.trim()
         );
     }
     let docker_ok = Command::new("docker")
@@ -718,7 +791,7 @@ fn check_harbor_available() -> anyhow::Result<()> {
             "harbor_task runner requires a running Docker daemon (e.g. Colima); `docker info` did not succeed"
         );
     }
-    Ok(())
+    Ok(harbor_version.trim().to_string())
 }
 
 /// Refuse a Harbor bind-mount source outside `$HOME`: Colima's default
@@ -790,6 +863,103 @@ fn validate_harbor_agent_selection(config: &HarborRunConfig) -> anyhow::Result<(
     {
         anyhow::bail!("harbor agent_import_path must not be blank");
     }
+    validate_harbor_agent_kwargs(&config.agent_kwargs)?;
+    validate_harbor_allowed_hosts(&config.agent_allowed_hosts)?;
+    Ok(())
+}
+
+fn validate_harbor_agent_kwargs(kwargs: &BTreeMap<String, String>) -> anyhow::Result<()> {
+    for (key, value) in kwargs {
+        if key.is_empty()
+            || key.starts_with('-')
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        {
+            anyhow::bail!("malformed Harbor agent kwarg key {:?}", key);
+        }
+        let reserved = key.to_ascii_lowercase().replace('-', "_");
+        if matches!(
+            reserved.as_str(),
+            "task"
+                | "task_id"
+                | "task_dir"
+                | "prompt"
+                | "input"
+                | "model"
+                | "model_name"
+                | "model_provider"
+                | "agent"
+                | "agent_import_path"
+                | "import_path"
+                | "pythonpath"
+                | "retries"
+                | "retry"
+                | "max_retries"
+                | "attempts"
+                | "max_attempts"
+                | "concurrency"
+                | "n_concurrent"
+                | "environment"
+                | "env"
+                | "network"
+                | "network_access"
+                | "allowed_hosts"
+                | "agent_allowed_hosts"
+                | "filesystem"
+                | "filesystem_roots"
+                | "workspace"
+                | "cwd"
+                | "working_dir"
+                | "job_name"
+                | "output"
+                | "output_dir"
+        ) {
+            anyhow::bail!("reserved Harbor agent kwarg key {:?}", key);
+        }
+        if value.is_empty()
+            || value.contains('=')
+            || value
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
+        {
+            anyhow::bail!("malformed Harbor agent kwarg value for key {:?}", key);
+        }
+    }
+    Ok(())
+}
+
+fn validate_harbor_allowed_hosts(hosts: &[String]) -> anyhow::Result<()> {
+    if hosts.windows(2).any(|pair| pair[0] >= pair[1]) {
+        anyhow::bail!("Harbor agent allowed hosts must be sorted and unique");
+    }
+    for host in hosts {
+        if host.is_empty()
+            || host.len() > 253
+            || host.eq_ignore_ascii_case("localhost")
+            || host.parse::<std::net::IpAddr>().is_ok()
+            || host.contains("://")
+            || host.chars().any(|character| {
+                character.is_whitespace()
+                    || character.is_control()
+                    || matches!(character, '/' | '?' | '#' | '@' | ':' | '*' | '[' | ']')
+            })
+        {
+            anyhow::bail!("malformed Harbor agent allowed host {:?}", host);
+        }
+        for label in host.split('.') {
+            if label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            {
+                anyhow::bail!("malformed Harbor agent allowed host {:?}", host);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -848,9 +1018,21 @@ fn build_harbor_command(
         // Auto-confirm host-environment-access prompts: this subprocess has
         // no interactive stdin, so an unconfirmed prompt would otherwise hang
         // until the timeout below kills it rather than failing fast.
-        .arg("-y");
+        .arg("-y")
+        .arg("-k")
+        .arg("1")
+        .arg("-n")
+        .arg("1")
+        .arg("--max-retries")
+        .arg("0");
     if let Some(model) = &config.model {
         command.arg("-m").arg(model);
+    }
+    for (key, value) in &config.agent_kwargs {
+        command.arg("--agent-kwarg").arg(format!("{key}={value}"));
+    }
+    for host in &config.agent_allowed_hosts {
+        command.arg("--allow-agent-host").arg(host);
     }
     Ok(command)
 }
@@ -927,6 +1109,7 @@ fn run_one_harbor_task(
         )
     })?;
     let trial_dir = trial_result.trial_dir;
+    ensure_harbor_trial_evidence_readable(&trial_dir)?;
     let result_json = trial_result.result_json;
 
     let outcome = derive_harbor_outcome(&result_json, &task.task_id)?;
@@ -1079,14 +1262,35 @@ fn read_harbor_trial_result(job_dir: &Path) -> anyhow::Result<HarborTrialResult>
     }
     let trial_dir = trial_dirs.remove(0);
     let result_path = trial_dir.join("result.json");
-    let bytes = std::fs::read(&result_path)
-        .with_context(|| format!("reading harbor trial result {}", result_path.display()))?;
+    let bytes = std::fs::read(&result_path).with_context(|| {
+        format!(
+            "trial_evidence_unreadable: reading harbor trial result {}",
+            result_path.display()
+        )
+    })?;
     let result_json: serde_json::Value = serde_json::from_slice(&bytes)
         .with_context(|| format!("parsing harbor trial result {}", result_path.display()))?;
     Ok(HarborTrialResult {
         trial_dir,
         result_json,
     })
+}
+
+fn ensure_harbor_trial_evidence_readable(trial_dir: &Path) -> anyhow::Result<()> {
+    for relative in [
+        "verifier/reward.json",
+        "verifier/reward.txt",
+        "verifier/test-stdout.txt",
+        "artifacts/manifest.json",
+    ] {
+        let path = trial_dir.join(relative);
+        if path.exists() {
+            std::fs::read(&path).with_context(|| {
+                format!("trial_evidence_unreadable: reading {}", path.display())
+            })?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -1100,6 +1304,15 @@ struct HarborRunEvidence<'a> {
     agent_import_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
+    /// Exact version output observed during the preflight probe.
+    harbor_version: String,
+    /// Agent composition and reasoning request as forwarded by agent kwargs.
+    composition: String,
+    reasoning_effort: String,
+    /// Network authority is the agent host policy this runner supplied.
+    network_authority: String,
+    agent_kwargs_digest: String,
+    agent_allowed_hosts_digest: String,
     /// The sandbox's declared [`crucible_core::ResourceEnvelope`] (backlog
     /// 974), when the corpus author configured one.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3893,6 +4106,8 @@ mod tests {
                     model: None,
                     job_timeout_ms: None,
                     resource_envelope: None,
+                    agent_kwargs: BTreeMap::new(),
+                    agent_allowed_hosts: Vec::new(),
                 },
                 tasks: vec![HarborTaskSpec {
                     task_id: "never-reached".to_string(),
@@ -3921,6 +4136,8 @@ mod tests {
             model: Some("openai/gpt-4o".to_string()),
             job_timeout_ms: None,
             resource_envelope: None,
+            agent_kwargs: BTreeMap::new(),
+            agent_allowed_hosts: Vec::new(),
         };
         let command = build_harbor_command(
             &config,
@@ -3946,6 +4163,12 @@ mod tests {
                 "--job-name",
                 "run",
                 "-y",
+                "-k",
+                "1",
+                "-n",
+                "1",
+                "--max-retries",
+                "0",
                 "-m",
                 "openai/gpt-4o",
             ]
@@ -3972,6 +4195,8 @@ mod tests {
             model: None,
             job_timeout_ms: None,
             resource_envelope: None,
+            agent_kwargs: BTreeMap::new(),
+            agent_allowed_hosts: Vec::new(),
         };
         let spec_dir = Path::new("/tmp/eval-spec");
         let command = build_harbor_command(
@@ -3998,6 +4223,12 @@ mod tests {
                 "--job-name",
                 "run",
                 "-y",
+                "-k",
+                "1",
+                "-n",
+                "1",
+                "--max-retries",
+                "0",
             ]
         );
         assert!(
@@ -4023,6 +4254,194 @@ mod tests {
     }
 
     #[test]
+    fn harbor_command_sorts_kwargs_and_forces_agent_host_controls() {
+        let config = HarborRunConfig {
+            agent: "omp".to_string(),
+            agent_import_path: None,
+            model: None,
+            job_timeout_ms: None,
+            resource_envelope: None,
+            agent_kwargs: BTreeMap::from([
+                ("thinking".to_string(), "high".to_string()),
+                ("composition".to_string(), "controlled_raw".to_string()),
+            ]),
+            agent_allowed_hosts: vec!["mint.tail5f5eb4.ts.net".to_string()],
+        };
+        let command = build_harbor_command(
+            &config,
+            Path::new("/tmp/task"),
+            Path::new("/tmp/jobs/task"),
+            None,
+        )
+        .unwrap();
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "run",
+                "-p",
+                "/tmp/task",
+                "-a",
+                "omp",
+                "-o",
+                "/tmp/jobs/task",
+                "--job-name",
+                "run",
+                "-y",
+                "-k",
+                "1",
+                "-n",
+                "1",
+                "--max-retries",
+                "0",
+                "--agent-kwarg",
+                "composition=controlled_raw",
+                "--agent-kwarg",
+                "thinking=high",
+                "--allow-agent-host",
+                "mint.tail5f5eb4.ts.net",
+            ]
+        );
+    }
+
+    #[test]
+    fn harbor_identity_changes_when_agent_kwargs_change() {
+        let base = HarborRunConfig {
+            agent: "omp".to_string(),
+            agent_import_path: None,
+            model: Some("openrouter/openai/example".to_string()),
+            job_timeout_ms: None,
+            resource_envelope: None,
+            agent_kwargs: BTreeMap::from([(
+                "composition".to_string(),
+                "controlled_raw".to_string(),
+            )]),
+            agent_allowed_hosts: vec!["mint.tail5f5eb4.ts.net".to_string()],
+        };
+        let mut changed = base.clone();
+        changed
+            .agent_kwargs
+            .insert("thinking".to_string(), "high".to_string());
+
+        let first = super::harbor_identity(&base).expect("base identity");
+        let second = super::harbor_identity(&changed).expect("changed identity");
+        assert_ne!(first.agent_kwargs_digest, second.agent_kwargs_digest);
+        assert_ne!(first.reasoning_effort, second.reasoning_effort);
+    }
+
+    #[test]
+    fn harbor_identity_changes_when_allowed_hosts_change() {
+        let base = HarborRunConfig {
+            agent: "omp".to_string(),
+            agent_import_path: None,
+            model: None,
+            job_timeout_ms: None,
+            resource_envelope: None,
+            agent_kwargs: BTreeMap::new(),
+            agent_allowed_hosts: vec!["mint.tail5f5eb4.ts.net".to_string()],
+        };
+        let mut changed = base.clone();
+        changed
+            .agent_allowed_hosts
+            .push("api.example.test".to_string());
+        changed.agent_allowed_hosts.sort();
+
+        let first = super::harbor_identity(&base).expect("base identity");
+        let second = super::harbor_identity(&changed).expect("changed identity");
+        assert_ne!(
+            first.agent_allowed_hosts_digest,
+            second.agent_allowed_hosts_digest
+        );
+        assert_eq!(first.network_authority, "agent_allowlist");
+        assert_eq!(second.network_authority, "agent_allowlist");
+    }
+
+    #[test]
+    fn harbor_command_rejects_reserved_and_malformed_agent_kwargs() {
+        for key in [
+            "task",
+            "model",
+            "agent_import_path",
+            "max_retries",
+            "n_concurrent",
+            "network",
+        ] {
+            let config = HarborRunConfig {
+                agent: "omp".to_string(),
+                agent_import_path: None,
+                model: None,
+                job_timeout_ms: None,
+                resource_envelope: None,
+                agent_kwargs: BTreeMap::from([(key.to_string(), "value".to_string())]),
+                agent_allowed_hosts: Vec::new(),
+            };
+            let err = build_harbor_command(
+                &config,
+                Path::new("/tmp/task"),
+                Path::new("/tmp/jobs"),
+                None,
+            )
+            .expect_err("reserved agent kwarg must be refused");
+            assert!(err.to_string().contains("reserved"), "{key}: {err}");
+        }
+        for (key, value) in [
+            ("bad key", "value"),
+            ("thinking", "high value"),
+            ("thinking", "high=value"),
+        ] {
+            let config = HarborRunConfig {
+                agent: "omp".to_string(),
+                agent_import_path: None,
+                model: None,
+                job_timeout_ms: None,
+                resource_envelope: None,
+                agent_kwargs: BTreeMap::from([(key.to_string(), value.to_string())]),
+                agent_allowed_hosts: Vec::new(),
+            };
+            assert!(build_harbor_command(
+                &config,
+                Path::new("/tmp/task"),
+                Path::new("/tmp/jobs"),
+                None
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn harbor_command_rejects_unsafe_or_unsorted_agent_hosts() {
+        for hosts in [
+            vec!["localhost".to_string()],
+            vec!["127.0.0.1".to_string()],
+            vec!["https://mint.tail5f5eb4.ts.net".to_string()],
+            vec!["*.example.com".to_string()],
+            vec!["mint.tail5f5eb4.ts.net:443".to_string()],
+            vec!["z.example.com".to_string(), "a.example.com".to_string()],
+            vec!["a.example.com".to_string(), "a.example.com".to_string()],
+        ] {
+            let config = HarborRunConfig {
+                agent: "omp".to_string(),
+                agent_import_path: None,
+                model: None,
+                job_timeout_ms: None,
+                resource_envelope: None,
+                agent_kwargs: BTreeMap::new(),
+                agent_allowed_hosts: hosts,
+            };
+            assert!(build_harbor_command(
+                &config,
+                Path::new("/tmp/task"),
+                Path::new("/tmp/jobs"),
+                None
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
     fn harbor_command_rejects_blank_custom_agent_import_before_spawn() {
         let config = HarborRunConfig {
             agent: "omp-local-label".to_string(),
@@ -4030,6 +4449,8 @@ mod tests {
             model: None,
             job_timeout_ms: None,
             resource_envelope: None,
+            agent_kwargs: BTreeMap::new(),
+            agent_allowed_hosts: Vec::new(),
         };
         let err = build_harbor_command(
             &config,

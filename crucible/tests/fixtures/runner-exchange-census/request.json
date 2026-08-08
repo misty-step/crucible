@@ -1,0 +1,21 @@
+{
+  "schema_version": "crucible.runner_exchange_request.v1",
+  "exchange_id": "census-exchange-001",
+  "task_id": "iron-forest-go-checkruns-array",
+  "adapter": {"name": "crucible.harbor_agents.OmpAgent", "version": "17.2.11", "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+  "candidate": {
+    "kind": "agent",
+    "harness": "omp",
+    "harness_version": "17.2.11",
+    "model": {"provider": "openrouter/deepseek", "name": "deepseek-v4-flash-0731"},
+    "reasoning_effort": "high",
+    "toolset_hash": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "capabilities": ["workspace_edit", "transcript", "usage"],
+  "input": {"workspace": "workspace", "instruction": "workspace/instruction.md", "context": [], "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+  "authority": {"filesystem_roots": ["workspace"], "network": "deny", "allowed_hosts": [], "credential_refs": []},
+  "limits": {"timeout_ms": 900000, "max_output_bytes": 1048576, "cpu_millicores": 1000, "memory_mb": 512, "storage_mb": 1024},
+  "provenance": {"repo": "iron-forest", "git_sha": "e98569f48664759242b062a5a46910c03375c0ed", "invocation_id": "census-invocation-001"},
+  "trust": {"required_evidence_kinds": ["final_state", "transcript"], "require_transcript": true, "require_usage": true, "require_cost": false, "require_response_model": true},
+  "adapter_payload": {}
+}

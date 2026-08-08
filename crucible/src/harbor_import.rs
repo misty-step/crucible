@@ -21,6 +21,7 @@ use crucible_core::{
     AggregationMethod, CorpusSpec, EvalSpec, Grader, GraderKind, GraderManifest, HarborRunConfig,
     HarborTaskSpec, RunnerKind, RunnerSpec, UncertaintyRule, EVAL_SPEC_SCHEMA,
 };
+use std::collections::BTreeMap;
 
 use crate::spec_save::{resolve_out_path, slugify, validate_and_maybe_write};
 use crate::validate::ValidationReport;
@@ -184,6 +185,8 @@ fn import_harbor(args: &HarborImportArgs) -> anyhow::Result<HarborImportReport> 
                     model: args.model.clone(),
                     job_timeout_ms: None,
                     resource_envelope: None,
+                    agent_kwargs: BTreeMap::new(),
+                    agent_allowed_hosts: Vec::new(),
                 },
                 tasks,
             },

@@ -1,0 +1,2 @@
+{"type":"thinking_level_change","thinkingLevel":"high"}
+{"type":"message_end","message":{"role":"assistant","provider":"openrouter","model":"openai/ok","stopReason":"stop"}}

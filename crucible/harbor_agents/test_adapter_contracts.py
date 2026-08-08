@@ -1,0 +1,864 @@
+from __future__ import annotations
+import asyncio
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import types
+import unittest
+
+from .adapter_common import (
+    MAX_TURNS,
+    MINT_OPENROUTER_BASE_URL,
+    PRIME_KERNEL_WRAPPER,
+    TIMEOUT_SECONDS,
+    build_argv,
+    config_digest,
+    guard_argv,
+    mint_environment,
+    models_json,
+    sha256_text,
+    settings_json,
+    shell_exec,
+    tool_manifest_for,
+)
+
+
+
+ROOT = Path(__file__).resolve().parent
+GUARD = ROOT / "process_guard.py"
+HELP_CAPTURE = ROOT / "fixtures" / "host_help.json"
+
+
+def run_guard(
+    tmp: Path,
+    *,
+    timeout: float,
+    producer: str,
+    expected: str | None = None,
+    requested_effort: str | None = None,
+    composition: str = "controlled_raw",
+    adapter: str = "fake",
+    version: str = "fake",
+):
+    if composition != "native_default":
+        expected = "openrouter/openai/ok" if expected is None else expected
+        requested_effort = "high" if requested_effort is None else requested_effort
+    transcript = tmp / "transcript.jsonl"
+    attestation = tmp / "attestation.json"
+    controlled_manifest = {
+        "prime": "ipython",
+        "pi": "read,edit,write",
+        "omp": "read,edit,write",
+    }.get(adapter, "read,edit,write")
+    manifest = tool_manifest_for(adapter, composition, version, controlled_manifest)
+    argv = [
+        sys.executable,
+        str(GUARD),
+        "--adapter",
+        adapter,
+        "--transcript",
+        str(transcript),
+        "--attestation",
+        str(attestation),
+        "--composition",
+        composition,
+    ]
+    if expected:
+        argv += ["--provider-route", expected]
+    if requested_effort:
+        argv += ["--reasoning-level", requested_effort]
+    argv += [
+        "--version",
+        version,
+        "--turn-limit",
+        str(MAX_TURNS),
+        "--timeout-seconds",
+        str(timeout),
+        "--tool-manifest-digest",
+        sha256_text(manifest),
+        "--config-digest",
+        sha256_text(settings_json("omp")),
+    ]
+    if expected:
+        argv += ["--expected-identity", expected]
+    argv += [
+        "--",
+        sys.executable,
+        "-c",
+        producer,
+    ]
+    result = subprocess.run(argv, text=True, capture_output=True, check=False)
+    record = json.loads(attestation.read_text())
+    return result, record, transcript.read_text()
+
+
+def adapter_classes():
+    try:
+        from .omp_agent import OmpAgent
+        from .pi_agent import PiAgent
+        from .prime_agent import PrimeAgent
+        return (OmpAgent, PiAgent, PrimeAgent)
+    except ModuleNotFoundError as error:
+        if error.name != "harbor":
+            raise
+
+    class FakeBaseInstalledAgent:
+        def __init__(self, logs_dir, model_name=None, version=None, extra_env=None, **kwargs):
+            self.logs_dir = Path(logs_dir)
+            self.model_name = model_name
+            self._version = version
+            self._extra_env = extra_env or {}
+
+        def _get_env(self, name):
+            return self._extra_env.get(name)
+
+    installed_base = types.ModuleType("harbor.agents.installed.base")
+    installed_base.BaseInstalledAgent = FakeBaseInstalledAgent
+    installed_base.with_prompt_template = lambda function: function
+    for name in (
+        "harbor",
+        "harbor.agents",
+        "harbor.agents.installed",
+        "harbor.environments",
+        "harbor.models",
+        "harbor.models.agent",
+    ):
+        sys.modules.setdefault(name, types.ModuleType(name))
+    sys.modules["harbor.agents.installed.base"] = installed_base
+    environment_base = types.ModuleType("harbor.environments.base")
+    environment_base.BaseEnvironment = object
+    sys.modules["harbor.environments.base"] = environment_base
+    context_module = types.ModuleType("harbor.models.agent.context")
+    context_module.AgentContext = object
+    sys.modules["harbor.models.agent.context"] = context_module
+    from .omp_agent import OmpAgent
+    from .pi_agent import PiAgent
+    from .prime_agent import PrimeAgent
+    return (OmpAgent, PiAgent, PrimeAgent)
+
+
+class AdapterContractTests(unittest.TestCase):
+    def test_host_help_accepts_only_captured_supported_shapes(self):
+        capture = json.loads(HELP_CAPTURE.read_text())
+        for command, contract in capture.items():
+            version = subprocess.run([command, "--version"], text=True, capture_output=True, check=False)
+            self.assertEqual(version.returncode, 0, version.stderr)
+            self.assertIn(contract["version"], version.stdout + version.stderr)
+            result = subprocess.run([command, "--help"], text=True, capture_output=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            help_text = result.stdout + result.stderr
+            for marker in contract["required"]:
+                self.assertIn(marker, help_text, f"{command} help lost {marker}")
+            for removed in contract["removed"]:
+                pattern = rf"(?<![A-Za-z0-9_-]){re.escape(removed)}(?![A-Za-z0-9_-])"
+                self.assertIsNone(re.search(pattern, help_text), f"{command} help accepts removed {removed}")
+
+    def test_prime_command_shape(self):
+        command = build_argv(
+            "prime",
+            composition="controlled_raw",
+            provider="openrouter",
+            model="openai/ok",
+            thinking="high",
+            instruction="task",
+        )
+        self.assertEqual(
+            command,
+            [
+                "prime-agent",
+                "--mode",
+                "json",
+                "--tools",
+                "ipython",
+                "--no-session",
+                "--no-context-files",
+                "--no-extensions",
+                "--no-prompt-templates",
+                "--no-skills",
+                "--no-themes",
+                "--thinking",
+                "high",
+                "--model",
+                "openrouter/openai/ok",
+                "-p",
+                "task",
+            ],
+        )
+        self.assertNotIn("--provider", command)
+
+    def test_pi_command_shape(self):
+        command = build_argv(
+            "pi",
+            composition="controlled_raw",
+            provider="openrouter",
+            model="openai/ok",
+            thinking="high",
+            instruction="task",
+        )
+        self.assertEqual(
+            command,
+            [
+                "pi",
+                "--mode",
+                "json",
+                "--no-session",
+                "--tools",
+                "read,edit,write",
+                "--no-context-files",
+                "--no-extensions",
+                "--no-prompt-templates",
+                "--no-skills",
+                "--no-themes",
+                "--thinking",
+                "high",
+                "--provider",
+                "openrouter",
+                "--model",
+                "openai/ok",
+                "-p",
+                "task",
+            ],
+        )
+
+    def test_omp_command_shape(self):
+        command = build_argv(
+            "omp",
+            composition="controlled_raw",
+            provider="openrouter",
+            model="openai/ok",
+            thinking="high",
+            instruction="task",
+            profile="crucible-test",
+        )
+        self.assertEqual(
+            command,
+            [
+                "omp",
+                "--profile",
+                "crucible-test",
+                "--mode",
+                "json",
+                "--no-session",
+                "--no-lsp",
+                "--no-pty",
+                "--tools",
+                "read,edit,write",
+                "--max-time",
+                "900",
+                "--no-extensions",
+                "--no-rules",
+                "--no-skills",
+                "--approval-mode",
+                "yolo",
+                "--thinking",
+                "high",
+                "--provider",
+                "openrouter",
+                "--model",
+                "openai/ok",
+                "-p",
+                "task",
+            ],
+        )
+
+    def test_native_argv_has_no_manifest_overrides(self):
+        expected = {
+            "prime": ["prime-agent", "--mode", "json", "--no-session", "-p", "task"],
+            "pi": ["pi", "--mode", "json", "--no-session", "-p", "task"],
+            "omp": [
+                "omp",
+                "--profile",
+                "crucible-test",
+                "--mode",
+                "json",
+                "--no-session",
+                "--max-time",
+                "900",
+                "-p",
+                "task",
+            ],
+        }
+        for adapter, expected_argv in expected.items():
+            kwargs = {"profile": "crucible-test"} if adapter == "omp" else {}
+            native = build_argv(
+                adapter,
+                composition="native_default",
+                provider="openrouter",
+                model="openai/ok",
+                thinking="high",
+                instruction="task",
+                **kwargs,
+            )
+            self.assertEqual(native, expected_argv)
+
+    def test_native_settings_are_retry_only(self):
+        for adapter in ("prime", "pi", "omp"):
+            settings = settings_json(adapter, composition="native_default")
+            self.assertNotIn("defaultProvider", settings)
+            self.assertNotIn("defaultModel", settings)
+            self.assertNotIn("defaultThinkingLevel", settings)
+            self.assertNotIn("modelRoles", settings)
+            self.assertIn("retry", settings)
+            if adapter != "omp":
+                parsed = json.loads(settings)
+                self.assertEqual(parsed["retry"]["maxRetries"], 0)
+
+    def test_controlled_settings_remain_retry_free(self):
+        for adapter in ("prime", "pi", "omp"):
+            settings = settings_json(adapter, composition="controlled_raw")
+            if adapter == "omp":
+                settings = json.loads(settings)
+            else:
+                settings = json.loads(settings)
+            self.assertFalse(settings["retry"]["enabled"])
+            self.assertEqual(settings["retry"]["maxRetries"], 0)
+
+    def test_controlled_catalog_is_mint_routed_and_exact(self):
+        model_name = "openrouter/deepseek/deepseek-v4-flash"
+        for adapter in ("prime", "pi", "omp"):
+            with self.subTest(adapter=adapter):
+                catalog = json.loads(models_json(adapter, model_name, "high"))
+                provider = catalog["providers"]["openrouter"]
+                self.assertEqual(provider["baseUrl"], MINT_OPENROUTER_BASE_URL)
+                self.assertEqual(provider["api"], "openai-completions")
+                self.assertEqual(
+                    provider["apiKey"], "OPENROUTER_API_KEY" if adapter == "prime" else "$OPENROUTER_API_KEY"
+                )
+                self.assertNotIn("sk-", json.dumps(catalog))
+                model = provider["models"]
+                self.assertEqual([entry["id"] for entry in model], ["deepseek/deepseek-v4-flash"])
+                self.assertTrue(model[0]["reasoning"])
+                self.assertEqual(model[0]["thinkingLevelMap"], {"high": "high"})
+                self.assertFalse(model[0]["compat"]["openRouterRouting"]["allow_fallbacks"])
+
+                settings = settings_json(adapter, composition="controlled_raw")
+                self.assertNotEqual(config_digest(settings), config_digest(settings, json.dumps(catalog)))
+
+    def test_controlled_adapters_write_catalog_beside_settings(self):
+        model_name = "openrouter/deepseek/deepseek-v4-flash"
+        adapters = zip(adapter_classes(), ("omp.jsonl", "pi.jsonl", "prime.jsonl"))
+        for adapter_class, output_name in adapters:
+            with self.subTest(adapter=adapter_class.name()), tempfile.TemporaryDirectory() as directory:
+                logs_dir = Path(directory)
+                agent = adapter_class(
+                    logs_dir=logs_dir,
+                    model_name=model_name,
+                    composition="controlled_raw",
+                    thinking="high",
+                )
+                captured = {}
+
+                async def fake_exec(environment, *, command, env=None):
+                    captured["command"] = command
+                    captured["env"] = env
+                    (logs_dir / output_name).write_text(
+                        '{"type":"message_end","message":{"role":"assistant"}}\n'
+                    )
+
+                agent.exec_as_agent = fake_exec
+                asyncio.run(agent.run("task", object(), object()))
+                if adapter_class.name() == "omp":
+                    self.assertIn("config.yml", captured["command"])
+                    self.assertNotIn("settings.json", captured["command"])
+                else:
+                    self.assertIn("settings.json", captured["command"])
+                self.assertIn("models.json", captured["command"])
+                self.assertIn(MINT_OPENROUTER_BASE_URL, captured["command"])
+                self.assertIn("deepseek/deepseek-v4-flash", captured["command"])
+                self.assertNotIn("sk-", captured["command"])
+
+
+    def test_native_adapters_require_no_harbor_selectors(self):
+        for adapter_class in adapter_classes():
+            with self.subTest(adapter=adapter_class.name()):
+                common = {"logs_dir": Path(tempfile.gettempdir()), "model_name": None}
+                adapter_class(**common, composition="native_default")
+                for kwargs in (
+                    {"model_name": "openrouter/openai/override"},
+                    {"thinking": "high"},
+                    {"default_model": "openrouter/openai/ok"},
+                    {"default_effort": "high"},
+                ):
+                    with self.assertRaises(ValueError):
+                        adapter_class(
+                            logs_dir=Path(tempfile.gettempdir()),
+                            composition="native_default",
+                            **kwargs,
+                        )
+
+    def test_native_adapters_do_not_emit_guard_expectations(self):
+        adapters = zip(
+            adapter_classes(),
+            ("omp.jsonl", "pi.jsonl", "prime.jsonl"),
+        )
+        forbidden = (
+            "--provider-route",
+            "--reasoning-level",
+            "--expected-identity",
+            "--provider ",
+            "--model ",
+            "--thinking ",
+            "--tools ",
+            "--no-lsp",
+            "--no-pty",
+            "--no-context-files",
+            "--no-extensions",
+            "--no-prompt-templates",
+            "--no-skills",
+            "--no-themes",
+            "--no-rules",
+            "--approval-mode",
+            "models.json",
+        )
+        for adapter_class, output_name in adapters:
+            with self.subTest(adapter=adapter_class.name()):
+                with tempfile.TemporaryDirectory() as directory:
+                    logs_dir = Path(directory)
+                    agent = adapter_class(logs_dir=logs_dir, composition="native_default")
+                    captured = {}
+
+                    async def fake_exec(environment, *, command, env=None):
+                        captured["command"] = command
+                        captured["env"] = env
+                        (logs_dir / output_name).write_text(
+                            '{"type":"message_end","message":{"role":"assistant"}}\n'
+                        )
+
+                    agent.exec_as_agent = fake_exec
+                    asyncio.run(agent.run("task", object(), object()))
+                    self.assertFalse(any(marker in captured["command"] for marker in forbidden), captured["command"])
+                    expected_env = mint_environment()
+                    if adapter_class.name() == "prime":
+                        expected_env["PRIME_AGENT_KERNEL_PYTHON"] = "/usr/local/bin/crucible-prime-kernel-wrapper"
+                    self.assertEqual(captured["env"], expected_env)
+
+    def test_manifest_attestation_distinguishes_native_and_controlled(self):
+        versions = {"prime": "0.7.0", "pi": "0.83.0", "omp": "17.2.11"}
+        controlled_manifests = {
+            "prime": "ipython",
+            "pi": "read,edit,write",
+            "omp": "read,edit,write",
+        }
+        stream = (ROOT / "fixtures" / "streams" / "native-success.jsonl").read_text()
+        producer = f"import sys; sys.stdout.write({stream!r}); sys.stdout.flush()"
+        for adapter, version in versions.items():
+            with self.subTest(adapter=adapter), tempfile.TemporaryDirectory() as directory:
+                native_result, native, _ = run_guard(
+                    Path(directory),
+                    timeout=5,
+                    producer=producer,
+                    composition="native_default",
+                    adapter=adapter,
+                    version=version,
+                )
+                self.assertEqual(native_result.returncode, 0)
+                native_manifest = f"native-default:{adapter}:{version}"
+                self.assertEqual(native["tool_manifest_digest"], sha256_text(native_manifest))
+                self.assertEqual(native["tool_manifest_source"], "versioned_native_default")
+
+                controlled_result, controlled, _ = run_guard(
+                    Path(directory),
+                    timeout=5,
+                    producer=producer,
+                    adapter=adapter,
+                    version=version,
+                )
+                self.assertEqual(controlled_result.returncode, 0)
+                self.assertEqual(
+                    controlled["tool_manifest_digest"], sha256_text(controlled_manifests[adapter])
+                )
+                self.assertEqual(controlled["tool_manifest_source"], "requested_allowlist")
+                self.assertNotEqual(native["tool_manifest_digest"], controlled["tool_manifest_digest"])
+
+    def test_adapters_reject_removed_native_defaults(self):
+        for adapter_class in adapter_classes():
+            with self.subTest(adapter=adapter_class.name()):
+                with self.assertRaises(ValueError):
+                    adapter_class(
+                        logs_dir=Path(tempfile.gettempdir()),
+                        composition="controlled_raw",
+                        default_model="openrouter/openai/ok",
+                    )
+
+
+    def test_wrapper_argv(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run(
+                [
+                    str(ROOT / "prime_kernel_wrapper.sh"),
+                    "-c",
+                    "import sys; print(repr(sys.argv[1:]))",
+                    "--",
+                    "first",
+                    "two words",
+                ],
+                env={"PATH": "/usr/bin:/bin", "PRIME_TASK_WORKSPACE": directory},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "['--', 'first', 'two words']")
+
+    def test_wrapper_ignores_ambient_workspace_override(self):
+        with tempfile.TemporaryDirectory() as workspace, tempfile.TemporaryDirectory() as ambient:
+            result = subprocess.run(
+                [
+                    str(ROOT / "prime_kernel_wrapper.sh"),
+                    "-c",
+                    "import os; print(os.getcwd()); print(os.getenv('PRIME_TASK_WORKSPACE')); print(os.getenv('PRIME_AGENT_KERNEL_PYTHON'))",
+                ],
+                cwd=workspace,
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "PRIME_TASK_WORKSPACE": ambient,
+                    "PRIME_AGENT_KERNEL_PYTHON": str(Path(ambient) / "python"),
+                },
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), ["/workspace", "None", "None"])
+
+    def test_prime_run_ignores_ambient_wrapper_and_workspace(self):
+        PrimeAgent = adapter_classes()[2]
+        with tempfile.TemporaryDirectory() as directory:
+            logs_dir = Path(directory)
+            agent = PrimeAgent(
+                logs_dir=logs_dir,
+                composition="controlled_raw",
+                model_name="openrouter/openai/ok",
+                thinking="high",
+                extra_env={
+                    "PRIME_AGENT_KERNEL_PYTHON": "/tmp/ambient-python",
+                    "PRIME_TASK_WORKSPACE": "/tmp/ambient-workspace",
+                },
+            )
+            captured = {}
+
+            async def fake_exec(environment, *, command, env=None):
+                captured["command"] = command
+                captured["env"] = env
+                (logs_dir / "prime.jsonl").write_text(
+                    '{"type":"message_end","message":{"role":"assistant"}}\n'
+                )
+
+            agent.exec_as_agent = fake_exec
+            asyncio.run(agent.run("task", object(), object()))
+            self.assertEqual(captured["env"]["PRIME_AGENT_KERNEL_PYTHON"], PRIME_KERNEL_WRAPPER)
+            self.assertIn('workspace="$(pwd -P)"; export PRIME_TASK_WORKSPACE="$workspace"', captured["command"])
+            self.assertIn(f"export PRIME_AGENT_KERNEL_PYTHON={PRIME_KERNEL_WRAPPER}", captured["command"])
+            self.assertNotIn("/tmp/ambient-python", captured["command"])
+            self.assertNotIn("/tmp/ambient-workspace", captured["command"])
+
+    def test_turn_thirteen_is_killed_and_streamed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            stream = (ROOT / "fixtures" / "streams" / "turn-13.jsonl").read_text()
+            producer = f"import sys, time; sys.stdout.write({stream!r}); sys.stdout.flush(); time.sleep(2)"
+            result, record, transcript = run_guard(tmp, timeout=5, producer=producer)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(record["reason"], "turn_limit_exceeded")
+            self.assertEqual(record["turn_count"], 13)
+            self.assertEqual(len(transcript.splitlines()), 13)
+
+    def test_timeout_kills_process_group(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            marker = tmp / "child-survived"
+            child_code = f"import time; time.sleep(2); open({str(marker)!r}, 'w').write('survived')"
+            stream = (ROOT / "fixtures" / "streams" / "timeout.jsonl").read_text()
+            producer = (
+                "import subprocess, sys, time; "
+                f"subprocess.Popen([sys.executable, '-c', {child_code!r}]); "
+                f"sys.stdout.write({stream!r}); sys.stdout.flush(); time.sleep(2)"
+            )
+            result, record, transcript = run_guard(tmp, timeout=0.1, producer=producer)
+            self.assertEqual(result.returncode, 124)
+            self.assertEqual(record["reason"], "timeout")
+            self.assertEqual(record["turn_count"], 0)
+            self.assertEqual(transcript.strip(), "started")
+            time.sleep(0.2)
+            self.assertFalse(marker.exists(), "timeout guard must kill the process group")
+
+
+    def test_fallback_identity_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stream = (ROOT / "fixtures" / "streams" / "identity.jsonl").read_text()
+            producer = f"import sys; sys.stdout.write({stream!r}); sys.stdout.flush()"
+            result, record, _ = run_guard(Path(directory), timeout=5, producer=producer)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(record["reason"], "identity_mismatch")
+            self.assertEqual(record["fallback_count"], 1)
+            self.assertEqual(record["expected_identity"], "openrouter/openai/ok")
+            self.assertEqual(record["observed_identities"], ["openrouter/openai/fallback"])
+
+    def test_explicit_fallback_marker_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stream = (ROOT / "fixtures" / "streams" / "fallback.jsonl").read_text()
+            producer = f"import sys; sys.stdout.write({stream!r}); sys.stdout.flush()"
+            result, record, _ = run_guard(Path(directory), timeout=5, producer=producer)
+            self.assertEqual(record["reason"], "fallback_detected")
+            self.assertEqual(record["fallback_count"], 1)
+            self.assertEqual(record["expected_identity"], "openrouter/openai/ok")
+            self.assertEqual(record["observed_identities"], ["openrouter/openai/ok"])
+
+    def test_provider_error_fails_attestation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stream = (ROOT / "fixtures" / "streams" / "provider-error.jsonl").read_text()
+            producer = f"import sys; sys.stdout.write({stream!r}); sys.stdout.flush()"
+            result, record, transcript = run_guard(Path(directory), timeout=5, producer=producer)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(record["status"], "failed")
+            self.assertEqual(record["reason"], "provider_error")
+            self.assertNotEqual(record["exit_code"], 0)
+            self.assertIn('"stopReason":"error"', transcript)
+
+    def test_identity_attestation_requires_and_sorts_observations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            producer = (
+                "import json, sys; "
+                "events = ["
+                "{'type':'message_end','message':{'role':'assistant','provider':'openrouter','model':'z'}},"
+                "{'type':'message_end','message':{'role':'assistant','provider':'openrouter','model':'a'}}"
+                "]; sys.stdout.write(''.join(json.dumps(event)+'\\n' for event in events))"
+            )
+            result, record, _ = run_guard(Path(directory), timeout=5, producer=producer, expected="")
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(record["status"], "passed")
+            self.assertIsNone(record["expected_identity"])
+            self.assertEqual(record["observed_identities"], ["openrouter/a", "openrouter/z"])
+
+        with tempfile.TemporaryDirectory() as directory:
+            producer = (
+                "import sys; sys.stdout.write("
+                "'{\\\"type\\\":\\\"message_end\\\",\\\"message\\\":{\\\"role\\\":\\\"assistant\\\"}}'"
+                ")"
+            )
+            result, record, _ = run_guard(Path(directory), timeout=5, producer=producer)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(record["reason"], "identity_missing")
+            self.assertEqual(record["observed_identities"], [])
+
+
+    def test_native_guard_resolves_pinned_effort_without_jsonl_effort(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stream = (ROOT / "fixtures" / "streams" / "native-success.jsonl").read_text()
+            producer = f"import sys; sys.stdout.write({stream!r}); sys.stdout.flush()"
+            result, record, _ = run_guard(
+                Path(directory),
+                timeout=5,
+                producer=producer,
+                composition="native_default",
+                adapter="prime",
+                version="0.7.0",
+            )
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(record["status"], "passed")
+            self.assertEqual(record["provider_route"], "openrouter/openai/ok")
+            self.assertEqual(record["observed_identities"], ["openrouter/openai/ok"])
+            self.assertEqual(record["observed_efforts"], [])
+            self.assertEqual(record["effort"], "medium")
+            self.assertEqual(record["effort_source"], "versioned_builtin_default")
+            self.assertIsNone(record["expected_identity"])
+
+    def test_native_guard_rejects_missing_and_mixed_identity(self):
+        for fixture, reason in (
+            ("native-missing.jsonl", "native_identity_missing"),
+            ("native-mixed.jsonl", "native_identity_mixed"),
+        ):
+            with self.subTest(fixture=fixture), tempfile.TemporaryDirectory() as directory:
+                stream = (ROOT / "fixtures" / "streams" / fixture).read_text()
+                producer = f"import sys; sys.stdout.write({stream!r}); sys.stdout.flush()"
+                result, record, _ = run_guard(
+                    Path(directory),
+                    timeout=5,
+                    producer=producer,
+                    composition="native_default",
+                    adapter="pi",
+                    version="0.83.0",
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(record["reason"], reason)
+
+    def test_native_guard_parses_effort_shapes_and_rejects_mixed_effort(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stream = (ROOT / "fixtures" / "streams" / "native-effort.jsonl").read_text()
+            producer = f"import sys; sys.stdout.write({stream!r}); sys.stdout.flush()"
+            result, record, _ = run_guard(
+                Path(directory),
+                timeout=5,
+                producer=producer,
+                composition="native_default",
+                adapter="omp",
+                version="17.2.11",
+            )
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(record["observed_efforts"], ["high"])
+            self.assertEqual(record["effort"], "high")
+            self.assertEqual(record["effort_source"], "observed_jsonl")
+
+        with tempfile.TemporaryDirectory() as directory:
+            producer = (
+                "import json, sys; events = ["
+                "{'type':'thinking_level_change','thinkingLevel':'high'},"
+                "{'type':'message_end','message':{'role':'assistant','provider':'openrouter','model':'openai/ok','reasoning_effort':'low'}}"
+                "]; sys.stdout.write(''.join(json.dumps(event)+'\\n' for event in events))"
+            )
+            result, record, _ = run_guard(
+                Path(directory),
+                timeout=5,
+                producer=producer,
+                composition="native_default",
+                adapter="omp",
+                version="17.2.11",
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(record["reason"], "native_effort_mixed")
+            self.assertEqual(record["observed_efforts"], ["high", "low"])
+    def test_partial_line_timeout_is_not_blocked_by_readline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            producer = "import sys, time; sys.stdout.write('{partial'); sys.stdout.flush(); time.sleep(2)"
+            started = time.monotonic()
+            result, record, transcript = run_guard(Path(directory), timeout=0.1, producer=producer)
+            elapsed = time.monotonic() - started
+            self.assertEqual(result.returncode, 124)
+            self.assertEqual(record["reason"], "timeout")
+            self.assertLess(elapsed, 1.0)
+            self.assertEqual(transcript, "{partial")
+
+    def test_installed_cli_resolves_exact_catalog_model_without_inference(self):
+        model_name = "openrouter/deepseek/deepseek-v4-flash"
+        specs = (
+            ("prime", "prime-agent", ["model", "list", "deepseek/deepseek-v4-flash"]),
+            ("pi", "pi", ["--no-session", "--list-models", "deepseek/deepseek-v4-flash"]),
+            ("omp", "omp", ["--profile", "catalog-test", "models", "--json"]),
+        )
+        prime_kernel = Path.home() / ".prime/agent/kernel-venv/bin/python"
+        checked = 0
+        for adapter, executable, args in specs:
+            if shutil.which(executable) is None:
+                continue
+            if adapter == "prime" and not prime_kernel.exists():
+                continue
+            with self.subTest(adapter=adapter), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                if adapter == "prime":
+                    agent_dir = root / ".prime" / "agent"
+                elif adapter == "pi":
+                    agent_dir = root / ".pi" / "agent"
+                else:
+                    agent_dir = root / ".omp" / "profiles" / "catalog-test" / "agent"
+                agent_dir.mkdir(parents=True)
+                (agent_dir / "models.json").write_text(models_json(adapter, model_name, "high"))
+                env = os.environ.copy()
+                env.update(
+                    {
+                        "HOME": str(root),
+                        "OPENROUTER_API_KEY": "__mint.openrouter.default__",
+                        "OPENROUTER_BASE_URL": MINT_OPENROUTER_BASE_URL,
+                        "PI_OFFLINE": "1",
+                    }
+                )
+                if adapter == "prime":
+                    env["PRIME_AGENT_CODING_AGENT_DIR"] = str(agent_dir)
+                    env["PRIME_AGENT_KERNEL_PYTHON"] = str(prime_kernel)
+                try:
+                    result = subprocess.run(
+                        [executable, *args],
+                        env=env,
+                        text=True,
+                        capture_output=True,
+                        timeout=15,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired as error:
+                    self.fail(f"{adapter} catalog resolution timed out: {error}")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                output = result.stdout + result.stderr
+                if adapter == "omp":
+                    catalog = json.loads(result.stdout)
+                    self.assertTrue(
+                        any(
+                            entry.get("provider") == "openrouter"
+                            and entry.get("id") == "deepseek/deepseek-v4-flash"
+                            for entry in catalog["models"]
+                        )
+                    )
+                else:
+                    self.assertIn("deepseek/deepseek-v4-flash", output)
+                checked += 1
+        if checked == 0:
+            self.skipTest("no installed CLI can resolve a catalog without startup setup")
+
+    def test_settings_are_retry_free_and_value_free(self):
+        for adapter in ("prime", "pi", "omp"):
+            settings = settings_json(adapter)
+            parsed = json.loads(settings)
+            self.assertFalse(parsed["retry"]["enabled"])
+            self.assertEqual(parsed["retry"]["maxRetries"], 0)
+            self.assertNotIn("api", settings.lower())
+        omp = json.loads(settings_json("omp"))
+        self.assertFalse(omp["retry"]["modelFallback"])
+        self.assertEqual(omp["retry"]["fallbackChains"], {})
+        self.assertEqual(mint_environment()["OPENROUTER_API_KEY"], "__mint.openrouter.default__")
+        self.assertNotIn("sk-", json.dumps(mint_environment()))
+
+
+    def test_setup_is_idempotent_and_never_installs_over_network(self):
+        expected = {
+            "prime_agent.py": ("prime-agent", "prime-agent"),
+            "pi_agent.py": ("@earendil-works/pi-coding-agent", "pi"),
+            "omp_agent.py": ("@oh-my-pi/pi-coding-agent", "omp"),
+        }
+        for filename, names in expected.items():
+            source = (ROOT / filename).read_text()
+            for name in names:
+                self.assertIn(name, source)
+            self.assertNotIn("apt-get", source)
+            self.assertNotIn("curl", source)
+            self.assertNotIn("bun add", source)
+            self.assertNotIn("npm install", source)
+
+    def test_install_checks_pinned_binary_and_uploads_guard(self):
+        class Environment:
+            def __init__(self):
+                self.uploads = []
+
+            async def upload_file(self, source, destination):
+                self.uploads.append((source.name, destination))
+
+        for adapter_class in adapter_classes():
+            with self.subTest(adapter=adapter_class.name()):
+                agent = adapter_class(logs_dir=Path(tempfile.gettempdir()), composition="native_default")
+                environment = Environment()
+                observed = {}
+                roots = []
+
+                async def fake_exec(environment, *, command, env=None):
+                    observed["command"] = command
+
+                async def fake_root(environment, command):
+                    roots.append(command)
+
+                agent.exec_as_agent = fake_exec
+                agent.exec_as_root = fake_root
+                asyncio.run(agent.install(environment))
+                self.assertIn("command -v", observed["command"])
+                self.assertIn(agent.BINARY_NAME, observed["command"])
+                self.assertIn(agent.DEFAULT_VERSION, observed["command"])
+                self.assertIn(("process_guard.py", "/usr/local/bin/crucible-process-guard"), environment.uploads)
+                if adapter_class.name() == "prime":
+                    self.assertIn(("prime_kernel_wrapper.sh", PRIME_KERNEL_WRAPPER), environment.uploads)
+                self.assertTrue(roots)
+
+
+if __name__ == "__main__":
+    unittest.main()

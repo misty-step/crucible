@@ -418,6 +418,7 @@ mod tests {
         PromptExpectation, RunnerSpec,
     };
     use crate::spec::{Grader, GraderManifest};
+    use std::collections::BTreeMap;
 
     fn base_spec(corpus: CorpusSpec, kind: RunnerKind) -> EvalSpec {
         EvalSpec {
@@ -690,6 +691,8 @@ mod tests {
                     model: Some("anthropic/claude-opus-4".to_string()),
                     job_timeout_ms: None,
                     resource_envelope: None,
+                    agent_kwargs: BTreeMap::new(),
+                    agent_allowed_hosts: Vec::new(),
                 },
                 tasks: vec![HarborTaskSpec {
                     task_id: "t".to_string(),

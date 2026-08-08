@@ -78,18 +78,22 @@ counts the task in the denominator, and retains the typed exception in
 disappearing from capability metrics, even if Harbor also emitted a stale or
 partial verifier reward.
 
-The `HarborRunConfig` currently applies `agent`, optional `agent_import_path`, `model`, and
-`job_timeout_ms`. A declared `resource_envelope` is persisted for comparison
-caveats but is not translated into Harbor CPU or memory flags. Reasoning
-effort, agent kwargs, tools, skills, MCPs, memory, network allowlists, and role
-topology cannot yet be applied or identity-hashed by this runner.
+The `HarborRunConfig` applies `agent`, optional `agent_import_path`, `model`,
+`job_timeout_ms`, validated `agent_kwargs`, and sorted `agent_allowed_hosts`.
+A declared `resource_envelope` is persisted for comparison caveats but is not
+translated into Harbor CPU or memory flags. The runner forwards agent kwargs and
+host controls and records canonical digests for both. Tools, skills, MCPs,
+memory, and role topology remain outside this runner's contract.
 
 ## Evidence, storage, and comparison
 
 The runner writes `crucible.harbor_run_evidence.v1` with:
 
-- agent identity, optional custom `agent_import_path`, optional requested model, and
-  optional declared resource envelope;
+- agent identity, optional custom `agent_import_path`, optional requested model,
+  and optional declared resource envelope;
+- the exact observed Harbor version, composition, reasoning effort, and network
+  authority;
+- canonical digests for agent kwargs and allowed hosts, without raw host values;
 - Wilson score and task totals;
 - task id and resolved task path;
 - full reward and reward breakdown;
@@ -98,11 +102,13 @@ The runner writes `crucible.harbor_run_evidence.v1` with:
   exist.
 
 The SQLite ledger indexes every Harbor task outcome. `runs show` returns the
-indexed row plus the underlying evidence. Config identity is currently
-`harbor:<agent>:<model-or-default>` and exposes the Harbor agent as `harness`.
-Two runs over shared task ids receive a paired McNemar comparison; no shared
-tasks falls back to an unpaired descriptive delta. A changed agent alone is a
-`harness_delta`. Resource-envelope mismatch or absence is caveated, not hidden.
+indexed row plus the underlying evidence. Config identity starts with
+`harbor:<agent>:<model-or-default>` and includes every recorded Harbor identity
+axis, including version, composition, reasoning, network authority, and both
+canonical digests. It exposes the Harbor agent as `harness`. Two runs over shared
+task ids receive a paired McNemar comparison; no shared tasks falls back to an
+unpaired descriptive delta. A changed agent alone is a `harness_delta`.
+Resource-envelope mismatch or absence is caveated, not hidden.
 
 All non-judge Harbor runs are currently persisted as `trusted=true`. That means
 trust only says the existing deterministic Harbor reward path was measured; it

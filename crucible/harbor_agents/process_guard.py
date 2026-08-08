@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""Bound one adapter process and attest the observed JSONL stream."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import selectors
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+
+TURN_TYPES = {"message_end", "turn_end", "assistant"}
+NATIVE_EFFORT_DEFAULTS = {
+    ("prime", "0.7.0"): "medium",
+    ("pi", "0.83.0"): "medium",
+    ("omp", "17.2.11"): "high",
+}
+MAX_CAPTURE_BYTES = 1024 * 1024
+CAPTURE_FAILURE_CODE = "output_limit_exceeded"
+
+
+def _objects(event: dict[str, Any]):
+    yield event
+    for key in ("message", "data", "result"):
+        value = event.get(key)
+        if isinstance(value, dict):
+            yield value
+
+
+def _turn_key(event: dict[str, Any]) -> str:
+    message = event.get("message") or event
+    return str(message.get("id") or json.dumps(message, sort_keys=True, separators=(",", ":")))
+
+
+def _is_assistant_turn(event: dict[str, Any], completed: set[str]) -> bool:
+    if event.get("type") not in TURN_TYPES:
+        return False
+    for value in _objects(event):
+        if value.get("role") == "assistant":
+            if event.get("type") == "message_end":
+                completed.add(_turn_key(event))
+                return True
+            if event.get("type") == "turn_end":
+                key = _turn_key(event)
+                if key in completed:
+                    return False
+                completed.add(key)
+                return True
+            if any(key in value for key in ("stopReason", "stop_reason", "usage")):
+                completed.add(_turn_key(event))
+                return True
+    return False
+
+
+def _identity(event: dict[str, Any]) -> str | None:
+    for value in _objects(event):
+        model = value.get("model") or value.get("modelId") or value.get("model_id")
+        provider = value.get("provider") or value.get("providerId") or value.get("provider_id")
+        if model:
+            model = str(model)
+            if provider and not model.startswith(f"{provider}/"):
+                return f"{provider}/{model}"
+            return model
+    return None
+
+
+def _effort(event: dict[str, Any]) -> str | None:
+    for value in _objects(event):
+        for key in (
+            "effort",
+            "reasoningEffort",
+            "reasoning_effort",
+            "thinkingLevel",
+            "thinking_level",
+        ):
+            effort = value.get(key)
+            if isinstance(effort, str) and effort:
+                return effort
+        if event.get("type") in {"thinking_level_changed", "thinking_level_change"}:
+            effort = value.get("level")
+            if isinstance(effort, str) and effort:
+                return effort
+        reasoning = value.get("reasoning")
+        if isinstance(reasoning, dict):
+            effort = reasoning.get("effort")
+            if isinstance(effort, str) and effort:
+                return effort
+    return None
+
+
+def _fallback_marker(event: dict[str, Any]) -> bool:
+    for value in _objects(event):
+        for key in ("fallback", "fallback_used", "resolvedModelIsFallback", "model_fallback"):
+            marker = value.get(key)
+            if marker is True or (isinstance(marker, dict) and marker):
+                return True
+    return False
+
+def _provider_error(event: dict[str, Any]) -> bool:
+    for value in _objects(event):
+        if value.get("role") != "assistant":
+            continue
+        for key in ("stopReason", "stop_reason", "finishReason", "finish_reason"):
+            if str(value.get(key, "")).lower() == "error":
+                return True
+    return False
+
+
+
+def _native_effort(adapter: str, version: str) -> str | None:
+    return NATIVE_EFFORT_DEFAULTS.get((adapter, version))
+
+
+def _kill_group(process: subprocess.Popen[str], sig: int) -> None:
+    try:
+        os.killpg(process.pid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def _terminate(process: subprocess.Popen[str]) -> None:
+    _kill_group(process, signal.SIGTERM)
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        _kill_group(process, signal.SIGKILL)
+        process.wait(timeout=2)
+
+
+def run(args: argparse.Namespace, command: list[str]) -> int:
+    transcript = Path(args.transcript)
+    attestation = Path(args.attestation)
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    attestation.parent.mkdir(parents=True, exist_ok=True)
+    max_capture_bytes = args.max_capture_bytes
+    turn_count = 0
+    fallback_count = 0
+    completed_messages: set[str] = set()
+    observed_identities: set[str] = set()
+    observed_efforts: set[str] = set()
+    reason: str | None = None
+    capture_overflow = False
+    stream_bytes = 0
+    transcript_bytes = 0
+    started = time.monotonic()
+    process = subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=False,
+        bufsize=0,
+        start_new_session=True,
+    )
+    selector = selectors.DefaultSelector()
+    assert process.stdout is not None
+    selector.register(process.stdout, selectors.EVENT_READ)
+    pending = bytearray()
+
+    def mark_capture_overflow() -> None:
+        nonlocal capture_overflow, reason
+        capture_overflow = True
+        reason = reason or CAPTURE_FAILURE_CODE
+
+    def emit(raw: bytes, inspect: bool) -> None:
+        nonlocal turn_count, fallback_count, reason, transcript_bytes
+        line = raw.decode("utf-8", errors="replace")
+        serialized = line.encode("utf-8")
+        available = max_capture_bytes - transcript_bytes
+        if len(serialized) > available:
+            serialized = serialized[: max(available, 0)].decode("utf-8", errors="ignore").encode("utf-8")
+            mark_capture_overflow()
+        output.write(serialized)
+        output.flush()
+        transcript_bytes += len(serialized)
+        stdout = getattr(sys.stdout, "buffer", None)
+        if stdout is not None:
+            stdout.write(serialized)
+            stdout.flush()
+        else:
+            sys.stdout.write(serialized.decode("utf-8", errors="replace"))
+            sys.stdout.flush()
+        if not inspect or capture_overflow:
+            return
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(event, dict):
+            return
+        if _provider_error(event):
+            reason = reason or "provider_error"
+            return
+        if _fallback_marker(event):
+            fallback_count += 1
+            reason = reason or "fallback_detected"
+        identity = _identity(event)
+        if identity:
+            observed_identities.add(identity)
+            if args.composition != "native_default" and args.expected_identity and identity != args.expected_identity:
+                fallback_count += 1
+                reason = reason or "identity_mismatch"
+        effort = _effort(event)
+        if effort:
+            observed_efforts.add(effort)
+            if args.composition != "native_default" and args.reasoning_level and effort != args.reasoning_level:
+                fallback_count += 1
+                reason = reason or "effort_mismatch"
+        if _is_assistant_turn(event, completed_messages):
+            turn_count += 1
+            if turn_count > args.turn_limit:
+                reason = reason or "turn_limit_exceeded"
+
+    def feed(data: bytes, inspect: bool) -> None:
+        nonlocal stream_bytes
+        remaining = max_capture_bytes - stream_bytes
+        bounded = data[: max(remaining, 0)]
+        stream_bytes += len(bounded)
+        pending.extend(bounded)
+        while True:
+            try:
+                end = pending.index(10)
+            except ValueError:
+                break
+            line = bytes(pending[: end + 1])
+            del pending[: end + 1]
+            emit(line, inspect)
+            if reason:
+                return
+        if len(bounded) < len(data):
+            mark_capture_overflow()
+
+    with transcript.open("wb") as output:
+        while True:
+            ready = selector.select(0 if process.poll() is not None else 0.2)
+            for key, _ in ready:
+                chunk = os.read(key.fileobj.fileno(), min(65536, max_capture_bytes + 1))
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    continue
+                feed(chunk, True)
+                if reason:
+                    break
+            if reason:
+                _terminate(process)
+                break
+            if process.poll() is not None and not ready:
+                if selector.select(0.05):
+                    continue
+                break
+            if time.monotonic() - started >= args.timeout_seconds:
+                reason = "timeout"
+                _terminate(process)
+                break
+
+        selector.close()
+        process.stdout.close()
+        if pending:
+            emit(bytes(pending), False)
+            pending.clear()
+    return_code = process.wait()
+    native = args.composition == "native_default"
+    if reason is None and return_code == 0:
+        if native:
+            if not observed_identities:
+                reason = "native_identity_missing"
+            elif len(observed_identities) > 1:
+                reason = "native_identity_mixed"
+            elif len(observed_efforts) > 1:
+                reason = "native_effort_mixed"
+            elif not observed_efforts and _native_effort(args.adapter, args.version) is None:
+                reason = "native_effort_default_unknown"
+        elif args.expected_identity and not observed_identities:
+            reason = "identity_missing"
+    if reason == "timeout":
+        exit_code = 124
+    elif reason:
+        exit_code = 125
+    else:
+        exit_code = return_code
+    timeout_value = int(args.timeout_seconds) if args.timeout_seconds.is_integer() else args.timeout_seconds
+    resolved_identity = next(iter(observed_identities)) if len(observed_identities) == 1 else None
+    resolved_observed_effort = next(iter(observed_efforts)) if len(observed_efforts) == 1 else None
+    native_default_effort = _native_effort(args.adapter, args.version)
+    resolved_effort = (
+        resolved_observed_effort or native_default_effort
+        if native
+        else args.reasoning_level or None
+    )
+    record = {
+        "schema_version": "crucible.adapter_attestation.v1",
+        "adapter": args.adapter,
+        "composition": args.composition,
+        "provider_route": resolved_identity if native else args.provider_route or None,
+        "expected_identity": args.expected_identity or None,
+        "observed_identities": sorted(observed_identities),
+        "observed_efforts": sorted(observed_efforts),
+        "effort": resolved_effort,
+        "effort_source": (
+            "observed_jsonl" if resolved_observed_effort else "versioned_builtin_default"
+            if native and native_default_effort
+            else "requested" if args.reasoning_level else None
+        ),
+        "version": args.version,
+        "turn_count": turn_count,
+        "timeout_seconds": timeout_value,
+        "fallback_count": fallback_count,
+        "tool_manifest_digest": args.tool_manifest_digest,
+        "tool_manifest_source": "versioned_native_default" if native else "requested_allowlist",
+        "config_digest": args.config_digest,
+        "status": "passed" if reason is None and return_code == 0 else "failed",
+        "reason": reason,
+        "failure_code": reason,
+        "exit_code": return_code,
+        "capture_limit_bytes": max_capture_bytes,
+        "captured_stream_bytes": stream_bytes,
+        "transcript_bytes": transcript_bytes,
+        "capture_overflow": capture_overflow,
+        "transcript_path": str(transcript),
+        "attestation_path": str(attestation),
+        "diagnostic": (
+            f"{CAPTURE_FAILURE_CODE}: bounded stdout/stderr prefix is in {transcript}"
+            if capture_overflow
+            else None
+        ),
+        "elapsed_seconds": round(time.monotonic() - started, 3),
+    }
+    attestation.write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8")
+    return exit_code
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--adapter", required=True)
+    parser.add_argument("--transcript", required=True)
+    parser.add_argument("--attestation", required=True)
+    parser.add_argument("--composition", required=True)
+    parser.add_argument("--provider-route", default="")
+    parser.add_argument("--reasoning-level", dest="reasoning_level", default="")
+    parser.add_argument("--version", required=True)
+    parser.add_argument("--turn-limit", type=int, required=True)
+    parser.add_argument("--max-capture-bytes", type=int, default=MAX_CAPTURE_BYTES)
+    parser.add_argument("--timeout-seconds", type=float, required=True)
+    parser.add_argument("--tool-manifest-digest", required=True)
+    parser.add_argument("--config-digest", required=True)
+    parser.add_argument("--expected-identity", default="")
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if not 0 < args.max_capture_bytes <= MAX_CAPTURE_BYTES:
+        parser.error(f"--max-capture-bytes must be between 1 and {MAX_CAPTURE_BYTES}")
+    if not args.command or args.command[0] != "--":
+        parser.error("a command is required after --")
+    return run(args, args.command[1:])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

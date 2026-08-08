@@ -467,10 +467,67 @@ enum RunnerExchangeCommand {
         /// Keep stdout as the JSON result protocol. This flag is explicit for scripts.
         #[arg(long)]
         json: bool,
-        /// SQLite run ledger path. Defaults to CRUCIBLE_DB when set and
-        /// non-empty, else the local gitignored run store.
+        /// SQLite run ledger path. Defaults to CRUCIBLE_DB when set or the local run store.
         #[arg(long, value_name = "PATH")]
         db: Option<PathBuf>,
+    },
+    /// Ingest one completed Harbor trial and bind it to a normal Crucible run row.
+    #[command(name = "ingest-harbor", alias = "ingest")]
+    IngestHarbor {
+        #[arg(long, value_name = "PATH")]
+        request: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        result: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        trial: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        grader: Option<PathBuf>,
+        #[arg(long, value_name = "DIR", default_value = ".")]
+        root: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, value_name = "ID", alias = "crucible-run-id")]
+        run_id: Option<String>,
+        #[arg(long, value_name = "ID")]
+        campaign_id: Option<String>,
+        #[arg(long, value_name = "DIGEST")]
+        stage_manifest_digest: Option<String>,
+        #[arg(long, value_name = "ID")]
+        trial_id: Option<String>,
+        #[arg(long, value_name = "CLUSTER")]
+        source_cluster: Option<String>,
+        #[arg(long, value_name = "DIGEST")]
+        task_digest: Option<String>,
+        #[arg(long, value_name = "ID")]
+        row_id: Option<String>,
+        #[arg(long, value_name = "ID")]
+        cohort_id: Option<String>,
+        #[arg(long, value_name = "ID")]
+        baseline_id: Option<String>,
+        #[arg(long, value_name = "KIND", default_value = "controlled")]
+        cell_kind: String,
+        #[arg(long, value_name = "DIGEST")]
+        profile_digest: Option<String>,
+        #[arg(long, value_name = "NAME")]
+        composition: Option<String>,
+        #[arg(long, value_name = "DIGEST")]
+        composition_digest: Option<String>,
+        #[arg(long, value_name = "DIGEST")]
+        context_digest: Option<String>,
+        #[arg(long, value_name = "DIGEST")]
+        skill_digest: Option<String>,
+        #[arg(long, value_name = "DIGEST")]
+        mcp_digest: Option<String>,
+        #[arg(long, value_name = "DIGEST")]
+        tool_manifest_digest: Option<String>,
+        #[arg(long, value_name = "SOURCE")]
+        default_resolution_source: Option<String>,
+        #[arg(long, value_name = "URI")]
+        grader_receipt_ref: Option<String>,
+        #[arg(long, value_name = "URI")]
+        transcript_ref: Option<String>,
     },
 }
 
@@ -662,6 +719,82 @@ fn main() -> ExitCode {
                         run_store::persist_runner_exchange(&db, request, result).map(|_| ())
                     },
                 )
+            }
+            RunnerExchangeCommand::IngestHarbor {
+                request,
+                result,
+                trial,
+                grader,
+                root,
+                db,
+                json,
+                run_id,
+                campaign_id,
+                stage_manifest_digest,
+                trial_id,
+                source_cluster,
+                task_digest,
+                row_id,
+                cohort_id,
+                baseline_id,
+                cell_kind,
+                profile_digest,
+                composition,
+                composition_digest,
+                context_digest,
+                skill_digest,
+                mcp_digest,
+                tool_manifest_digest,
+                default_resolution_source,
+                grader_receipt_ref,
+                transcript_ref,
+            } => {
+                let db = db.clone().unwrap_or_else(run_store::default_db_path);
+                let options = runner_exchange::HarborIngestOptions {
+                    root: root.clone(),
+                    campaign_id: campaign_id.clone(),
+                    stage_manifest_digest: stage_manifest_digest.clone(),
+                    trial_id: trial_id.clone(),
+                    crucible_run_id: run_id.clone(),
+                    source_cluster: source_cluster.clone(),
+                    task_digest: task_digest.clone(),
+                    row_id: row_id.clone(),
+                    cohort_id: cohort_id.clone(),
+                    baseline_id: baseline_id.clone(),
+                    cell_kind: Some(cell_kind.clone()),
+                    profile_digest: profile_digest.clone(),
+                    composition: composition.clone(),
+                    composition_digest: composition_digest.clone(),
+                    context_digest: context_digest.clone(),
+                    skill_digest: skill_digest.clone(),
+                    mcp_digest: mcp_digest.clone(),
+                    tool_manifest_digest: tool_manifest_digest.clone(),
+                    default_resolution_source: default_resolution_source.clone(),
+                    grader_receipt_ref: grader_receipt_ref.clone(),
+                    transcript_ref: transcript_ref.clone(),
+                };
+                runner_exchange::ingest_harbor_files(
+                    request,
+                    result,
+                    trial,
+                    grader.as_deref(),
+                    &options,
+                    &db,
+                )
+                .and_then(|value| {
+                    if *json {
+                        println!("{}", serde_json::to_string_pretty(&value)?);
+                    } else {
+                        println!("census Harbor trial ingested");
+                        println!("  run       {}", value["run_id"].as_str().unwrap_or("?"));
+                        println!("  trial     {}", value["trial_id"].as_str().unwrap_or("?"));
+                        println!(
+                            "  status    {}",
+                            value["trial_status"].as_str().unwrap_or("?")
+                        );
+                    }
+                    Ok(())
+                })
             }
         };
         return exit_without_canary(result);
@@ -1229,6 +1362,20 @@ fn print_run_detail(detail: &run_store::RunDetail) {
     }
     if !detail.harbor_tasks.is_empty() {
         println!("  harbor task rows {}", detail.harbor_tasks.len());
+    }
+    if let Some(receipt) = &detail.census_receipt {
+        println!(
+            "  census receipt {}  status={}  trial={}",
+            receipt["schema_version"].as_str().unwrap_or("?"),
+            receipt["trial_status"].as_str().unwrap_or("?"),
+            receipt["trial_id"].as_str().unwrap_or("?")
+        );
+    }
+    for exchange in &detail.exchange_references {
+        println!(
+            "  exchange  {}  request={}  result={}",
+            exchange.exchange_id, exchange.request_ref, exchange.result_ref
+        );
     }
 }
 

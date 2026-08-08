@@ -1,0 +1,457 @@
+use super::*;
+pub(super) fn build_command(
+    request: &RunnerExchangeRequest,
+    executable: &Path,
+    args: &[String],
+    workspace: &Path,
+    executable_root: &Path,
+) -> Result<Command> {
+    let sandbox = sandbox_executable()
+        .context("the local process driver has no enforcing sandbox backend")?;
+    let profile = sandbox_profile(workspace, executable_root, request.authority.network);
+    let mut command = Command::new(sandbox);
+    command
+        .args(["-p", profile.as_str(), "--"])
+        .arg(executable)
+        .args(args);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let cpu_budget_ms = u64::from(request.limits.cpu_millicores)
+            .saturating_mul(request.limits.timeout_ms)
+            / 1_000;
+        let cpu_seconds = cpu_budget_ms
+            .saturating_add(999)
+            .saturating_div(1_000)
+            .max(1);
+        let file_limit_bytes = storage_limit_bytes(request.limits.storage_mb)?;
+        unsafe {
+            command.pre_exec(move || {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let cpu_limit = libc::rlimit {
+                    rlim_cur: cpu_seconds,
+                    rlim_max: cpu_seconds,
+                };
+                if libc::setrlimit(libc::RLIMIT_CPU, &cpu_limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let file_limit = libc::rlimit {
+                    rlim_cur: file_limit_bytes,
+                    rlim_max: file_limit_bytes,
+                };
+                if libc::setrlimit(libc::RLIMIT_FSIZE, &file_limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    Ok(command)
+}
+#[cfg(target_os = "macos")]
+fn sandbox_executable() -> Option<&'static Path> {
+    let path = Path::new("/usr/bin/sandbox-exec");
+    path.is_file().then_some(path)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sandbox_executable() -> Option<&'static Path> {
+    None
+}
+
+pub(super) fn sandbox_available() -> bool {
+    sandbox_executable().is_some()
+}
+pub(super) fn sandbox_profile(
+    workspace: &Path,
+    executable_root: &Path,
+    network: NetworkAuthority,
+) -> String {
+    let workspace = sandbox_path(workspace);
+    let executable_root = sandbox_path(executable_root);
+    let mut profile = format!(
+        "(version 1)\n(import \"system.sb\")\n(allow process*)\n(allow process-exec (subpath \"/bin\"))\n(allow process-exec (subpath \"/usr/bin\"))\n(allow process-exec (subpath \"/usr/sbin\"))\n(allow process-exec (subpath \"{executable_root}\"))\n(allow file-read* (subpath \"{executable_root}\"))\n(allow file-read* (subpath \"{workspace}\"))\n(allow file-write* (subpath \"{workspace}\"))\n(allow file-read* (subpath \"/private/var/select\"))\n(allow file-read* (subpath \"/bin\"))\n(allow file-read* (subpath \"/usr/bin\"))\n(deny file-read* (subpath \"/Users\"))\n(deny file-read* (subpath \"/private/etc\"))\n(deny file-read* (subpath \"/private/var/root\"))\n(deny file-read* (subpath \"/private/var/db\"))\n(deny file-read* (subpath \"/Volumes\"))\n",
+    );
+    // The broad user-home denial above also matches a workspace under /Users.
+    // Regrant only the declared workspace after the denial so normal checkouts
+    // remain executable without exposing sibling credential trees.
+    profile.push_str(&format!(
+        "(allow file-read* (subpath \"{workspace}\"))\n(allow file-write* (subpath \"{workspace}\"))\n"
+    ));
+    // A child that can fork and call setsid can escape process-group cleanup.
+    // Local adapters are therefore single-process executables.
+    profile.push_str("(deny process-fork)\n");
+    if network == NetworkAuthority::Deny {
+        profile.push_str("(deny network*)\n");
+    }
+    if network == NetworkAuthority::Anonymous {
+        profile.push_str("(allow network-outbound)\n");
+    }
+    profile
+}
+
+pub(super) fn sandbox_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+}
+
+pub(super) struct InvocationArtifacts {
+    #[cfg(not(target_os = "macos"))]
+    pub(super) root: PathBuf,
+    keep: bool,
+    #[cfg(target_os = "macos")]
+    parent: std::fs::File,
+    #[cfg(target_os = "macos")]
+    name: CString,
+    #[cfg(target_os = "macos")]
+    parent_mode: u32,
+}
+
+impl InvocationArtifacts {
+    pub(super) fn new(root: &Path) -> std::io::Result<Self> {
+        #[cfg(target_os = "macos")]
+        let (parent, name, parent_mode) = open_cleanup_root(root)?;
+        Ok(Self {
+            #[cfg(not(target_os = "macos"))]
+            root: root.to_path_buf(),
+            keep: false,
+            #[cfg(target_os = "macos")]
+            parent,
+            #[cfg(target_os = "macos")]
+            name,
+            #[cfg(target_os = "macos")]
+            parent_mode,
+        })
+    }
+
+    pub(super) fn keep(&mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for InvocationArtifacts {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = self
+                .parent
+                .set_permissions(std::fs::Permissions::from_mode(0o700));
+            let _ = cleanup_entry_at(self.parent.as_raw_fd(), &self.name);
+            let _ = self
+                .parent
+                .set_permissions(std::fs::Permissions::from_mode(self.parent_mode));
+        }
+        #[cfg(not(target_os = "macos"))]
+        cleanup_invocation_artifacts(&self.root);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn open_cleanup_root(root: &Path) -> std::io::Result<(std::fs::File, CString, u32)> {
+    let parent = root.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cleanup root has no parent",
+        )
+    })?;
+    let name = root.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "cleanup root has no name")
+    })?;
+    let parent_path = CString::new(parent.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cleanup parent contains NUL",
+        )
+    })?;
+    let name = CString::new(name.as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cleanup name contains NUL",
+        )
+    })?;
+    let fd = unsafe {
+        libc::open(
+            parent_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let parent = unsafe { std::fs::File::from_raw_fd(fd) };
+    let parent_mode = parent.metadata()?.permissions().mode() & 0o777;
+    Ok((parent, name, parent_mode))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn cleanup_invocation_artifacts(root: &Path) {
+    let Ok((parent, name, parent_mode)) = open_cleanup_root(root) else {
+        return;
+    };
+    let _ = parent.set_permissions(std::fs::Permissions::from_mode(0o700));
+    let _ = cleanup_entry_at(parent.as_raw_fd(), &name);
+    let _ = parent.set_permissions(std::fs::Permissions::from_mode(parent_mode));
+}
+
+#[cfg(target_os = "macos")]
+fn cleanup_entry_at(parent_fd: libc::c_int, name: &CStr) -> std::io::Result<()> {
+    // The process group is fully reaped before this cleanup runs, so no runner
+    // can replace an entry between classification and permission repair. All
+    // traversal and deletion after repair stays relative to held directory FDs.
+    let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe {
+        libc::fstatat(
+            parent_fd,
+            name.as_ptr(),
+            metadata.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    let metadata = unsafe { metadata.assume_init() };
+    if metadata.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        return unlink_entry_at(parent_fd, name, 0);
+    }
+    const AT_SYMLINK_NOFOLLOW_ANY: libc::c_int = 0x0800;
+    if unsafe { libc::fchmodat(parent_fd, name.as_ptr(), 0o700, AT_SYMLINK_NOFOLLOW_ANY) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let directory_fd = unsafe {
+        libc::openat(
+            parent_fd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if directory_fd < 0 {
+        let error = std::io::Error::last_os_error();
+        if matches!(
+            error.raw_os_error(),
+            Some(libc::ELOOP) | Some(libc::ENOTDIR)
+        ) {
+            return unlink_entry_at(parent_fd, name, 0);
+        }
+        return Err(error);
+    }
+    let directory = unsafe { std::fs::File::from_raw_fd(directory_fd) };
+    let iterator_fd = unsafe { libc::dup(directory.as_raw_fd()) };
+    if iterator_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let stream = unsafe { libc::fdopendir(iterator_fd) };
+    if stream.is_null() {
+        unsafe {
+            libc::close(iterator_fd);
+        }
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let mut first_error = None;
+    loop {
+        let entry = unsafe { libc::readdir(stream) };
+        if entry.is_null() {
+            break;
+        }
+        let child = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if child.to_bytes() == b"." || child.to_bytes() == b".." {
+            continue;
+        }
+        if let Err(error) = cleanup_entry_at(directory.as_raw_fd(), child) {
+            first_error.get_or_insert(error);
+        }
+    }
+    unsafe {
+        libc::closedir(stream);
+    }
+    drop(directory);
+    if let Err(error) = unlink_entry_at(parent_fd, name, libc::AT_REMOVEDIR) {
+        first_error.get_or_insert(error);
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+#[cfg(target_os = "macos")]
+fn unlink_entry_at(parent_fd: libc::c_int, name: &CStr, flags: libc::c_int) -> std::io::Result<()> {
+    if unsafe { libc::unlinkat(parent_fd, name.as_ptr(), flags) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(super) fn cleanup_invocation_artifacts(root: &Path) {
+    let Ok(metadata) = std::fs::symlink_metadata(root) else {
+        return;
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        let _ = std::fs::remove_file(root);
+        return;
+    }
+    if std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).is_err() {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            cleanup_invocation_artifacts(&entry.path());
+        }
+    }
+    let _ = std::fs::remove_dir(root);
+}
+
+#[cfg(not(unix))]
+pub(super) fn cleanup_invocation_artifacts(root: &Path) {
+    let _ = std::fs::remove_dir_all(root);
+}
+
+pub(super) struct IsolatedEnvironment {
+    pub(super) home: PathBuf,
+    pub(super) config: PathBuf,
+    pub(super) data: PathBuf,
+    pub(super) cache: PathBuf,
+    pub(super) state: PathBuf,
+    pub(super) tmp: PathBuf,
+}
+
+pub(super) fn prepare_isolated_environment(workspace: &Path) -> Result<IsolatedEnvironment> {
+    let root = workspace.join(ISOLATION_DIR);
+    ensure_no_symlink_path(&root, workspace)?;
+    let mut cleanup = InvocationArtifacts::new(&root)?;
+    let environment = IsolatedEnvironment {
+        home: root.join("home"),
+        config: root.join("config"),
+        data: root.join("data"),
+        cache: root.join("cache"),
+        state: root.join("state"),
+        tmp: root.join("tmp"),
+    };
+    for directory in [
+        &environment.home,
+        &environment.config,
+        &environment.data,
+        &environment.cache,
+        &environment.state,
+        &environment.tmp,
+    ] {
+        ensure_no_symlink_path(directory, workspace)?;
+        std::fs::create_dir_all(directory).with_context(|| {
+            format!("creating isolated runner directory {}", directory.display())
+        })?;
+    }
+    cleanup.keep();
+    Ok(environment)
+}
+
+pub(super) struct ExecutableSnapshot {
+    pub(super) path: PathBuf,
+    pub(super) directory: DriverTempDir,
+}
+
+pub(super) struct DriverTempDir(pub(super) PathBuf);
+
+impl Drop for DriverTempDir {
+    fn drop(&mut self) {
+        cleanup_invocation_artifacts(&self.0);
+    }
+}
+
+pub(super) fn snapshot_executable(
+    source: &Path,
+    declared_digest: &str,
+) -> Result<ExecutableSnapshot> {
+    let mut source_options = std::fs::OpenOptions::new();
+    source_options.read(true);
+    #[cfg(unix)]
+    source_options.custom_flags(libc::O_NOFOLLOW);
+    let mut source_file = source_options
+        .open(source)
+        .with_context(|| format!("opening configured executable {}", source.display()))?;
+    if !source_file.metadata()?.is_file() {
+        bail!("configured executable is not a regular file");
+    }
+
+    let snapshot_dir = create_driver_temp_dir()?;
+    let snapshot = snapshot_dir.0.join("executable");
+    let mut snapshot_options = std::fs::OpenOptions::new();
+    snapshot_options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        snapshot_options.custom_flags(libc::O_NOFOLLOW).mode(0o500);
+    }
+    let mut snapshot_file = snapshot_options.open(&snapshot)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = source_file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+        snapshot_file.write_all(&buffer[..count])?;
+    }
+    snapshot_file.sync_all()?;
+    drop(snapshot_file);
+    verify_declared_digest(declared_digest, &format!("{:x}", hasher.finalize()))?;
+    verify_declared_digest(declared_digest, &sha256_file(&snapshot)?)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(&snapshot_dir.0, std::fs::Permissions::from_mode(0o500))?;
+
+    Ok(ExecutableSnapshot {
+        path: snapshot,
+        directory: snapshot_dir,
+    })
+}
+
+fn create_driver_temp_dir() -> Result<DriverTempDir> {
+    static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+    let base = std::env::temp_dir();
+    for _ in 0..32 {
+        let suffix = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+        let path = base.join(format!(
+            "crucible-runner-adapter-{}-{suffix}",
+            std::process::id()
+        ));
+        match std::fs::create_dir(&path) {
+            Ok(()) => {
+                #[cfg(unix)]
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+                return Ok(DriverTempDir(std::fs::canonicalize(path)?));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).context("creating driver-owned adapter directory"),
+        }
+    }
+    bail!("could not allocate a driver-owned adapter directory")
+}
+
+pub(super) fn ensure_no_symlink_path(path: &Path, root: &Path) -> Result<()> {
+    let relative = path
+        .strip_prefix(root)
+        .context("isolation path escapes workspace")?;
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            bail!("isolation path contains a non-normal component");
+        };
+        current.push(name);
+        if let Ok(metadata) = std::fs::symlink_metadata(&current) {
+            if metadata.file_type().is_symlink() {
+                bail!("path contains a symlink: {}", current.display());
+            }
+        }
+    }
+    Ok(())
+}

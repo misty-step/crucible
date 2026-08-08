@@ -26,8 +26,9 @@
 //! model config, and outputs to grade, while the metric and uncertainty still
 //! flow through the same [`AggregationMethod`] and [`UncertaintyRule`] fields.
 
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 use crate::DeltaVerdict;
 
@@ -594,6 +595,50 @@ pub struct HarborRunConfig {
     /// that case, not as "no infra effect possible."
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_envelope: Option<ResourceEnvelope>,
+    /// Deterministic key/value options forwarded to the selected Harbor agent.
+    /// Keys are sorted on the wire and validated by the Harbor runner before spawn.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_agent_kwargs"
+    )]
+    pub agent_kwargs: BTreeMap<String, String>,
+    /// Host names the Harbor agent may contact. This is separate from the task
+    /// container's network authority and is sorted and validated before spawn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_allowed_hosts: Vec<String>,
+}
+
+fn deserialize_agent_kwargs<'de, D>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct AgentKwargsVisitor;
+
+    impl<'de> de::Visitor<'de> for AgentKwargsVisitor {
+        type Value = BTreeMap<String, String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of unique string Harbor agent kwargs")
+        }
+
+        fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+        where
+            M: de::MapAccess<'de>,
+        {
+            let mut kwargs = BTreeMap::new();
+            while let Some((key, value)) = map.next_entry::<String, String>()? {
+                if kwargs.insert(key.clone(), value).is_some() {
+                    return Err(de::Error::custom(format!(
+                        "duplicate Harbor agent kwarg key {key:?}"
+                    )));
+                }
+            }
+            Ok(kwargs)
+        }
+    }
+
+    deserializer.deserialize_map(AgentKwargsVisitor)
 }
 
 /// A declared resource envelope for an env-backed runner (backlog 974).
@@ -1445,6 +1490,8 @@ mod tests {
                 model: None,
                 job_timeout_ms: None,
                 resource_envelope: None,
+                agent_kwargs: BTreeMap::new(),
+                agent_allowed_hosts: Vec::new(),
             },
             tasks: vec![HarborTaskSpec {
                 task_id: "crucible-smoke".to_string(),
@@ -1478,6 +1525,11 @@ mod tests {
                 memory_mb: Some(4096),
                 headroom_percent: Some(50),
             }),
+            agent_kwargs: BTreeMap::from([
+                ("composition".to_string(), "controlled_raw".to_string()),
+                ("thinking".to_string(), "high".to_string()),
+            ]),
+            agent_allowed_hosts: vec!["mint.tail5f5eb4.ts.net".to_string()],
         };
         let json = serde_json::to_string(&config).unwrap();
         assert!(
@@ -1492,6 +1544,14 @@ mod tests {
         assert!(json.contains(r#""cpu_millicores":2000"#), "{json}");
         assert!(json.contains(r#""memory_mb":4096"#), "{json}");
         assert!(json.contains(r#""headroom_percent":50"#), "{json}");
+        assert!(
+            json.contains(r#""agent_kwargs":{"composition":"controlled_raw","thinking":"high"}"#),
+            "{json}"
+        );
+        assert!(
+            json.contains(r#""agent_allowed_hosts":["mint.tail5f5eb4.ts.net"]"#),
+            "{json}"
+        );
         let back: HarborRunConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(back, config);
     }
@@ -1504,6 +1564,14 @@ mod tests {
         assert_eq!(config.job_timeout_ms, None);
         assert_eq!(config.resource_envelope, None);
         assert_eq!(config.agent_import_path, None);
+    }
+    #[test]
+    fn harbor_run_config_rejects_duplicate_agent_kwargs() {
+        let error = serde_json::from_str::<HarborRunConfig>(
+            r#"{"agent":"omp","agent_kwargs":{"thinking":"high","thinking":"low"}}"#,
+        )
+        .expect_err("duplicate agent kwargs must be rejected during schema parsing");
+        assert!(error.to_string().contains("duplicate"), "{error}");
     }
 
     #[test]

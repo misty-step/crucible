@@ -1746,16 +1746,11 @@ fn runs_history_and_pivot_query_the_real_ledger_over_the_cli() {
     );
 }
 
-/// Backlog `023`: pass^k task consistency must pair through the same
-/// `PairedComparison`/`DeltaVerdict` McNemar kernel `compare_configs` already
-/// uses for prompt-benchmark runs — not just report each run's independent
-/// Wilson point estimate. One hermetic `cerberus-review-quality-v0`-shaped
-/// corpus (six tasks, `k=2` trials each) backs two `crucible runs compare`
-/// calls: a 0-vs-6 discordant split (exact two-sided p ≈ 0.031 — a `signal` at
-/// the default alpha) and a balanced 3-vs-3 split (p = 1.0 —
-/// `inside_noise_floor`).
+/// Key-recall comparisons use the continuous `pr_review_key_recall` point
+/// delta. `pass^k` remains a per-run report field and never changes the
+/// comparison into a paired McNemar verdict.
 #[test]
-fn pass_k_comparison_reports_paired_noise_floor_verdict() {
+fn key_recall_comparison_uses_continuous_delta_not_pass_k() {
     let root = temp_root("pass-k-compare");
     let db = root.join("runs.sqlite");
 
@@ -1929,21 +1924,20 @@ fn pass_k_comparison_reports_paired_noise_floor_verdict() {
     };
 
     let signal = compare("signal-left", "signal-right");
+    assert_eq!(signal["comparison_kind"], "key_recall_descriptive_delta");
+    assert_eq!(signal["common_tasks"], 0);
+    assert_eq!(signal["delta_point"], 1.0);
+    assert!(signal.get("paired").is_none());
     assert_eq!(
-        signal["comparison_kind"], "paired_mcnemar",
-        "pass^k task rows must pair, not fall back to the unpaired delta: {signal}"
+        signal["note"],
+        "Continuous pr_review_key_recall delta only; key_recall task rows are not paired with McNemar or pass^k outcomes."
     );
-    assert_eq!(signal["common_tasks"], 6);
-    assert_eq!(signal["paired"]["b"], 0);
-    assert_eq!(signal["paired"]["c"], 6);
-    assert_eq!(signal["paired"]["verdict"], "signal");
 
     let noise = compare("noise-left", "noise-right");
-    assert_eq!(noise["comparison_kind"], "paired_mcnemar");
-    assert_eq!(noise["common_tasks"], 6);
-    assert_eq!(noise["paired"]["b"], 3);
-    assert_eq!(noise["paired"]["c"], 3);
-    assert_eq!(noise["paired"]["verdict"], "inside_noise_floor");
+    assert_eq!(noise["comparison_kind"], "key_recall_descriptive_delta");
+    assert_eq!(noise["common_tasks"], 0);
+    assert_eq!(noise["delta_point"], 0.0);
+    assert!(noise.get("paired").is_none());
 }
 
 /// A malformed `--since`/`--until` bound is a clean load error (exit 1, a

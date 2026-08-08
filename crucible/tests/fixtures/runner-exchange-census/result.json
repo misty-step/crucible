@@ -1,0 +1,21 @@
+{
+  "schema_version": "crucible.runner_exchange_result.v1",
+  "exchange_id": "census-exchange-001",
+  "adapter": {"name": "crucible.harbor_agents.OmpAgent", "version": "17.2.11", "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+  "candidate": {
+    "kind": "agent", "harness": "omp", "harness_version": "17.2.11",
+    "model": {"provider": "openrouter/deepseek", "name": "deepseek-v4-flash-0731"},
+    "reasoning_effort": "high", "toolset_hash": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "status": "success",
+  "output": {"summary": "completed", "primary_artifact": "evidence/final-state.txt", "metadata": {}},
+  "evidence": [
+    {"kind": "final_state", "path": "evidence/final-state.txt", "sha256": "eb3a89503ef7beaa805831a9fabe9627194a6b2a6cafff14b1d3603097fe1424", "media_type": "text/plain"},
+    {"kind": "transcript", "path": "evidence/transcript.jsonl", "sha256": "edb6b9305f0f2dffa3c2465d139fb421cfe93d06a74a1723a17fa3a88174359a", "media_type": "application/x-ndjson"}
+  ],
+  "usage": {"input_tokens": 100, "output_tokens": 20, "cache_tokens": 0, "cost_usd": 0.0, "latency_ms": 250},
+  "provenance": {"response_model": "openrouter/deepseek/deepseek-v4-flash-0731", "started_at": "2026-08-08T18:00:00Z", "finished_at": "2026-08-08T18:00:01Z"},
+  "adapter_payload": {
+    "trial_id": "census-trial-001", "crucible_run_id": "census-run-001", "campaign_id": "harness-census-v0", "stage_manifest_digest": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "source_cluster": "c1", "task_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "cell_kind": "controlled", "row_id": "sha256:2222222222222222222222222222222222222222222222222222222222222222", "cohort_id": "sha256:3333333333333333333333333333333333333333333333333333333333333333", "profile_digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444", "composition": "controlled_raw", "composition_digest": "sha256:5555555555555555555555555555555555555555555555555555555555555555", "context_digest": "sha256:6666666666666666666666666666666666666666666666666666666666666666", "skill_digest": "sha256:7777777777777777777777777777777777777777777777777777777777777777", "mcp_digest": "sha256:8888888888888888888888888888888888888888888888888888888888888888", "tool_manifest_digest": "sha256:9999999999999999999999999999999999999999999999999999999999999999", "provider_route_resolved": "openrouter/deepseek/deepseek-v4-flash-0731", "provider_effort_resolved": "high", "response_effort_attestation": "high", "effort_source": "adapter_attestation:controlled", "network_mode": "public", "transport_network_mode": "public", "network_enforcement": "tool_surface_no_network_tool", "task_network_enforcement": "tool_surface_no_network_tool", "transport_retry_count": 0
+  }
+}

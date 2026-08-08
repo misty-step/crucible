@@ -21,12 +21,16 @@ use crucible_core::{
     ResourceEnvelope, RunRecord, RunScore, RunnerExchangeRequest, RunnerExchangeResult,
     EVALUATION_CARD_SCHEMA, RUN_RECORD_SCHEMA, TRACE_SCHEMA,
 };
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 use crate::eval_run::{EvalReport, RunReport};
+use crate::runner_exchange::{
+    canonical_agent_allowed_hosts_digest, canonical_agent_kwargs_digest, CanonicalTaskReceipt,
+    CENSUS_TRIAL_RECEIPT_SCHEMA,
+};
 
 /// Default local run ledger path. The whole `runs/` tree is gitignored because
 /// real eval runs may contain proprietary diffs and raw model output.
@@ -80,6 +84,16 @@ pub struct PersistedRunnerExchange {
     pub invocation_id: String,
     pub exchange_id: String,
     pub status: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PersistedHarborTrial {
+    pub schema_version: &'static str,
+    pub db: String,
+    pub run_id: String,
+    pub trial_id: String,
+    pub exchange_record_id: i64,
+    pub trial_status: String,
 }
 
 /// Filter for [`list_runs`]. `None` fields are unconstrained.
@@ -173,13 +187,11 @@ pub struct StoredRun {
     /// This run's uniform `response_model` across its own tasks (backlog
     /// 973's API-drift tripwire: a provider can silently update a model
     /// behind a slug — `requested_model != response_model` is the signal,
-    /// already collected per-task but never aggregated until now). Empty
-    /// when this run's own tasks disagreed on `response_model`, or when none
-    /// was recorded at all — the same sentinel
-    /// `EvaluationCard.provenance.model_version` uses, not a distinct field
-    /// with its own "unknown" convention.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub response_model: String,
+    /// `None` when this run's own tasks disagreed on `response_model`, or when
+    /// no response model was recorded. The absence is distinct from a model
+    /// identity and must not be replaced with a requested-model sentinel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_model: Option<String>,
     /// This run's grader/scoring identity (backlog 974): the same aggregate
     /// already folded into `config_id`, carried as its own field so
     /// `compare_configs` can test axis equality directly. Empty for runner
@@ -206,6 +218,14 @@ pub struct StoredRun {
     pub repo: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct StoredExchangeReference {
+    pub record_id: i64,
+    pub exchange_id: String,
+    pub request_ref: String,
+    pub result_ref: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct RunDetail {
     pub schema_version: &'static str,
@@ -215,6 +235,10 @@ pub struct RunDetail {
     pub prompt_tasks: Vec<StoredPromptTask>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub harbor_tasks: Vec<StoredHarborTask>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub census_receipt: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exchange_references: Vec<StoredExchangeReference>,
     pub run_record: Option<Value>,
     pub evaluation_card: Option<Value>,
     pub eval_json: Value,
@@ -527,6 +551,12 @@ struct EvidenceMetadata {
     /// for every other runner kind, and for a `harbor_task` run whose corpus
     /// author never configured one.
     resource_envelope: Option<String>,
+    harbor_version: Option<String>,
+    harbor_composition: Option<String>,
+    harbor_reasoning_effort: Option<String>,
+    harbor_network_authority: Option<String>,
+    harbor_agent_kwargs_digest: Option<String>,
+    harbor_agent_allowed_hosts_digest: Option<String>,
 }
 
 impl Default for EvidenceMetadata {
@@ -543,6 +573,12 @@ impl Default for EvidenceMetadata {
             max_output_units: None,
             harness: None,
             tool_allowlist: None,
+            harbor_version: None,
+            harbor_composition: None,
+            harbor_reasoning_effort: None,
+            harbor_network_authority: None,
+            harbor_agent_kwargs_digest: None,
+            harbor_agent_allowed_hosts_digest: None,
             prompt_tasks: Vec::new(),
             harbor_tasks: Vec::new(),
             judge_licence: None,
@@ -692,9 +728,7 @@ pub fn persist_report(db_path: &Path, report: &RunReport) -> Result<PersistedRep
             serde_json::to_string(&run_record).context("serializing run record")?;
         let evaluation_card_json =
             serde_json::to_string(&evaluation_card).context("serializing evaluation card")?;
-        // Backlog 973: the same uniform-or-empty response model
-        // `EvaluationCard.provenance.model_version` already computes, also
-        // stored as a plain queryable column.
+        // Store no response identity when tasks disagree or report none.
         let response_model = provenance_model_version(&metadata);
         // Factory-fleet ff-s1: best-effort git provenance, captured from the
         // spec file's containing directory (never the process CWD) so a
@@ -872,13 +906,74 @@ pub fn persist_runner_exchange(
         anyhow::bail!("runner exchange request/result identity mismatch");
     }
     validate_db_write_path(db_path)?;
-    let conn = open_initialized(db_path)?;
+    let mut conn = open_initialized(db_path)?;
     let now_ms = now_unix_ms()?;
     let request_json =
         serde_json::to_string(request).context("serializing runner exchange request")?;
     let result_json =
         serde_json::to_string(result).context("serializing runner exchange result")?;
-    let status = exchange_status_label(result.status);
+    let payload = request.adapter_payload.as_object();
+    let composition_requested = payload
+        .and_then(|payload| {
+            payload
+                .get("composition_requested")
+                .or_else(|| payload.get("composition"))
+        })
+        .and_then(Value::as_str);
+    let effort_requested = request.candidate.reasoning_effort.as_deref();
+    let agent_kwargs_digest = match payload.and_then(|payload| payload.get("agent_kwargs")) {
+        Some(value) => Some(canonical_agent_kwargs_digest(Some(value))?),
+        None => payload
+            .and_then(|payload| payload.get("agent_kwargs_digest"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    };
+    let agent_allowed_hosts_digest =
+        match payload.and_then(|payload| payload.get("agent_allowed_hosts")) {
+            Some(value) => Some(canonical_agent_allowed_hosts_digest(Some(value))?),
+            None => payload
+                .and_then(|payload| payload.get("agent_allowed_hosts_digest"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        };
+    let tx = conn
+        .transaction()
+        .context("opening runner exchange transaction")?;
+    let record_id = insert_runner_exchange_record(
+        &tx,
+        request,
+        result,
+        &request_json,
+        &result_json,
+        now_ms,
+        composition_requested,
+        effort_requested,
+        agent_kwargs_digest.as_deref(),
+        agent_allowed_hosts_digest.as_deref(),
+    )?;
+    tx.commit().context("committing runner exchange receipt")?;
+    Ok(PersistedRunnerExchange {
+        schema_version: RUN_STORE_SCHEMA,
+        db: db_path.display().to_string(),
+        record_id,
+        invocation_id: request.provenance.invocation_id.clone(),
+        exchange_id: request.exchange_id.clone(),
+        status: exchange_status_label(result.status),
+    })
+}
+
+fn insert_runner_exchange_record(
+    tx: &Transaction<'_>,
+    request: &RunnerExchangeRequest,
+    result: &RunnerExchangeResult,
+    request_json: &str,
+    result_json: &str,
+    now_ms: i64,
+    composition_requested: Option<&str>,
+    effort_requested: Option<&str>,
+    agent_kwargs_digest: Option<&str>,
+    agent_allowed_hosts_digest: Option<&str>,
+) -> Result<i64> {
     let error_code = result.error.as_ref().map(|error| error.code.as_str());
     let retryable = result
         .error
@@ -891,17 +986,17 @@ pub fn persist_runner_exchange(
         .map_or((None, None), |model| {
             (Some(model.provider.as_str()), Some(model.name.as_str()))
         });
-
-    conn.execute(
+    tx.execute(
         "INSERT INTO runner_exchange_records (
             invocation_id, exchange_id, task_id, repo, git_sha, adapter_name,
             adapter_version, adapter_digest, candidate_kind, harness,
-            harness_version, model_provider, model_name, status, error_code,
-            retryable, started_at, finished_at, request_json, result_json,
-            created_at_unix_ms
+            harness_version, composition_requested, effort_requested,
+            agent_kwargs_digest, agent_allowed_hosts_digest, model_provider,
+            model_name, status, error_code, retryable, started_at, finished_at,
+            request_json, result_json, created_at_unix_ms
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-            ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
+            ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25
         )",
         params![
             request.provenance.invocation_id,
@@ -915,9 +1010,13 @@ pub fn persist_runner_exchange(
             candidate_kind_label(request.candidate.kind),
             request.candidate.harness,
             request.candidate.harness_version,
+            composition_requested,
+            effort_requested,
+            agent_kwargs_digest,
+            agent_allowed_hosts_digest,
             model_provider,
             model_name,
-            status,
+            exchange_status_label(result.status),
             error_code,
             retryable,
             result.provenance.started_at,
@@ -928,18 +1027,254 @@ pub fn persist_runner_exchange(
         ],
     )
     .context("inserting runner exchange receipt")?;
-    let record_id = conn.last_insert_rowid();
-
-    Ok(PersistedRunnerExchange {
-        schema_version: RUN_STORE_SCHEMA,
-        db: db_path.display().to_string(),
-        record_id,
-        invocation_id: request.provenance.invocation_id.clone(),
-        exchange_id: request.exchange_id.clone(),
-        status,
-    })
+    Ok(tx.last_insert_rowid())
 }
 
+/// Persist one completed Harbor trial as one normal run row, its deterministic
+/// task outcome, immutable exchange envelopes, and one canonical census receipt.
+/// Every insert shares one SQLite transaction; duplicate run/trial identities
+/// fail before any evidence becomes visible.
+fn append_harbor_identity_markers(config_id: &mut String, markers: [(&str, Option<&str>); 6]) {
+    for (key, value) in markers {
+        if let Some(value) = value.filter(|value| !value.trim().is_empty()) {
+            config_id.push_str(&format!(":{key}={value}"));
+        }
+    }
+}
+
+fn harbor_receipt_config_id(receipt: &CanonicalTaskReceipt) -> String {
+    let network_authority = [
+        receipt.network_mode.as_str(),
+        receipt.transport_network_mode.as_str(),
+        receipt.network_enforcement.as_str(),
+        receipt.task_network_enforcement.as_str(),
+    ]
+    .join("|");
+    // Keep the historical prefix for query compatibility; repeat composition
+    // as a keyed marker so attribution can compare this axis explicitly.
+    let mut config_id = format!(
+        "{}:{}:{}",
+        receipt.harness, receipt.composition, receipt.task_id
+    );
+    append_harbor_identity_markers(
+        &mut config_id,
+        [
+            ("harbor_version", Some(receipt.harness_version.as_str())),
+            ("composition", Some(receipt.composition.as_str())),
+            ("reasoning_effort", receipt.effort_requested.as_deref()),
+            ("network_authority", Some(network_authority.as_str())),
+            (
+                "agent_kwargs_digest",
+                Some(receipt.agent_kwargs_digest.as_str()),
+            ),
+            (
+                "agent_allowed_hosts_digest",
+                Some(receipt.agent_allowed_hosts_digest.as_str()),
+            ),
+        ],
+    );
+    config_id
+}
+
+pub(crate) fn persist_harbor_trial(
+    db_path: &Path,
+    request: &RunnerExchangeRequest,
+    result: &RunnerExchangeResult,
+    receipt: &CanonicalTaskReceipt,
+    trial: &Value,
+) -> Result<PersistedHarborTrial> {
+    if receipt.task_id != request.task_id {
+        anyhow::bail!("census receipt task identity mismatch");
+    }
+    let request_ref = receipt
+        .runner_exchange_request_ref
+        .as_deref()
+        .context("census receipt is missing runner exchange request reference")?;
+    let result_ref = receipt
+        .runner_exchange_result_ref
+        .as_deref()
+        .context("census receipt is missing runner exchange result reference")?;
+    validate_db_write_path(db_path)?;
+    let mut conn = open_initialized(db_path)?;
+    let now_ms = now_unix_ms()?;
+    let receipt_json = serde_json::to_string(receipt).context("serializing census receipt")?;
+    let trial_json = serde_json::to_string(trial).context("serializing Harbor trial")?;
+    let request_json =
+        serde_json::to_string(request).context("serializing runner exchange request")?;
+    let result_json =
+        serde_json::to_string(result).context("serializing runner exchange result")?;
+    let tx = conn
+        .transaction()
+        .context("opening census ingest transaction")?;
+    if tx
+        .query_row(
+            "SELECT 1 FROM harness_census_receipts WHERE crucible_run_id = ?1",
+            params![receipt.crucible_run_id],
+            |_| Ok(()),
+        )
+        .optional()
+        .context("checking duplicate census run id")?
+        .is_some()
+    {
+        anyhow::bail!(
+            "duplicate census crucible_run_id {:?}",
+            receipt.crucible_run_id
+        );
+    }
+    if tx
+        .query_row(
+            "SELECT 1 FROM harness_census_receipts WHERE trial_id = ?1",
+            params![receipt.trial_id],
+            |_| Ok(()),
+        )
+        .optional()
+        .context("checking duplicate census trial id")?
+        .is_some()
+    {
+        anyhow::bail!("duplicate census trial_id {:?}", receipt.trial_id);
+    }
+    let invocation_id = &request.provenance.invocation_id;
+    let is_reliability_failure = receipt.trial_status == "reliability_failure";
+
+    let (model_provider, model_name) = request
+        .candidate
+        .model
+        .as_ref()
+        .map_or((None, None), |model| {
+            (Some(model.provider.as_str()), Some(model.name.as_str()))
+        });
+    if !is_reliability_failure {
+        tx.execute(
+            "INSERT INTO invocations (
+            invocation_id, created_at_unix_ms, output_dir, run_report_path,
+            report_schema_version, report_json
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                invocation_id,
+                now_ms,
+                format!("census/{}", receipt.trial_id),
+                format!("census/{}/receipt.json", receipt.trial_id),
+                CENSUS_TRIAL_RECEIPT_SCHEMA,
+                receipt_json,
+            ],
+        )
+        .context("inserting census invocation")?;
+    }
+    let exchange_record_id = insert_runner_exchange_record(
+        &tx,
+        request,
+        result,
+        &request_json,
+        &result_json,
+        now_ms,
+        receipt.composition_requested.as_deref(),
+        receipt.effort_requested.as_deref(),
+        Some(receipt.agent_kwargs_digest.as_str()),
+        Some(receipt.agent_allowed_hosts_digest.as_str()),
+    )?;
+    let successes = u64::from(receipt.hard_pass == Some(true));
+    let (lower, upper) = crucible_core::wilson_interval(successes, 1, 1.96);
+    if !is_reliability_failure {
+        let point = receipt.task_points.map(|_| successes as f64);
+        let eval_json = receipt_json.clone();
+        tx.execute(
+            "INSERT INTO run_records (
+            run_id, invocation_id, ordinal, benchmark_id, title, runner_kind,
+            config_id, provider, model, created_at_unix_ms, output_dir,
+            run_report_path, evidence_path, spec_path, score_metric, successes,
+            n, point, lower, upper, confidence, score_method, eval_json,
+            harness, tool_allowlist, trace_path, trusted, response_model,
+            scoring_id, resource_envelope, git_sha, repo
+        ) VALUES (
+            ?1, ?2, 0, ?3, ?4, 'harbor_task', ?5, ?6, ?7, ?8, ?9, ?10,
+            ?11, NULL, 'hard_pass', ?12, 1, ?13, ?14, ?15, 0.95, 'wilson',
+            ?16, ?17, '[]', NULL, ?18, ?19, '', NULL, ?20, ?21
+        )",
+            params![
+                receipt.crucible_run_id,
+                invocation_id,
+                receipt.campaign_id,
+                receipt.task_id,
+                harbor_receipt_config_id(receipt),
+                model_provider,
+                model_name,
+                now_ms,
+                format!("census/{}", receipt.trial_id),
+                format!("census/{}/receipt.json", receipt.trial_id),
+                result_ref,
+                successes as i64,
+                point,
+                lower,
+                upper,
+                eval_json,
+                receipt.harness,
+                1i64,
+                receipt.response_model_attestation,
+                request.provenance.git_sha,
+                request.provenance.repo,
+            ],
+        )
+        .context("inserting canonical census run row")?;
+        let reward = trial
+            .pointer("/verifier_result/rewards/reward")
+            .and_then(Value::as_f64)
+            .or(receipt.task_points)
+            .unwrap_or(0.0);
+        let reward_breakdown = trial
+            .pointer("/verifier_result/rewards")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({"reward": reward}));
+        tx.execute(
+            "INSERT INTO harbor_task_results (
+            run_id, task_id, passed, reward, reward_breakdown_json,
+            agent_name, harbor_task_ref, latency_ms, verifier_summary,
+            artifacts_json, evidence_json
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                receipt.crucible_run_id,
+                receipt.task_id,
+                successes as i64,
+                reward,
+                serde_json::to_string(&reward_breakdown)?,
+                receipt.harness,
+                receipt.task_id,
+                receipt.worker_wall_ms.map(|value| value as i64),
+                trial
+                    .pointer("/verifier_result/test_stdout")
+                    .and_then(Value::as_str),
+                serde_json::to_string(&receipt.evidence_refs)?,
+                trial_json,
+            ],
+        )
+        .context("inserting canonical Harbor task row")?;
+    }
+    tx.execute(
+        "INSERT INTO harness_census_receipts (
+            crucible_run_id, trial_id, campaign_id, exchange_record_id,
+            request_ref, result_ref, receipt_json, created_at_unix_ms
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            receipt.crucible_run_id,
+            receipt.trial_id,
+            receipt.campaign_id,
+            exchange_record_id,
+            request_ref,
+            result_ref,
+            receipt_json,
+            now_ms,
+        ],
+    )
+    .context("inserting canonical census receipt")?;
+    tx.commit().context("committing canonical census receipt")?;
+    Ok(PersistedHarborTrial {
+        schema_version: RUN_STORE_SCHEMA,
+        db: db_path.display().to_string(),
+        run_id: receipt.crucible_run_id.clone(),
+        trial_id: receipt.trial_id.clone(),
+        exchange_record_id,
+        trial_status: receipt.trial_status.clone(),
+    })
+}
 fn candidate_kind_label(kind: CandidateKind) -> &'static str {
     match kind {
         CandidateKind::Model => "model",
@@ -1206,8 +1541,11 @@ pub fn show_run(db_path: &Path, run_id: &str) -> Result<RunDetail> {
             row_to_stored_run,
         )
         .optional()
-        .context("querying run detail")?
-        .with_context(|| format!("run id {run_id:?} not found"))?;
+        .context("querying run detail")?;
+    let Some(run) = run else {
+        return show_receipt_only(&conn, db_path, run_id)?
+            .with_context(|| format!("run id {run_id:?} not found"));
+    };
 
     let eval_json: String = conn
         .query_row(
@@ -1221,8 +1559,9 @@ pub fn show_run(db_path: &Path, run_id: &str) -> Result<RunDetail> {
     let artifacts = query_artifacts(&conn, run_id)?;
     let prompt_tasks = query_prompt_tasks(&conn, run_id)?;
     let harbor_tasks = query_harbor_tasks(&conn, run_id)?;
+    let census_receipt = query_census_receipt(&conn, run_id)?;
+    let exchange_references = query_exchange_references(&conn, run_id)?;
     let materialization = query_materialization(&conn, run_id)?;
-
     Ok(RunDetail {
         schema_version: RUN_STORE_SCHEMA,
         db: db_path.display().to_string(),
@@ -1230,12 +1569,119 @@ pub fn show_run(db_path: &Path, run_id: &str) -> Result<RunDetail> {
         artifacts,
         prompt_tasks,
         harbor_tasks,
+        census_receipt,
+        exchange_references,
         run_record: materialization
             .as_ref()
             .map(|materialization| materialization.run_record.clone()),
         evaluation_card: materialization.map(|materialization| materialization.evaluation_card),
         eval_json,
     })
+}
+fn show_receipt_only(conn: &Connection, db_path: &Path, run_id: &str) -> Result<Option<RunDetail>> {
+    let identity: Option<(
+        String,
+        String,
+        String,
+        i64,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+    )> = conn
+        .query_row(
+            "SELECT e.invocation_id, c.campaign_id, c.trial_id,
+                c.created_at_unix_ms, e.harness, e.model_provider, e.model_name,
+                e.git_sha, e.repo
+             FROM harness_census_receipts c
+             JOIN runner_exchange_records e ON e.record_id = c.exchange_record_id
+             WHERE c.crucible_run_id = ?1",
+            params![run_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                ))
+            },
+        )
+        .optional()
+        .context("querying receipt-only run identity")?;
+    let Some((
+        invocation_id,
+        campaign_id,
+        trial_id,
+        created_at_unix_ms,
+        harness,
+        provider,
+        model,
+        git_sha,
+        repo,
+    )) = identity
+    else {
+        return Ok(None);
+    };
+    let census_receipt = query_census_receipt(conn, run_id)?;
+    let Some(census_receipt) = census_receipt else {
+        return Ok(None);
+    };
+    let response_model = census_receipt
+        .get("response_model_attestation")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let exchange_references = query_exchange_references(conn, run_id)?;
+    let run = StoredRun {
+        run_id: run_id.to_string(),
+        invocation_id,
+        benchmark_id: campaign_id,
+        title: trial_id.clone(),
+        runner_kind: "harbor_task".to_string(),
+        config_id: format!("reliability:{trial_id}"),
+        provider,
+        model,
+        created_at_unix_ms,
+        output_dir: format!("census/{trial_id}"),
+        run_report: format!("census/{trial_id}/receipt.json"),
+        evidence_path: None,
+        spec_path: None,
+        score_metric: "reliability_failure".to_string(),
+        successes: 0,
+        n: 0,
+        point: None,
+        lower: 0.0,
+        upper: 0.0,
+        confidence: 0.0,
+        method: "none".to_string(),
+        harness: Some(harness),
+        tool_allowlist: Vec::new(),
+        trace_path: None,
+        trusted: false,
+        response_model,
+        scoring_id: String::new(),
+        resource_envelope: None,
+        git_sha: (!git_sha.is_empty()).then_some(git_sha),
+        repo: (!repo.is_empty()).then_some(repo),
+    };
+    Ok(Some(RunDetail {
+        schema_version: RUN_STORE_SCHEMA,
+        db: db_path.display().to_string(),
+        run,
+        artifacts: Vec::new(),
+        prompt_tasks: Vec::new(),
+        harbor_tasks: Vec::new(),
+        census_receipt: Some(census_receipt.clone()),
+        exchange_references,
+        run_record: None,
+        evaluation_card: None,
+        eval_json: census_receipt,
+    }))
 }
 
 /// One benchmark's score history for one config/model, oldest first.
@@ -1272,10 +1718,10 @@ pub struct ScoreHistoryPoint {
     pub upper: f64,
     pub confidence: f64,
     pub method: String,
-    /// This point's own [`StoredRun::response_model`] — empty when this run's
-    /// tasks disagreed among themselves or recorded none.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub response_model: String,
+    /// This point's own [`StoredRun::response_model`], or `None` when no
+    /// response model was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_model: Option<String>,
 }
 
 /// Every stored run's score for one benchmark/config or model slug, ordered
@@ -1315,7 +1761,9 @@ pub fn score_history(db_path: &Path, benchmark: &str, config: &str) -> Result<Sc
         .context("reading score history rows")?;
 
     let response_model_drift_warning = response_model_drift_warning(
-        points.iter().map(|point| point.response_model.as_str()),
+        points
+            .iter()
+            .filter_map(|point| point.response_model.as_deref()),
         config,
     );
 
@@ -1444,6 +1892,32 @@ pub fn compare_configs(
         });
     }
 
+    if left_run.runner_kind == "key_recall" && right_run.runner_kind == "key_recall" {
+        let delta_point = match (left_run.point, right_run.point) {
+            (Some(left), Some(right)) => Some(right - left),
+            _ => None,
+        };
+        return Ok(ConfigComparison {
+            schema_version: RUN_STORE_SCHEMA,
+            db: db_path.display().to_string(),
+            benchmark: benchmark.to_string(),
+            left_query: left.to_string(),
+            right_query: right.to_string(),
+            left: left_run,
+            right: right_run,
+            delta_point,
+            common_tasks: 0,
+            paired: None,
+            resolution: None,
+            class_breakdowns: Vec::new(),
+            comparison_kind: "key_recall_descriptive_delta",
+            note: "Continuous pr_review_key_recall delta only; key_recall task rows are not paired with McNemar or pass^k outcomes.",
+            response_model_drift_warning: None,
+            attribution,
+            attribution_note,
+            resource_envelope_caveat: None,
+        });
+    }
     let delta_point = match (left_run.point, right_run.point) {
         (Some(left), Some(right)) => Some(right - left),
         _ => None,
@@ -1522,19 +1996,12 @@ pub fn compare_configs(
     // models is not drift, it's the comparison's whole point.
     let response_model_drift_warning = match (&left_run.model, &right_run.model) {
         (Some(left_model), Some(right_model)) if left_model == right_model => {
-            match (
-                left_run.response_model.as_str(),
-                right_run.response_model.as_str(),
-            ) {
-                (left_rm, right_rm)
-                    if !left_rm.is_empty() && !right_rm.is_empty() && left_rm != right_rm =>
-                {
-                    Some(format!(
-                        "Response model drift detected for {left_model:?}: left run saw \
+            match (&left_run.response_model, &right_run.response_model) {
+                (Some(left_rm), Some(right_rm)) if left_rm != right_rm => Some(format!(
+                    "Response model drift detected for {left_model:?}: left run saw \
                          {left_rm:?}, right run saw {right_rm:?} — the provider may have \
                          silently changed the model behind this slug between the two runs."
-                    ))
-                }
+                )),
                 _ => None,
             }
         }
@@ -1591,7 +2058,23 @@ fn attribution_for(left_run: &StoredRun, right_run: &StoredRun) -> (&'static str
     if system_prompt_hash(&left_run.config_id) != system_prompt_hash(&right_run.config_id) {
         differing.push("system_prompt");
     }
-
+    for (key, label) in [
+        ("harbor_version", "harbor_version"),
+        ("composition", "harbor_composition"),
+        ("reasoning_effort", "harbor_reasoning_effort"),
+        ("network_authority", "harbor_network_authority"),
+        ("agent_kwargs_digest", "harbor_agent_kwargs_digest"),
+        (
+            "agent_allowed_hosts_digest",
+            "harbor_agent_allowed_hosts_digest",
+        ),
+    ] {
+        if harbor_identity_value(&left_run.config_id, key)
+            != harbor_identity_value(&right_run.config_id, key)
+        {
+            differing.push(label);
+        }
+    }
     match differing.as_slice() {
         ["model"] => ("model_delta", None),
         ["harness"] => ("harness_delta", None),
@@ -1600,7 +2083,7 @@ fn attribution_for(left_run: &StoredRun, right_run: &StoredRun) -> (&'static str
             "config_delta",
             Some(
                 "Unattributable: left and right resolved to runs with identical identity axes \
-                 (model, harness, tool_allowlist, system_prompt, scoring) — any observed delta is noise, not a \
+                 (model, harness, tool_allowlist, system_prompt, scoring, Harbor identity) — any observed delta is noise, not a \
                  config difference."
                     .to_string(),
             ),
@@ -1623,6 +2106,25 @@ fn system_prompt_hash(config_id: &str) -> &str {
         .split_once(":prompt=")
         .and_then(|(_, rest)| rest.split_once(":scoring=").map(|(hash, _)| hash))
         .unwrap_or("")
+}
+fn harbor_identity_value<'a>(config_id: &'a str, key: &str) -> Option<&'a str> {
+    let marker = format!(":{key}=");
+    let value = config_id.split_once(&marker)?.1;
+    const NEXT_KEYS: &[&str] = &[
+        "harbor_version",
+        "composition",
+        "reasoning_effort",
+        "network_authority",
+        "agent_kwargs_digest",
+        "agent_allowed_hosts_digest",
+    ];
+    for next_key in NEXT_KEYS {
+        let next_marker = format!(":{next_key}=");
+        if let Some(index) = value.find(&next_marker) {
+            return Some(&value[..index]);
+        }
+    }
+    Some(value)
 }
 
 /// Backlog 974: Anthropic's infrastructure-noise finding (Feb 2026) — a
@@ -1972,7 +2474,10 @@ fn open_initialized(db_path: &Path) -> Result<Connection> {
 }
 
 fn init_schema(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
+    validate_legacy_run_records_schema(conn)?;
+    let run_records_sql = run_records_create_table_sql("run_records", true);
+
+    conn.execute_batch(&format!(
         "
         PRAGMA foreign_keys = ON;
         CREATE TABLE IF NOT EXISTS schema_meta (
@@ -1991,31 +2496,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
             report_json TEXT NOT NULL
         );
 
-        CREATE TABLE IF NOT EXISTS run_records (
-            run_id TEXT PRIMARY KEY,
-            invocation_id TEXT NOT NULL REFERENCES invocations(invocation_id) ON DELETE CASCADE,
-            ordinal INTEGER NOT NULL,
-            benchmark_id TEXT NOT NULL,
-            title TEXT NOT NULL,
-            runner_kind TEXT NOT NULL,
-            config_id TEXT NOT NULL,
-            provider TEXT,
-            model TEXT,
-            created_at_unix_ms INTEGER NOT NULL,
-            output_dir TEXT NOT NULL,
-            run_report_path TEXT NOT NULL,
-            evidence_path TEXT,
-            spec_path TEXT,
-            score_metric TEXT NOT NULL,
-            successes INTEGER NOT NULL,
-            n INTEGER NOT NULL,
-            point REAL,
-            lower REAL NOT NULL,
-            upper REAL NOT NULL,
-            confidence REAL NOT NULL,
-            score_method TEXT NOT NULL,
-            eval_json TEXT NOT NULL
-        );
+        {run_records_sql}
 
         CREATE INDEX IF NOT EXISTS idx_run_records_benchmark
             ON run_records(benchmark_id, created_at_unix_ms DESC);
@@ -2106,6 +2587,10 @@ fn init_schema(conn: &Connection) -> Result<()> {
             candidate_kind TEXT NOT NULL,
             harness TEXT NOT NULL,
             harness_version TEXT NOT NULL,
+            composition_requested TEXT,
+            effort_requested TEXT,
+            agent_kwargs_digest TEXT,
+            agent_allowed_hosts_digest TEXT,
             model_provider TEXT,
             model_name TEXT,
             status TEXT NOT NULL,
@@ -2123,9 +2608,40 @@ fn init_schema(conn: &Connection) -> Result<()> {
             ON runner_exchange_records(exchange_id, created_at_unix_ms DESC);
         CREATE INDEX IF NOT EXISTS idx_runner_exchange_task_status
             ON runner_exchange_records(task_id, status, created_at_unix_ms DESC);
+        CREATE TABLE IF NOT EXISTS harness_census_receipts (
+            crucible_run_id TEXT PRIMARY KEY,
+            trial_id TEXT NOT NULL UNIQUE,
+            campaign_id TEXT NOT NULL,
+            exchange_record_id INTEGER NOT NULL REFERENCES runner_exchange_records(record_id),
+            request_ref TEXT NOT NULL,
+            result_ref TEXT NOT NULL,
+            receipt_json TEXT NOT NULL,
+            created_at_unix_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_census_receipts_campaign
+            ON harness_census_receipts(campaign_id, created_at_unix_ms DESC);
         ",
-    )
+    ))
     .context("initializing run-store schema")?;
+    ensure_column(
+        conn,
+        "runner_exchange_records",
+        "composition_requested",
+        "TEXT",
+    )?;
+    ensure_column(conn, "runner_exchange_records", "effort_requested", "TEXT")?;
+    ensure_column(
+        conn,
+        "runner_exchange_records",
+        "agent_kwargs_digest",
+        "TEXT",
+    )?;
+    ensure_column(
+        conn,
+        "runner_exchange_records",
+        "agent_allowed_hosts_digest",
+        "TEXT",
+    )?;
     ensure_column(conn, "prompt_task_results", "task_class", "TEXT")?;
     ensure_column(conn, "prompt_task_results", "pass_metric", "TEXT")?;
     ensure_column(conn, "prompt_task_results", "pass_k", "INTEGER")?;
@@ -2135,69 +2651,225 @@ fn init_schema(conn: &Connection) -> Result<()> {
         "tracked_results_json",
         "TEXT NOT NULL DEFAULT '[]'",
     )?;
-    ensure_column(conn, "run_records", "harness", "TEXT")?;
-    ensure_column(conn, "run_records", "tool_allowlist", "TEXT")?;
-    ensure_column(conn, "run_records", "trace_path", "TEXT")?;
+    ensure_run_record_column(conn, "harness")?;
+    ensure_run_record_column(conn, "tool_allowlist")?;
+    ensure_run_record_column(conn, "trace_path")?;
     // Backlog 971: `DEFAULT 1` so every run in a ledger that predates the
     // calibration gate reads as trusted (not retroactively distrusted); new
     // rows always supply an explicit value computed from the run's own
     // evidence (see `EvidenceMetadata::trusted`), so the default only ever
     // back-fills historical rows.
-    ensure_column(conn, "run_records", "trusted", "INTEGER NOT NULL DEFAULT 1")?;
-    // Backlog 973: this run's uniform response model, or `''` when its own
-    // tasks disagree (API drift within the run itself) or none is recorded —
-    // the same sentinel `provenance_model_version` already uses for
-    // `EvaluationCard.provenance.model_version`, now also queryable as a
-    // plain column so `score_history`/`compare_configs` can read it across
-    // runs without parsing the materialized JSON.
-    ensure_column(
-        conn,
-        "run_records",
-        "response_model",
-        "TEXT NOT NULL DEFAULT ''",
-    )?;
+    ensure_run_record_column(conn, "trusted")?;
+    // Response identity is nullable. Reopening a legacy ledger normalizes
+    // its empty-string sentinel to SQL NULL below.
+    ensure_run_record_column(conn, "response_model")?;
     // Backlog 974: the grader/scoring identity already folded into
     // `config_id`, carried as its own column so `compare_configs` can test
     // axis equality directly instead of parsing `config_id`.
-    ensure_column(
-        conn,
-        "run_records",
-        "scoring_id",
-        "TEXT NOT NULL DEFAULT ''",
-    )?;
+    ensure_run_record_column(conn, "scoring_id")?;
     // Backlog 974: an env-backed (`harbor_task`) run's declared
-    // `ResourceEnvelope`, as raw JSON. `NULL` (not `''`) when undeclared or
-    // not applicable — envelope presence/absence is itself meaningful
-    // (an uncontrolled comparison), unlike `response_model`'s "mixed or
-    // unknown" empty-string sentinel.
-    ensure_column(conn, "run_records", "resource_envelope", "TEXT")?;
+    // `ResourceEnvelope`, as raw JSON. `NULL` means undeclared or
+    // not applicable; envelope presence is meaningful to comparison.
+    ensure_run_record_column(conn, "resource_envelope")?;
     // Factory-fleet ff-s1: per-run git provenance, captured from the spec
     // file's containing directory at persist time. `NULL` for a built-in
     // receipt run, a spec outside any git checkout, or an older ledger that
-    // predates this field — metadata only, never folded into config_id,
-    // scoring identity, trusted logic, or comparison semantics.
-    ensure_column(conn, "run_records", "git_sha", "TEXT")?;
-    ensure_column(conn, "run_records", "repo", "TEXT")?;
+    // predates this field; metadata only, never folded into config identity.
+    ensure_run_record_column(conn, "git_sha")?;
+    ensure_run_record_column(conn, "repo")?;
+    ensure_nullable_response_model(conn)?;
+    ensure_census_receipts_without_run_fk(conn)?;
     Ok(())
 }
 
-/// Add `column` to `table` if an older ledger predates it — the same
-/// additive migration shape for every column this run-store has grown after
-/// its first release (`prompt_task_results.task_class`, then backlog 027's
-/// `run_records.harness`/`run_records.tool_allowlist`, then backlog 030's
-/// `run_records.trace_path`): `CREATE TABLE IF NOT EXISTS` never widens an
-/// existing table, so a reopened pre-existing ledger needs this explicit
-/// `ALTER TABLE` check instead.
-fn ensure_column(conn: &Connection, table: &str, column: &str, decl_type: &str) -> Result<()> {
-    let mut stmt = conn
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SchemaColumn {
+    name: String,
+    decl_type: String,
+    not_null: i64,
+    default_value: Option<String>,
+    primary_key: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RunRecordColumn {
+    name: &'static str,
+    decl_type: &'static str,
+    not_null: i64,
+    default_value: Option<&'static str>,
+    primary_key: i64,
+    references: Option<&'static str>,
+}
+
+const fn run_record_column(
+    name: &'static str,
+    decl_type: &'static str,
+    not_null: i64,
+    default_value: Option<&'static str>,
+    primary_key: i64,
+    references: Option<&'static str>,
+) -> RunRecordColumn {
+    RunRecordColumn {
+        name,
+        decl_type,
+        not_null,
+        default_value,
+        primary_key,
+        references,
+    }
+}
+
+const RUN_RECORD_TABLE_SCHEMA: &[RunRecordColumn] = &[
+    run_record_column("run_id", "TEXT", 0, None, 1, None),
+    run_record_column(
+        "invocation_id",
+        "TEXT",
+        1,
+        None,
+        0,
+        Some("REFERENCES invocations(invocation_id) ON DELETE CASCADE"),
+    ),
+    run_record_column("ordinal", "INTEGER", 1, None, 0, None),
+    run_record_column("benchmark_id", "TEXT", 1, None, 0, None),
+    run_record_column("title", "TEXT", 1, None, 0, None),
+    run_record_column("runner_kind", "TEXT", 1, None, 0, None),
+    run_record_column("config_id", "TEXT", 1, None, 0, None),
+    run_record_column("provider", "TEXT", 0, None, 0, None),
+    run_record_column("model", "TEXT", 0, None, 0, None),
+    run_record_column("created_at_unix_ms", "INTEGER", 1, None, 0, None),
+    run_record_column("output_dir", "TEXT", 1, None, 0, None),
+    run_record_column("run_report_path", "TEXT", 1, None, 0, None),
+    run_record_column("evidence_path", "TEXT", 0, None, 0, None),
+    run_record_column("spec_path", "TEXT", 0, None, 0, None),
+    run_record_column("score_metric", "TEXT", 1, None, 0, None),
+    run_record_column("successes", "INTEGER", 1, None, 0, None),
+    run_record_column("n", "INTEGER", 1, None, 0, None),
+    run_record_column("point", "REAL", 0, None, 0, None),
+    run_record_column("lower", "REAL", 1, None, 0, None),
+    run_record_column("upper", "REAL", 1, None, 0, None),
+    run_record_column("confidence", "REAL", 1, None, 0, None),
+    run_record_column("score_method", "TEXT", 1, None, 0, None),
+    run_record_column("eval_json", "TEXT", 1, None, 0, None),
+    run_record_column("harness", "TEXT", 0, None, 0, None),
+    run_record_column("tool_allowlist", "TEXT", 0, None, 0, None),
+    run_record_column("trace_path", "TEXT", 0, None, 0, None),
+    run_record_column("trusted", "INTEGER", 1, Some("1"), 0, None),
+    run_record_column("response_model", "TEXT", 0, None, 0, None),
+    run_record_column("scoring_id", "TEXT", 1, Some("''"), 0, None),
+    run_record_column("resource_envelope", "TEXT", 0, None, 0, None),
+    run_record_column("git_sha", "TEXT", 0, None, 0, None),
+    run_record_column("repo", "TEXT", 0, None, 0, None),
+];
+
+fn run_record_column_sql(column: &RunRecordColumn, include_name: bool) -> String {
+    let mut declaration = if include_name {
+        format!("{} {}", column.name, column.decl_type)
+    } else {
+        column.decl_type.to_string()
+    };
+    if column.primary_key != 0 {
+        declaration.push_str(" PRIMARY KEY");
+    }
+    if column.not_null != 0 {
+        declaration.push_str(" NOT NULL");
+    }
+    if let Some(default_value) = column.default_value {
+        declaration.push_str(" DEFAULT ");
+        declaration.push_str(default_value);
+    }
+    if let Some(references) = column.references {
+        declaration.push(' ');
+        declaration.push_str(references);
+    }
+    declaration
+}
+
+fn run_records_create_table_sql(table: &str, if_not_exists: bool) -> String {
+    let create_clause = if if_not_exists { "IF NOT EXISTS " } else { "" };
+    let columns = RUN_RECORD_TABLE_SCHEMA
+        .iter()
+        .map(|column| run_record_column_sql(column, true))
+        .collect::<Vec<_>>()
+        .join(",\n    ");
+    format!("CREATE TABLE {create_clause}{table} (\n    {columns}\n);")
+}
+
+fn read_schema_columns(conn: &Connection, table: &str) -> Result<Vec<SchemaColumn>> {
+    let mut statement = conn
         .prepare(&format!("PRAGMA table_info({table})"))
         .with_context(|| format!("preparing {table} schema inspection"))?;
-    let columns = stmt
-        .query_map([], |row| row.get::<_, String>(1))
-        .with_context(|| format!("querying {table} schema"))?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .with_context(|| format!("reading {table} schema"))?;
-    if !columns.iter().any(|existing| existing == column) {
+    let rows = statement.query_map([], |row| {
+        Ok(SchemaColumn {
+            name: row.get(1)?,
+            decl_type: row.get(2)?,
+            not_null: row.get(3)?,
+            default_value: row.get(4)?,
+            primary_key: row.get(5)?,
+        })
+    })?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .with_context(|| format!("reading {table} schema"))
+}
+
+fn expected_run_record_column(name: &str) -> Option<&'static RunRecordColumn> {
+    RUN_RECORD_TABLE_SCHEMA
+        .iter()
+        .find(|expected| expected.name == name)
+}
+fn ensure_run_record_column(conn: &Connection, column: &str) -> Result<()> {
+    let expected = expected_run_record_column(column)
+        .with_context(|| format!("unknown run_records column {column:?}"))?;
+    let declaration = run_record_column_sql(expected, false);
+    ensure_column(conn, "run_records", column, &declaration)
+}
+
+fn validate_run_record_schema(columns: &[SchemaColumn], allow_missing: bool) -> Result<()> {
+    for column in columns {
+        let Some(expected) = expected_run_record_column(&column.name) else {
+            anyhow::bail!(
+                "run_records response_model migration refused: unrecognized column {:?}",
+                column.name
+            );
+        };
+        let matches_canonical = column.decl_type.eq_ignore_ascii_case(expected.decl_type)
+            && column.not_null == expected.not_null
+            && column.default_value.as_deref() == expected.default_value
+            && column.primary_key == expected.primary_key;
+        let matches_historical_response_model = column.name == "response_model"
+            && column.decl_type.eq_ignore_ascii_case("TEXT")
+            && column.not_null == 1
+            && matches!(column.default_value.as_deref(), None | Some("''"))
+            && column.primary_key == 0;
+        if !matches_canonical && !matches_historical_response_model {
+            anyhow::bail!(
+                "run_records response_model migration refused: unsupported schema for {:?}",
+                column.name
+            );
+        }
+    }
+    if !allow_missing {
+        for expected in RUN_RECORD_TABLE_SCHEMA {
+            if !columns.iter().any(|column| column.name == expected.name) {
+                anyhow::bail!(
+                    "run_records response_model migration refused: missing column {:?}",
+                    expected.name
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reject an untrusted legacy shape before additive `ALTER TABLE` operations
+/// can mutate it. Missing known columns remain valid additive migrations.
+fn validate_legacy_run_records_schema(conn: &Connection) -> Result<()> {
+    let columns = read_schema_columns(conn, "run_records")?;
+    validate_run_record_schema(&columns, true)
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, decl_type: &str) -> Result<()> {
+    let columns = read_schema_columns(conn, table)?;
+    if !columns.iter().any(|existing| existing.name == column) {
         conn.execute(
             &format!("ALTER TABLE {table} ADD COLUMN {column} {decl_type}"),
             [],
@@ -2205,6 +2877,202 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, decl_type: &str) 
         .with_context(|| format!("adding {table}.{column} column"))?;
     }
     Ok(())
+}
+
+fn ensure_nullable_response_model(conn: &Connection) -> Result<()> {
+    let columns = read_schema_columns(conn, "run_records")?;
+    validate_run_record_schema(&columns, false)?;
+    let response_model_not_null = columns
+        .iter()
+        .find(|column| column.name == "response_model")
+        .map(|column| column.not_null);
+    if response_model_not_null != Some(1) {
+        conn.execute(
+            "UPDATE run_records SET response_model = NULL WHERE response_model = ''",
+            [],
+        )
+        .context("normalizing empty response models")?;
+        return Ok(());
+    }
+
+    let index_sql = {
+        let mut statement = conn.prepare(
+            "SELECT sql FROM sqlite_master \
+             WHERE type = 'index' AND tbl_name = 'run_records' AND sql IS NOT NULL",
+        )?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    let trigger_sql = {
+        let mut statement = conn.prepare(
+            "SELECT sql FROM sqlite_master \
+             WHERE type = 'trigger' AND tbl_name = 'run_records' AND sql IS NOT NULL",
+        )?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    let foreign_keys: i64 = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+    let legacy_alter_table: i64 =
+        conn.query_row("PRAGMA legacy_alter_table", [], |row| row.get(0))?;
+    if foreign_keys != 0 {
+        conn.execute_batch("PRAGMA foreign_keys = OFF")?;
+    }
+    conn.execute_batch("PRAGMA legacy_alter_table = ON")?;
+    let migration = (|| -> Result<()> {
+        let run_records_sql = run_records_create_table_sql("run_records", false);
+        conn.execute_batch(&format!(
+            "BEGIN IMMEDIATE;
+             ALTER TABLE run_records RENAME TO run_records_response_model_old;
+             {run_records_sql}
+             INSERT INTO run_records (
+                 run_id, invocation_id, ordinal, benchmark_id, title, runner_kind,
+                 config_id, provider, model, created_at_unix_ms, output_dir,
+                 run_report_path, evidence_path, spec_path, score_metric, successes,
+                 n, point, lower, upper, confidence, score_method, eval_json,
+                 harness, tool_allowlist, trace_path, trusted, response_model,
+                 scoring_id, resource_envelope, git_sha, repo
+             ) SELECT
+                 run_id, invocation_id, ordinal, benchmark_id, title, runner_kind,
+                 config_id, provider, model, created_at_unix_ms, output_dir,
+                 run_report_path, evidence_path, spec_path, score_metric, successes,
+                 n, point, lower, upper, confidence, score_method, eval_json,
+                 harness, tool_allowlist, trace_path, trusted, response_model,
+                 scoring_id, resource_envelope, git_sha, repo
+             FROM run_records_response_model_old;
+             DROP TABLE run_records_response_model_old;
+             UPDATE run_records SET response_model = NULL WHERE response_model = '';"
+        ))?;
+        for sql in index_sql.iter().chain(trigger_sql.iter()) {
+            conn.execute_batch(sql)?;
+        }
+        conn.execute_batch("COMMIT")?;
+        Ok(())
+    })();
+    if migration.is_err() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    conn.execute_batch(&format!("PRAGMA legacy_alter_table = {legacy_alter_table}"))?;
+    if foreign_keys != 0 {
+        conn.execute_batch("PRAGMA foreign_keys = ON")?;
+    }
+    migration
+}
+
+fn legacy_reliability_run_ids(conn: &Connection) -> Result<Vec<String>> {
+    let mut statement =
+        conn.prepare("SELECT crucible_run_id, receipt_json FROM harness_census_receipts")?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut run_ids = Vec::new();
+    for row in rows {
+        let (run_id, receipt_json) = row?;
+        let is_reliability_failure = serde_json::from_str::<Value>(&receipt_json)
+            .ok()
+            .and_then(|receipt| {
+                receipt
+                    .get("trial_status")
+                    .and_then(Value::as_str)
+                    .map(|status| status == "reliability_failure")
+            })
+            .unwrap_or(false);
+        if is_reliability_failure {
+            run_ids.push(run_id);
+        }
+    }
+    Ok(run_ids)
+}
+
+fn ensure_census_receipts_without_run_fk(conn: &Connection) -> Result<()> {
+    let has_run_fk = {
+        let mut statement = conn.prepare("PRAGMA foreign_key_list(harness_census_receipts)")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(2))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .any(|table| table == "run_records")
+    };
+    if !has_run_fk {
+        return Ok(());
+    }
+    let index_sql = {
+        let mut statement = conn.prepare(
+            "SELECT sql FROM sqlite_master \
+             WHERE type = 'index' AND tbl_name = 'harness_census_receipts' AND sql IS NOT NULL",
+        )?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    let trigger_sql = {
+        let mut statement = conn.prepare(
+            "SELECT sql FROM sqlite_master \
+             WHERE type = 'trigger' AND tbl_name = 'harness_census_receipts' AND sql IS NOT NULL",
+        )?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    let foreign_keys: i64 = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+    if foreign_keys != 0 {
+        conn.execute_batch("PRAGMA foreign_keys = OFF")?;
+    }
+    let migration = (|| -> Result<()> {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        for run_id in legacy_reliability_run_ids(conn)? {
+            conn.execute(
+                "DELETE FROM prompt_task_results WHERE run_id = ?1",
+                params![&run_id],
+            )?;
+            conn.execute(
+                "DELETE FROM harbor_task_results WHERE run_id = ?1",
+                params![&run_id],
+            )?;
+            conn.execute(
+                "DELETE FROM run_artifacts WHERE run_id = ?1",
+                params![&run_id],
+            )?;
+            conn.execute(
+                "DELETE FROM run_record_materializations WHERE run_id = ?1",
+                params![&run_id],
+            )?;
+            conn.execute(
+                "DELETE FROM run_records WHERE run_id = ?1",
+                params![&run_id],
+            )?;
+        }
+        conn.execute_batch(
+            "ALTER TABLE harness_census_receipts RENAME TO harness_census_receipts_old;
+             CREATE TABLE harness_census_receipts_new (
+                 crucible_run_id TEXT PRIMARY KEY,
+                 trial_id TEXT NOT NULL UNIQUE,
+                 campaign_id TEXT NOT NULL,
+                 exchange_record_id INTEGER NOT NULL REFERENCES runner_exchange_records(record_id),
+                 request_ref TEXT NOT NULL,
+                 result_ref TEXT NOT NULL,
+                 receipt_json TEXT NOT NULL,
+                 created_at_unix_ms INTEGER NOT NULL
+             );
+             INSERT INTO harness_census_receipts_new (
+                 crucible_run_id, trial_id, campaign_id, exchange_record_id,
+                 request_ref, result_ref, receipt_json, created_at_unix_ms
+             ) SELECT
+                 crucible_run_id, trial_id, campaign_id, exchange_record_id,
+                 request_ref, result_ref, receipt_json, created_at_unix_ms
+             FROM harness_census_receipts_old;
+             DROP TABLE harness_census_receipts_old;
+             ALTER TABLE harness_census_receipts_new RENAME TO harness_census_receipts;",
+        )?;
+        for sql in index_sql.iter().chain(trigger_sql.iter()) {
+            conn.execute_batch(sql)?;
+        }
+        conn.execute_batch("COMMIT")?;
+        Ok(())
+    })();
+    if migration.is_err() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    if foreign_keys != 0 {
+        conn.execute_batch("PRAGMA foreign_keys = ON")?;
+    }
+    migration
 }
 
 struct MaterializedRecord {
@@ -2229,9 +3097,9 @@ fn materialize_run_record(input: &MaterializeInput<'_>) -> Result<(RunRecord, Ev
         schema_version: EVALUATION_CARD_SCHEMA.to_string(),
         provenance: Provenance {
             model: provenance_model(input.metadata),
-            model_version: provenance_model_version(input.metadata),
-            temperature: provenance_temperature(input.metadata),
+            model_version: provenance_model_version(input.metadata).unwrap_or_default(),
             seed_count: 1,
+            temperature: provenance_temperature(input.metadata),
             prompt_hash: combined_hash(
                 input
                     .metadata
@@ -2546,8 +3414,14 @@ fn merge_spec_metadata(
         .or(metadata.spec_path.take());
     metadata.evidence_path = Some(artifact.to_string());
 
-    if value.get("pass_k").is_some_and(|pass_k| !pass_k.is_null()) {
+    let is_key_recall = metadata.runner_kind.as_deref() == Some("key_recall");
+    let has_pass_k = value.get("pass_k").is_some_and(|pass_k| !pass_k.is_null());
+    if has_pass_k {
+        let prior_task_count = metadata.prompt_tasks.len();
         metadata.config_id = Some(merge_pass_k_task_rows(metadata, artifact, value)?);
+        if is_key_recall {
+            metadata.prompt_tasks.truncate(prior_task_count);
+        }
     } else if metadata.config_id.is_none() {
         metadata.config_id = value
             .get("corpus")
@@ -2765,7 +3639,79 @@ fn merge_harbor_metadata(metadata: &mut EvidenceMetadata, artifact: &str, value:
         .to_string();
     metadata.harness = Some(agent.clone());
     let model = metadata.model.as_deref().unwrap_or("default");
-    metadata.config_id = Some(format!("harbor:{agent}:{model}"));
+    let agent_kwargs = value.get("agent_kwargs");
+    metadata.harbor_version = value
+        .get("harbor_version")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_string);
+    metadata.harbor_composition = value
+        .get("composition")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            agent_kwargs
+                .and_then(|value| value.get("composition"))
+                .and_then(Value::as_str)
+        })
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_string);
+    metadata.harbor_reasoning_effort = value
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            agent_kwargs
+                .and_then(|value| value.get("reasoning_effort"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            agent_kwargs
+                .and_then(|value| value.get("thinking"))
+                .and_then(Value::as_str)
+        })
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_string);
+    metadata.harbor_network_authority = value
+        .get("network_authority")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_string);
+    metadata.harbor_agent_kwargs_digest = value
+        .get("agent_kwargs_digest")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| canonical_agent_kwargs_digest(agent_kwargs).ok());
+    metadata.harbor_agent_allowed_hosts_digest = value
+        .get("agent_allowed_hosts_digest")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| canonical_agent_allowed_hosts_digest(value.get("agent_allowed_hosts")).ok());
+    let mut config_id = format!("harbor:{agent}:{model}");
+    append_harbor_identity_markers(
+        &mut config_id,
+        [
+            ("harbor_version", metadata.harbor_version.as_deref()),
+            ("composition", metadata.harbor_composition.as_deref()),
+            (
+                "reasoning_effort",
+                metadata.harbor_reasoning_effort.as_deref(),
+            ),
+            (
+                "network_authority",
+                metadata.harbor_network_authority.as_deref(),
+            ),
+            (
+                "agent_kwargs_digest",
+                metadata.harbor_agent_kwargs_digest.as_deref(),
+            ),
+            (
+                "agent_allowed_hosts_digest",
+                metadata.harbor_agent_allowed_hosts_digest.as_deref(),
+            ),
+        ],
+    );
+    metadata.config_id = Some(config_id);
     // Backlog 974: this env-backed run's declared resource envelope, when
     // its corpus author configured one — persisted verbatim so
     // `compare_configs` can flag a mismatch, or an uncontrolled comparison.
@@ -2979,6 +3925,48 @@ fn query_harbor_tasks(conn: &Connection, run_id: &str) -> Result<Vec<StoredHarbo
     Ok(tasks)
 }
 
+fn query_census_receipt(conn: &Connection, run_id: &str) -> Result<Option<Value>> {
+    let receipt: Option<String> = conn
+        .query_row(
+            "SELECT receipt_json FROM harness_census_receipts WHERE crucible_run_id = ?1",
+            params![run_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("querying census receipt")?;
+    receipt
+        .map(|json| serde_json::from_str(&json).context("parsing census receipt JSON"))
+        .transpose()
+}
+
+fn query_exchange_references(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Vec<StoredExchangeReference>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT e.record_id, e.exchange_id, c.request_ref, c.result_ref
+             FROM harness_census_receipts c
+             JOIN runner_exchange_records e ON e.record_id = c.exchange_record_id
+             WHERE c.crucible_run_id = ?1
+             ORDER BY e.record_id",
+        )
+        .context("preparing census exchange reference query")?;
+    let rows = stmt
+        .query_map(params![run_id], |row| {
+            Ok(StoredExchangeReference {
+                record_id: row.get(0)?,
+                exchange_id: row.get(1)?,
+                request_ref: row.get(2)?,
+                result_ref: row.get(3)?,
+            })
+        })
+        .context("querying census exchange references")?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .context("reading census exchange references");
+    rows
+}
+
 fn query_materialization(conn: &Connection, run_id: &str) -> Result<Option<MaterializedRecord>> {
     let materialization = conn
         .query_row(
@@ -3099,19 +4087,16 @@ fn provenance_model(metadata: &EvidenceMetadata) -> String {
         .unwrap_or_else(|| "deterministic".to_string())
 }
 
-fn provenance_model_version(metadata: &EvidenceMetadata) -> String {
+fn provenance_model_version(metadata: &EvidenceMetadata) -> Option<String> {
     let mut versions = metadata
         .prompt_tasks
         .iter()
-        .filter_map(|task| task.response_model.as_deref());
-    let Some(first) = versions.next() else {
-        return String::new();
-    };
-    if versions.all(|version| version == first) {
-        first.to_string()
-    } else {
-        String::new()
-    }
+        .filter_map(|task| task.response_model.as_deref())
+        .filter(|version| !version.is_empty());
+    let first = versions.next()?;
+    versions
+        .all(|version| version == first)
+        .then(|| first.to_string())
 }
 
 fn provenance_temperature(metadata: &EvidenceMetadata) -> Option<f64> {
@@ -3470,6 +4455,450 @@ mod tests {
             )
             .expect("query runner exchange migration");
         assert_eq!(exchange_table, 1);
+    }
+
+    fn seed_response_model_legacy_db(db: &Path, extra_column: bool) {
+        let conn = Connection::open(db).expect("open legacy ledger");
+        conn.execute_batch(
+            "CREATE TABLE invocations (
+                invocation_id TEXT PRIMARY KEY,
+                created_at_unix_ms INTEGER NOT NULL,
+                output_dir TEXT NOT NULL,
+                run_report_path TEXT NOT NULL,
+                report_schema_version TEXT NOT NULL,
+                report_json TEXT NOT NULL
+            );
+            CREATE TABLE run_records (
+                run_id TEXT PRIMARY KEY,
+                invocation_id TEXT NOT NULL REFERENCES invocations(invocation_id) ON DELETE CASCADE,
+                ordinal INTEGER NOT NULL,
+                benchmark_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                runner_kind TEXT NOT NULL,
+                config_id TEXT NOT NULL,
+                provider TEXT,
+                model TEXT,
+                created_at_unix_ms INTEGER NOT NULL,
+                output_dir TEXT NOT NULL,
+                run_report_path TEXT NOT NULL,
+                evidence_path TEXT,
+                spec_path TEXT,
+                score_metric TEXT NOT NULL,
+                successes INTEGER NOT NULL,
+                n INTEGER NOT NULL,
+                point REAL,
+                lower REAL NOT NULL,
+                upper REAL NOT NULL,
+                confidence REAL NOT NULL,
+                score_method TEXT NOT NULL,
+                eval_json TEXT NOT NULL,
+                harness TEXT,
+                tool_allowlist TEXT,
+                trace_path TEXT,
+                trusted INTEGER NOT NULL DEFAULT 1,
+                response_model TEXT NOT NULL DEFAULT '',
+                scoring_id TEXT NOT NULL DEFAULT '',
+                resource_envelope TEXT,
+                git_sha TEXT,
+                repo TEXT
+            );
+            CREATE TABLE run_record_audit (run_id TEXT NOT NULL);
+            CREATE INDEX explicit_run_records_benchmark ON run_records(benchmark_id);
+            CREATE TRIGGER explicit_run_records_audit
+            AFTER UPDATE OF response_model ON run_records
+            BEGIN
+                INSERT INTO run_record_audit(run_id) VALUES (NEW.run_id);
+            END;",
+        )
+        .expect("create legacy response-model schema");
+        if extra_column {
+            conn.execute("ALTER TABLE run_records ADD COLUMN legacy_extra TEXT", [])
+                .expect("add unrecognized legacy column");
+        }
+        conn.execute(
+            "INSERT INTO invocations (
+                invocation_id, created_at_unix_ms, output_dir, run_report_path,
+                report_schema_version, report_json
+            ) VALUES ('inv-legacy', 1, 'out', 'out/report.json', 'report.v1', '{}')",
+            [],
+        )
+        .expect("seed legacy invocation");
+        conn.execute(
+            "INSERT INTO run_records (
+                run_id, invocation_id, ordinal, benchmark_id, title, runner_kind,
+                config_id, provider, model, created_at_unix_ms, output_dir,
+                run_report_path, evidence_path, spec_path, score_metric, successes,
+                n, point, lower, upper, confidence, score_method, eval_json,
+                harness, tool_allowlist, trace_path, trusted, response_model,
+                scoring_id, resource_envelope, git_sha, repo
+            ) VALUES
+                ('run-legacy', 'inv-legacy', 0, 'legacy-bench', 'Legacy', 'key_recall',
+                 'legacy-config', NULL, NULL, 1, 'out', 'out/report.json', NULL, NULL,
+                 'pr_review_key_recall', 1, 1, 1.0, 0.0, 1.0, 0.95, 'wilson', '{}',
+                 NULL, NULL, NULL, 1, '', '', NULL, NULL, NULL),
+                ('run-legacy-preserved', 'inv-legacy', 1, 'legacy-bench', 'Legacy preserved', 'key_recall',
+                 'legacy-config', NULL, NULL, 2, 'out', 'out/report.json', NULL, NULL,
+                 'pr_review_key_recall', 1, 1, 1.0, 0.0, 1.0, 0.95, 'wilson', '{}',
+                 NULL, NULL, NULL, 1, 'provider/model', '', NULL, NULL, NULL)",
+            [],
+        )
+        .expect("seed legacy run rows");
+    }
+
+    #[test]
+    fn response_model_migration_preserves_rows_indexes_and_triggers() {
+        let root = temp_dir("response-model-preservation");
+        let db = root.join("runs.sqlite");
+        seed_response_model_legacy_db(&db, false);
+        {
+            let legacy = Connection::open(&db).expect("inspect legacy response-model schema");
+            let (not_null, default_value): (i64, Option<String>) = legacy
+                .query_row(
+                    "SELECT \"notnull\", dflt_value FROM pragma_table_info('run_records')
+                     WHERE name = 'response_model'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("read historical response-model definition");
+            assert_eq!(not_null, 1);
+            assert_eq!(default_value.as_deref(), Some("''"));
+        }
+        let conn = open_initialized(&db).expect("migrate response-model schema");
+        let row_count: i64 = conn
+            .query_row("SELECT count(*) FROM run_records", [], |row| row.get(0))
+            .expect("count migrated run rows");
+        assert_eq!(row_count, 2, "migration preserves every legacy row");
+        let stored_empty: Option<String> = conn
+            .query_row(
+                "SELECT response_model FROM run_records WHERE run_id = 'run-legacy'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read migrated empty response model");
+        assert_eq!(
+            stored_empty, None,
+            "legacy empty response model becomes NULL"
+        );
+        let stored_nonempty: Option<String> = conn
+            .query_row(
+                "SELECT response_model FROM run_records WHERE run_id = 'run-legacy-preserved'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read preserved response model");
+        assert_eq!(stored_nonempty.as_deref(), Some("provider/model"));
+        let index_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'explicit_run_records_benchmark'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query preserved index");
+        assert_eq!(index_count, 1);
+        let trigger_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name = 'explicit_run_records_audit'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query preserved trigger");
+        assert_eq!(trigger_count, 1);
+        conn.execute(
+            "UPDATE run_records SET response_model = 'provider/model' WHERE run_id = 'run-legacy'",
+            [],
+        )
+        .expect("exercise preserved trigger");
+        let audit_count: i64 = conn
+            .query_row("SELECT count(*) FROM run_record_audit", [], |row| {
+                row.get(0)
+            })
+            .expect("read trigger audit");
+        assert_eq!(audit_count, 1);
+    }
+
+    #[test]
+    fn response_model_migration_refuses_extra_columns_without_mutation() {
+        let root = temp_dir("response-model-extra-column");
+        let db = root.join("runs.sqlite");
+        seed_response_model_legacy_db(&db, true);
+        let error = open_initialized(&db).expect_err("extra legacy column must be refused");
+        assert!(
+            error.to_string().contains("unrecognized column"),
+            "{error:#}"
+        );
+        let conn = Connection::open(&db).expect("reopen refused ledger");
+        let schema_meta_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query refusal mutation");
+        assert_eq!(
+            schema_meta_count, 0,
+            "refusal occurs before schema creation"
+        );
+        let extra_value: Option<String> = conn
+            .query_row(
+                "SELECT legacy_extra FROM run_records WHERE run_id = 'run-legacy'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read untouched legacy table");
+        assert_eq!(extra_value, None);
+        let response_not_null: i64 = conn
+            .query_row(
+                "SELECT \"notnull\" FROM pragma_table_info('run_records') WHERE name = 'response_model'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read untouched response schema");
+        assert_eq!(response_not_null, 1);
+    }
+
+    fn identity_receipt() -> CanonicalTaskReceipt {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": CENSUS_TRIAL_RECEIPT_SCHEMA,
+            "crucible_run_id": "identity-run",
+            "cell_kind": "controlled",
+            "campaign_id": "identity-campaign",
+            "stage_manifest_digest": "sha256:stage",
+            "trial_id": "identity-trial",
+            "source_cluster": "cluster",
+            "task_id": "identity-task",
+            "task_digest": "sha256:task",
+            "profile_digest": "sha256:profile",
+            "effort_requested": "low",
+            "agent_kwargs_digest": "sha256:kwargs-a",
+            "agent_allowed_hosts_digest": "sha256:hosts-a",
+            "harness": "omp",
+            "harness_version": "17.2.11",
+            "composition": "compose-a",
+            "composition_digest": "sha256:composition",
+            "adapter_digest": "sha256:adapter",
+            "context_digest": "sha256:context",
+            "skill_digest": "sha256:skill",
+            "mcp_digest": "sha256:mcp",
+            "tool_manifest_digest": "sha256:tools",
+            "network_mode": "public",
+            "transport_network_mode": "public",
+            "network_enforcement": "tool_surface_no_network_tool",
+            "task_network_enforcement": "tool_surface_no_network_tool",
+            "trial_status": "success",
+            "transport_retry_count": 0
+        }))
+        .expect("build identity receipt")
+    }
+
+    #[test]
+    fn harbor_receipt_config_id_separates_every_identity_axis() {
+        let receipt = identity_receipt();
+        let base = harbor_receipt_config_id(&receipt);
+        assert_eq!(
+            base,
+            "omp:compose-a:identity-task:harbor_version=17.2.11:composition=compose-a:\
+             reasoning_effort=low:network_authority=public|public|tool_surface_no_network_tool|\
+             tool_surface_no_network_tool:agent_kwargs_digest=sha256:kwargs-a:\
+             agent_allowed_hosts_digest=sha256:hosts-a"
+                .replace(" ", "")
+        );
+        for (name, variant) in [
+            ("Harbor version", {
+                let mut value = receipt.clone();
+                value.harness_version = "17.2.12".to_string();
+                value
+            }),
+            ("composition", {
+                let mut value = receipt.clone();
+                value.composition = "compose-b".to_string();
+                value
+            }),
+            ("reasoning effort", {
+                let mut value = receipt.clone();
+                value.effort_requested = Some("high".to_string());
+                value
+            }),
+            ("network mode", {
+                let mut value = receipt.clone();
+                value.network_mode = "private".to_string();
+                value
+            }),
+            ("transport network mode", {
+                let mut value = receipt.clone();
+                value.transport_network_mode = "private".to_string();
+                value
+            }),
+            ("network enforcement", {
+                let mut value = receipt.clone();
+                value.network_enforcement = "broker".to_string();
+                value
+            }),
+            ("task network enforcement", {
+                let mut value = receipt.clone();
+                value.task_network_enforcement = "broker".to_string();
+                value
+            }),
+            ("agent kwargs", {
+                let mut value = receipt.clone();
+                value.agent_kwargs_digest = "sha256:kwargs-b".to_string();
+                value
+            }),
+            ("allowed hosts", {
+                let mut value = receipt.clone();
+                value.agent_allowed_hosts_digest = "sha256:hosts-b".to_string();
+                value
+            }),
+        ] {
+            assert_ne!(
+                base,
+                harbor_receipt_config_id(&variant),
+                "{name} must change the persisted config identity"
+            );
+        }
+    }
+
+    #[test]
+    fn census_migration_removes_legacy_reliability_rows_but_keeps_receipts() {
+        let root = temp_dir("census-reliability-migration");
+        let db = root.join("runs.sqlite");
+        {
+            let conn = open_initialized(&db).expect("create current ledger");
+            conn.execute_batch(
+                "INSERT INTO invocations (
+                    invocation_id, created_at_unix_ms, output_dir, run_report_path,
+                    report_schema_version, report_json
+                ) VALUES
+                    ('inv-quality', 1, 'out', 'out/quality.json', 'v1', '{}'),
+                    ('inv-reliability', 2, 'out', 'out/reliability.json', 'v1', '{}');
+                INSERT INTO runner_exchange_records (
+                    invocation_id, exchange_id, task_id, repo, git_sha, adapter_name,
+                    adapter_version, adapter_digest, candidate_kind, harness,
+                    harness_version, composition_requested, effort_requested,
+                    agent_kwargs_digest, agent_allowed_hosts_digest, model_provider,
+                    model_name, status, error_code, retryable, started_at, finished_at,
+                    request_json, result_json, created_at_unix_ms
+                ) VALUES
+                    ('inv-quality', 'exchange-quality', 'task-quality', 'repo', 'sha',
+                     'adapter', '1', 'digest', 'agent', 'harbor', '1', NULL, NULL,
+                     NULL, NULL, 'provider', 'model', 'success', NULL, NULL,
+                     'start', 'finish', '{}', '{}', 1),
+                    ('inv-reliability', 'exchange-reliability', 'task-reliability', 'repo', 'sha',
+                     'adapter', '1', 'digest', 'agent', 'harbor', '1', NULL, NULL,
+                     NULL, NULL, 'provider', 'model', 'refused', 'provider_error', 1,
+                     'start', 'finish', '{}', '{}', 2);
+                INSERT INTO run_records (
+                    run_id, invocation_id, ordinal, benchmark_id, title, runner_kind,
+                    config_id, provider, model, created_at_unix_ms, output_dir,
+                    run_report_path, evidence_path, spec_path, score_metric, successes,
+                    n, point, lower, upper, confidence, score_method, eval_json,
+                    harness, tool_allowlist, trace_path, trusted, response_model,
+                    scoring_id, resource_envelope, git_sha, repo
+                ) VALUES
+                    ('quality-run', 'inv-quality', 0, 'census-bench', 'Quality', 'harbor_task',
+                     'quality-config', 'provider', 'model', 1, 'out', 'out/quality.json',
+                     NULL, NULL, 'hard_pass', 1, 1, 1.0, 0.0, 1.0, 0.95, 'wilson', '{}',
+                     'harbor', NULL, NULL, 1, NULL, '', NULL, NULL, NULL),
+                    ('reliability-run', 'inv-reliability', 0, 'census-bench', 'Reliability', 'harbor_task',
+                     'reliability-config', 'provider', 'model', 2, 'out', 'out/reliability.json',
+                     NULL, NULL, 'hard_pass', 0, 1, 0.0, 0.0, 1.0, 0.95, 'wilson', '{}',
+                     'harbor', NULL, NULL, 1, NULL, '', NULL, NULL, NULL);
+                INSERT INTO harbor_task_results (
+                    run_id, task_id, passed, reward, reward_breakdown_json, agent_name,
+                    harbor_task_ref, latency_ms, verifier_summary, artifacts_json, evidence_json
+                ) VALUES
+                    ('quality-run', 'task-quality', 1, 1.0, '{}', 'harbor', 'task-quality',
+                     NULL, NULL, '[]', '{}'),
+                    ('reliability-run', 'task-reliability', 0, 0.0, '{}', 'harbor', 'task-reliability',
+                     NULL, NULL, '[]', '{}');
+                INSERT INTO harness_census_receipts (
+                    crucible_run_id, trial_id, campaign_id, exchange_record_id,
+                    request_ref, result_ref, receipt_json, created_at_unix_ms
+                ) VALUES
+                    ('quality-run', 'trial-quality', 'census-bench', 1, 'req-q', 'res-q',
+                     '{\"trial_status\":\"quality_failure\"}', 1),
+                    ('reliability-run', 'trial-reliability', 'census-bench', 2, 'req-r', 'res-r',
+                     '{\"trial_status\":\"reliability_failure\"}', 2);
+                PRAGMA foreign_keys = OFF;
+                ALTER TABLE harness_census_receipts RENAME TO harness_census_receipts_legacy;
+                CREATE TABLE harness_census_receipts (
+                    crucible_run_id TEXT PRIMARY KEY REFERENCES run_records(run_id),
+                    trial_id TEXT NOT NULL UNIQUE,
+                    campaign_id TEXT NOT NULL,
+                    exchange_record_id INTEGER NOT NULL REFERENCES runner_exchange_records(record_id),
+                    request_ref TEXT NOT NULL,
+                    result_ref TEXT NOT NULL,
+                    receipt_json TEXT NOT NULL,
+                    created_at_unix_ms INTEGER NOT NULL
+                );
+                INSERT INTO harness_census_receipts
+                    (crucible_run_id, trial_id, campaign_id, exchange_record_id,
+                     request_ref, result_ref, receipt_json, created_at_unix_ms)
+                SELECT crucible_run_id, trial_id, campaign_id, exchange_record_id,
+                    request_ref, result_ref, receipt_json, created_at_unix_ms
+                FROM harness_census_receipts_legacy;
+                DROP TABLE harness_census_receipts_legacy;",
+            )
+            .expect("seed legacy census receipt foreign key");
+        }
+
+        let conn = open_initialized(&db).expect("reopen and migrate census ledger");
+        let counts: (i64, i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM run_records),
+                        (SELECT count(*) FROM harbor_task_results),
+                        (SELECT count(*) FROM harness_census_receipts)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("count migrated census rows");
+        assert_eq!(
+            counts,
+            (1, 1, 2),
+            "quality rows survive and reliability rows are removed"
+        );
+
+        let list = list_runs(
+            &db,
+            RunListFilter {
+                benchmark: Some("census-bench"),
+                ..Default::default()
+            },
+        )
+        .expect("list migrated quality runs");
+        assert_eq!(list.runs.len(), 1);
+        assert_eq!(list.runs[0].run_id, "quality-run");
+
+        let history = score_history(&db, "census-bench", "reliability-config")
+            .expect("query reliability history");
+        assert!(
+            history.points.is_empty(),
+            "reliability rows are absent from history"
+        );
+        assert_eq!(
+            score_history(&db, "census-bench", "quality-config")
+                .expect("query quality history")
+                .points
+                .len(),
+            1
+        );
+        assert!(
+            compare_configs(
+                &db,
+                "census-bench",
+                "reliability-config",
+                "quality-config",
+                0.05,
+                false,
+            )
+            .is_err(),
+            "compare excludes the removed reliability score"
+        );
+
+        let detail = show_run(&db, "reliability-run").expect("show receipt-only reliability run");
+        assert_eq!(detail.run.score_metric, "reliability_failure");
+        assert!(detail.run_record.is_none());
+        assert!(detail.census_receipt.is_some());
+        assert!(detail.harbor_tasks.is_empty());
     }
 
     #[test]
@@ -4599,14 +6028,14 @@ mod tests {
         let config_a = list
             .runs
             .iter()
-            .find(|run| run.response_model == "provider/model-a-2024")
+            .find(|run| run.response_model.as_deref() == Some("provider/model-a-2024"))
             .expect("2024 run")
             .config_id
             .clone();
         let config_b = list
             .runs
             .iter()
-            .find(|run| run.response_model == "provider/model-a-2025")
+            .find(|run| run.response_model.as_deref() == Some("provider/model-a-2025"))
             .expect("2025 run")
             .config_id
             .clone();
@@ -4942,12 +6371,34 @@ mod tests {
             &harbor_report_with_envelope(&right_root, "claude-code", "crucible-smoke", true, None),
         )
         .expect("persist right");
+        let runs = list_runs(
+            &db,
+            RunListFilter {
+                benchmark: Some("harbor-smoke-v0"),
+                ..Default::default()
+            },
+        )
+        .expect("list Harbor runs");
+        let config_left = runs
+            .runs
+            .iter()
+            .find(|run| run.harness.as_deref() == Some("oracle"))
+            .expect("oracle run")
+            .config_id
+            .clone();
+        let config_right = runs
+            .runs
+            .iter()
+            .find(|run| run.harness.as_deref() == Some("claude-code"))
+            .expect("claude-code run")
+            .config_id
+            .clone();
 
         let comparison = compare_configs(
             &db,
             "harbor-smoke-v0",
-            "harbor:oracle:default",
-            "harbor:claude-code:default",
+            &config_left,
+            &config_right,
             0.05,
             false,
         )
@@ -4976,12 +6427,34 @@ mod tests {
             &harbor_report_with_envelope(&right_root, "claude-code", "crucible-smoke", true, None),
         )
         .expect("persist right");
+        let runs = list_runs(
+            &db,
+            RunListFilter {
+                benchmark: Some("harbor-smoke-v0"),
+                ..Default::default()
+            },
+        )
+        .expect("list Harbor runs");
+        let config_left = runs
+            .runs
+            .iter()
+            .find(|run| run.harness.as_deref() == Some("oracle"))
+            .expect("oracle run")
+            .config_id
+            .clone();
+        let config_right = runs
+            .runs
+            .iter()
+            .find(|run| run.harness.as_deref() == Some("claude-code"))
+            .expect("claude-code run")
+            .config_id
+            .clone();
 
         let comparison = compare_configs(
             &db,
             "harbor-smoke-v0",
-            "harbor:oracle:default",
-            "harbor:claude-code:default",
+            &config_left,
+            &config_right,
             0.05,
             false,
         )
@@ -5244,12 +6717,34 @@ mod tests {
             &harbor_report(&root, "claude-code", "crucible-smoke", true),
         )
         .expect("persist right");
+        let runs = list_runs(
+            &db,
+            RunListFilter {
+                benchmark: Some("harbor-smoke-v0"),
+                ..Default::default()
+            },
+        )
+        .expect("list Harbor runs");
+        let config_left = runs
+            .runs
+            .iter()
+            .find(|run| run.harness.as_deref() == Some("oracle"))
+            .expect("oracle run")
+            .config_id
+            .clone();
+        let config_right = runs
+            .runs
+            .iter()
+            .find(|run| run.harness.as_deref() == Some("claude-code"))
+            .expect("claude-code run")
+            .config_id
+            .clone();
 
         let comparison = compare_configs(
             &db,
             "harbor-smoke-v0",
-            "harbor:oracle:default",
-            "harbor:claude-code:default",
+            &config_left,
+            &config_right,
             0.05,
             false,
         )
@@ -5269,12 +6764,34 @@ mod tests {
         persist_report(&db, &harbor_report(&root, "oracle", "task-a", true)).expect("persist left");
         persist_report(&db, &harbor_report(&root, "claude-code", "task-b", true))
             .expect("persist right");
+        let runs = list_runs(
+            &db,
+            RunListFilter {
+                benchmark: Some("harbor-smoke-v0"),
+                ..Default::default()
+            },
+        )
+        .expect("list Harbor runs");
+        let config_left = runs
+            .runs
+            .iter()
+            .find(|run| run.harness.as_deref() == Some("oracle"))
+            .expect("oracle run")
+            .config_id
+            .clone();
+        let config_right = runs
+            .runs
+            .iter()
+            .find(|run| run.harness.as_deref() == Some("claude-code"))
+            .expect("claude-code run")
+            .config_id
+            .clone();
 
         let comparison = compare_configs(
             &db,
             "harbor-smoke-v0",
-            "harbor:oracle:default",
-            "harbor:claude-code:default",
+            &config_left,
+            &config_right,
             0.05,
             false,
         )
@@ -5514,8 +7031,8 @@ mod tests {
     }
 
     #[test]
-    fn pass_k_rows_persist_metric_k_and_stable_execution_config_identity() {
-        let root = temp_dir("pass-k-persist");
+    fn key_recall_does_not_materialize_pass_k_prompt_rows() {
+        let root = temp_dir("key-recall-persist");
         let db = root.join("runs.sqlite");
         let report = pass_k_report(
             &root,
@@ -5525,7 +7042,7 @@ mod tests {
             2,
             true,
         );
-        persist_report(&db, &report).expect("persist pass^2 report");
+        persist_report(&db, &report).expect("persist key-recall report");
         let runs = list_runs(
             &db,
             RunListFilter {
@@ -5533,7 +7050,7 @@ mod tests {
                 ..Default::default()
             },
         )
-        .expect("list pass^k run");
+        .expect("list key-recall run");
         assert_eq!(runs.runs.len(), 1);
         assert_eq!(
             runs.runs[0].config_id,
@@ -5543,15 +7060,10 @@ mod tests {
                 "sha256:composition-a",
                 "candidate-a",
             )
-            .expect("compute expected stable config identity")
+            .expect("compute execution identity")
         );
-        let detail = show_run(&db, &runs.runs[0].run_id).expect("show pass^k run");
-        assert_eq!(detail.prompt_tasks.len(), 1);
-        assert_eq!(
-            detail.prompt_tasks[0].pass_metric.as_deref(),
-            Some("pass_k_task_consistency")
-        );
-        assert_eq!(detail.prompt_tasks[0].pass_k, Some(2));
+        let detail = show_run(&db, &runs.runs[0].run_id).expect("show key-recall run");
+        assert!(detail.prompt_tasks.is_empty());
     }
 
     #[test]
@@ -5597,64 +7109,13 @@ mod tests {
     }
 
     #[test]
-    fn compare_configs_refuses_pass_2_versus_pass_5_before_mcnemar_pairing() {
-        let root = temp_dir("pass-k-incompatible");
-        let db = root.join("runs.sqlite");
-        let left = pass_k_report(&root, "candidate-a", "arena-v1", "sha256:same", 2, false);
-        let right = pass_k_report(&root, "candidate-b", "arena-v1", "sha256:same", 5, true);
-        persist_report(&db, &left).expect("persist pass^2 run");
-        persist_report(&db, &right).expect("persist pass^5 run");
-
-        let left_config =
-            pass_k_config_id("review-arena", "arena-v1", "sha256:same", "candidate-a")
-                .expect("compute left config identity");
-        let right_config =
-            pass_k_config_id("review-arena", "arena-v1", "sha256:same", "candidate-b")
-                .expect("compute right config identity");
-        let comparison = compare_configs(
-            &db,
-            "key-recall-v0",
-            &left_config,
-            &right_config,
-            0.05,
-            false,
-        )
-        .expect("comparison returns a structured refusal");
-
-        assert_eq!(comparison.comparison_kind, "pass_k_incompatible");
-        assert!(comparison.paired.is_none());
-        assert_eq!(comparison.common_tasks, 0);
-        assert!(comparison.class_breakdowns.is_empty());
-        let detail = comparison
-            .attribution_note
-            .as_deref()
-            .expect("refusal includes observed identities");
-        assert!(
-            detail.contains("pass_k_task_consistency at k=2"),
-            "{detail}"
-        );
-        assert!(
-            detail.contains("pass_k_task_consistency at k=5"),
-            "{detail}"
-        );
-    }
-
-    #[test]
-    fn compare_configs_refuses_legacy_pass_k_rows_with_unknown_k() {
-        let root = temp_dir("legacy-pass-k-unknown");
+    fn compare_configs_uses_continuous_key_recall_delta() {
+        let root = temp_dir("key-recall-comparison");
         let db = root.join("runs.sqlite");
         let left = pass_k_report(&root, "candidate-a", "arena-v1", "sha256:same", 2, false);
         let right = pass_k_report(&root, "candidate-b", "arena-v1", "sha256:same", 2, true);
-        persist_report(&db, &left).expect("persist left pass^k run");
-        persist_report(&db, &right).expect("persist right pass^k run");
-        let conn = open_initialized(&db).expect("open ledger");
-        conn.execute(
-            "UPDATE prompt_task_results SET pass_metric = NULL, pass_k = NULL",
-            [],
-        )
-        .expect("simulate pre-migration pass^k rows");
-        drop(conn);
-
+        persist_report(&db, &left).expect("persist left key-recall run");
+        persist_report(&db, &right).expect("persist right key-recall run");
         let left_config =
             pass_k_config_id("review-arena", "arena-v1", "sha256:same", "candidate-a")
                 .expect("compute left config identity");
@@ -5669,12 +7130,12 @@ mod tests {
             0.05,
             false,
         )
-        .expect("comparison returns structured refusal");
-        assert_eq!(comparison.comparison_kind, "pass_k_incompatible");
+        .expect("compare key-recall runs");
+        assert_eq!(comparison.delta_point, Some(1.0));
+        assert_eq!(comparison.comparison_kind, "key_recall_descriptive_delta");
         assert!(comparison.paired.is_none());
-        let detail = comparison.attribution_note.as_deref().unwrap_or_default();
-        assert!(detail.contains("legacy pass^k outcome"), "{detail}");
-        assert!(detail.contains("k is unknown"), "{detail}");
+        assert!(comparison.resolution.is_none());
+        assert!(comparison.note.contains("pr_review_key_recall"));
     }
 
     #[test]

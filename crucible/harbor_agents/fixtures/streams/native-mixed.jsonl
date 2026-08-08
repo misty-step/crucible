@@ -1,0 +1,2 @@
+{"type":"message_end","message":{"role":"assistant","provider":"openrouter","model":"openai/ok","stopReason":"stop"}}
+{"type":"message_end","message":{"role":"assistant","provider":"openrouter","model":"openai/other","stopReason":"stop"}}

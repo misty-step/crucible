@@ -1,0 +1,11 @@
+{
+  "schema_version": "harness_census.harbor_trial.v1",
+  "campaign_id": "harness-census-v0",
+  "trial_id": "census-trial-turn-13",
+  "crucible_run_id": "census-run-turn-13",
+  "source_cluster": "c1",
+  "task_name": "iron-forest-go-checkruns-array",
+  "stage_manifest_digest": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+  "assistant_turns": 13,
+  "verifier_result": {"rewards": {"reward": 1.0}}
+}

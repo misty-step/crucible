@@ -108,6 +108,7 @@ pub mod dashboard;
 pub mod environment;
 pub mod export;
 pub mod grade;
+pub mod harbor_exchange;
 pub mod import;
 pub mod judgment;
 pub mod key;
@@ -142,6 +143,7 @@ pub use grade::{
     dedup, grade, key_match, location_agrees, recoverable_misses, schema_valid, GradeResult, Match,
     LINE_TOLERANCE,
 };
+pub use harbor_exchange::{harbor_task_result_to_exchange, validate_harbor_trial_identity};
 pub use import::{
     parse_promptfoo_config, project_promptfoo, PromptfooAssertion, PromptfooConfig,
     PromptfooImportError, PromptfooImportReport, PromptfooTest, SkippedTest,
@@ -162,12 +164,11 @@ pub use provenance::{
     EvaluationCard, Provenance, RunRecord, RunScore, EVALUATION_CARD_SCHEMA, RUN_RECORD_SCHEMA,
 };
 pub use runner_exchange::{
-    harbor_task_result_to_exchange, AdapterIdentity, CandidateIdentity, CandidateKind,
-    EvidenceReference, ExchangeAuthority, ExchangeError, ExchangeInput, ExchangeLimits,
-    ExchangeModelIdentity, ExchangeOutput, ExchangeRequestProvenance, ExchangeResultProvenance,
-    ExchangeStatus, ExchangeTrustRequirements, ExchangeUsage, ExchangeValidationError,
-    NetworkAuthority, RunnerExchangeRequest, RunnerExchangeResult, RUNNER_EXCHANGE_REQUEST_SCHEMA,
-    RUNNER_EXCHANGE_RESULT_SCHEMA,
+    AdapterIdentity, CandidateIdentity, CandidateKind, EvidenceReference, ExchangeAuthority,
+    ExchangeError, ExchangeInput, ExchangeLimits, ExchangeModelIdentity, ExchangeOutput,
+    ExchangeRequestProvenance, ExchangeResultProvenance, ExchangeStatus, ExchangeTrustRequirements,
+    ExchangeUsage, ExchangeValidationError, NetworkAuthority, RunnerExchangeRequest,
+    RunnerExchangeResult, RUNNER_EXCHANGE_REQUEST_SCHEMA, RUNNER_EXCHANGE_RESULT_SCHEMA,
 };
 pub use spec::{
     AgenticJudgeConfig, AgenticJudgeTask, Aggregate, AggregationMethod, CerberusReceiptTask,

@@ -358,7 +358,7 @@ pub fn publish(run_id: &str, db: &Path, out: &Path) -> anyhow::Result<PathBuf> {
         .filter(|values| !values.is_empty())
         .or_else(|| (!run.tool_allowlist.is_empty()).then(|| run.tool_allowlist.clone()));
 
-    let response_model = (!run.response_model.is_empty()).then(|| run.response_model.clone());
+    let response_model = run.response_model.clone();
 
     let packet = BenchPacket {
         schema_version: BENCH_PACKET_SCHEMA,

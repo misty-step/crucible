@@ -1,0 +1,645 @@
+use super::*;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
+
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn temp_root(tag: &str) -> PathBuf {
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let root = std::env::temp_dir().join(format!(
+        "crucible-exchange-{tag}-{}-{n}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("workspace")).unwrap();
+    root
+}
+fn clean_environment() {
+    for name in AMBIENT_CREDENTIALS {
+        std::env::remove_var(name);
+    }
+}
+fn make_executable(root: &Path, name: &str, body: &str) {
+    let path = root.join("workspace").join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
+}
+fn valid_child_result(artifact: &str, content: &[u8]) -> String {
+    let mut result: Value = serde_json::from_str(include_str!(
+        "../../../crucible-core/tests/fixtures/runner-exchange/generic-result.json"
+    ))
+    .unwrap();
+    let mut hasher = Sha256::new();
+    hasher.update(content);
+    result["output"]["primary_artifact"] = json!(artifact);
+    result["evidence"] = json!([{"kind":"final_state","path":artifact,"sha256":format!("{:x}", hasher.finalize()),"media_type":"text/plain"}]);
+    serde_json::to_string(&result).unwrap()
+}
+fn request(root: &Path, executable: &str) -> RunnerExchangeRequest {
+    let mut request: RunnerExchangeRequest = serde_json::from_str(include_str!(
+        "../../../crucible-core/tests/fixtures/runner-exchange/generic-request.json"
+    ))
+    .unwrap();
+    request.authority.network = NetworkAuthority::Deny;
+    request.authority.credential_refs.clear();
+    request.authority.allowed_hosts.clear();
+    request.input.workspace = "workspace".to_string();
+    request.input.instruction = Some("workspace/task.txt".to_string());
+    request.authority.filesystem_roots = vec!["workspace".to_string()];
+    request.trust.require_cost = false;
+    request.trust.require_response_model = false;
+    request.adapter_payload = json!({"executable": executable, "args": []});
+    std::fs::write(root.join("workspace/task.txt"), "task\n").unwrap();
+    if let Ok(path) = resolve_existing_declared_path(
+        &root.canonicalize().unwrap(),
+        &format!("workspace/{executable}"),
+    ) {
+        request.adapter.digest = format!("sha256:{}", sha256_file(&path).unwrap());
+    }
+    request.input.digest = format!(
+        "sha256:{}",
+        input_snapshot_digest(&root.join("workspace")).unwrap()
+    );
+    request
+}
+
+#[test]
+fn process_success_emits_timing_models_usage_and_transcript_evidence() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    clean_environment();
+    let root = temp_root("success");
+    let content = b"done\n";
+    make_executable(
+            &root,
+            "runner.sh",
+            "printf 'done\\n' > final.txt\nwhile IFS= read -r line || [ -n \"$line\" ]; do printf '%s\\n' \"$line\"; done < result.json",
+        );
+    let mut request = request(&root, "runner.sh");
+    let mut child: Value =
+        serde_json::from_str(&valid_child_result("workspace/final.txt", content)).unwrap();
+    child["adapter"]["digest"] = json!(request.adapter.digest);
+    std::fs::write(
+        root.join("workspace/result.json"),
+        serde_json::to_vec(&child).unwrap(),
+    )
+    .unwrap();
+    request.input.digest = format!(
+        "sha256:{}",
+        input_snapshot_digest(&root.join("workspace")).unwrap()
+    );
+    request.trust.required_evidence_kinds =
+        vec!["final_state".to_string(), "transcript".to_string()];
+    request.trust.require_transcript = true;
+    request.trust.require_usage = true;
+    request.trust.require_cost = true;
+    request.trust.require_response_model = true;
+    let result = execute_request(&root, None, &request).unwrap();
+    result
+        .validate_against(&request)
+        .expect("driver result conforms");
+    assert_eq!(result.status, ExchangeStatus::Success);
+    assert!(result.usage.as_ref().unwrap().latency_ms > 0);
+    assert_eq!(result.extra["exit_code"], json!(0));
+    assert_eq!(result.extra["served_model"], json!("example-model"));
+    let sealed = result
+        .output
+        .as_ref()
+        .expect("output")
+        .primary_artifact
+        .clone();
+    assert!(sealed.contains("workspace/.crucible/evidence/"));
+    std::fs::write(root.join("workspace/final.txt"), "tampered").unwrap();
+    assert_eq!(std::fs::read(root.join(sealed)).unwrap(), content);
+    let transcript = result
+        .evidence
+        .iter()
+        .find(|e| e.kind == "transcript")
+        .unwrap();
+    let transcript_json: Value =
+        serde_json::from_slice(&std::fs::read(root.join(&transcript.path)).unwrap()).unwrap();
+    let mut expected_stdout = std::fs::read(root.join("workspace/result.json")).unwrap();
+    expected_stdout.push(b'\n');
+    assert_eq!(
+        transcript_json["stdout_bytes_b64"],
+        base64_encode(&expected_stdout)
+    );
+    assert_eq!(transcript_json["stderr_bytes_b64"], "");
+    #[cfg(unix)]
+    assert_eq!(
+        std::fs::metadata(root.join(&transcript.path))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o400
+    );
+}
+#[test]
+fn timeout_is_explicit_and_cleans_transcript_artifacts() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    clean_environment();
+    let root = temp_root("timeout");
+    make_executable(&root, "sleep.sh", "while :; do :; done");
+    let mut request = request(&root, "sleep.sh");
+    request.limits.timeout_ms = 100;
+    request.limits.cpu_millicores = 1_000;
+    let result = execute_request(&root, None, &request).unwrap();
+    assert_eq!(result.status, ExchangeStatus::Timeout);
+    assert_eq!(result.error.unwrap().code, "timeout");
+    assert!(result.evidence.is_empty());
+    assert!(!root.join("workspace/.crucible").exists());
+}
+#[test]
+fn malformed_child_output_is_explicit() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    clean_environment();
+    let root = temp_root("malformed");
+    make_executable(&root, "runner.sh", "printf 'not-json'");
+    let result = execute_request(&root, None, &request(&root, "runner.sh")).unwrap();
+    assert_eq!(
+        result.status,
+        ExchangeStatus::MalformedOutput,
+        "{:?}",
+        result.error
+    );
+    assert_eq!(result.error.unwrap().code, "malformed_output");
+    assert!(result.evidence.is_empty());
+    assert!(!root.join("workspace/.crucible").exists());
+}
+#[test]
+fn authority_escape_is_refused_before_spawn() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    clean_environment();
+    let root = temp_root("authority");
+    make_executable(&root, "safe.sh", "printf escaped > ../escaped-marker");
+    let result = execute_request(&root, None, &request(&root, "../escape.sh")).unwrap();
+    assert_eq!(result.status, ExchangeStatus::Refused);
+    assert_eq!(result.error.unwrap().code, "authority_refused");
+    assert!(!root.join("escaped-marker").exists());
+}
+#[test]
+fn ambient_credentials_are_refused_without_spawn() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    clean_environment();
+    std::env::set_var("OPENROUTER_API_KEY", "ambient-test-value");
+    let root = temp_root("ambient");
+    make_executable(&root, "runner.sh", "printf spawned > marker.txt");
+    let result = execute_request(&root, None, &request(&root, "runner.sh")).unwrap();
+    clean_environment();
+    assert_eq!(result.status, ExchangeStatus::Refused);
+    assert_eq!(result.error.unwrap().code, "ambient_credentials_refused");
+    assert!(!root.join("workspace/marker.txt").exists());
+}
+#[test]
+fn declared_input_and_executable_digests_are_verified_before_spawn() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    clean_environment();
+    let root = temp_root("declared-digest");
+    make_executable(&root, "runner.sh", "printf spawned > marker.txt");
+    let mut input_bad = request(&root, "runner.sh");
+    input_bad.input.digest = format!("sha256:{}", "0".repeat(64));
+    let input_result = execute_request(&root, None, &input_bad).unwrap();
+    assert_eq!(input_result.error.unwrap().code, "input_digest_mismatch");
+    let mut executable_bad = request(&root, "runner.sh");
+    executable_bad.adapter.digest = format!("sha256:{}", "0".repeat(64));
+    let executable_result = execute_request(&root, None, &executable_bad).unwrap();
+    assert_eq!(
+        executable_result.error.unwrap().code,
+        "executable_digest_mismatch"
+    );
+    assert!(!root.join("workspace/marker.txt").exists());
+}
+
+#[test]
+fn evidence_digest_mismatch_is_rejected() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    clean_environment();
+    let root = temp_root("digest");
+    make_executable(
+            &root,
+            "runner.sh",
+            "printf 'done\\n' > final.txt\nwhile IFS= read -r line || [ -n \"$line\" ]; do printf '%s\\n' \"$line\"; done < result.json",
+        );
+    let mut child: Value = serde_json::from_str(include_str!(
+        "../../../crucible-core/tests/fixtures/runner-exchange/generic-result.json"
+    ))
+    .unwrap();
+    child["output"]["primary_artifact"] = json!("workspace/final.txt");
+    child["evidence"] = json!([{"kind":"final_state","path":"workspace/final.txt","sha256":"0000000000000000000000000000000000000000000000000000000000000000","media_type":"text/plain"}]);
+    std::fs::write(
+        root.join("workspace/result.json"),
+        serde_json::to_vec(&child).unwrap(),
+    )
+    .unwrap();
+    let result = execute_request(&root, None, &request(&root, "runner.sh")).unwrap();
+    assert_eq!(result.status, ExchangeStatus::MalformedOutput);
+    assert_eq!(result.error.unwrap().code, "invalid_result");
+}
+#[test]
+fn output_limit_is_enforced_while_process_runs() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    clean_environment();
+    let root = temp_root("output-limit");
+    make_executable(&root, "runner.sh", "while :; do printf x; done");
+    let mut request = request(&root, "runner.sh");
+    request.limits.max_output_bytes = 128;
+    let result = execute_request(&root, None, &request).unwrap();
+    assert_eq!(result.status, ExchangeStatus::ExecutionError);
+    assert_eq!(result.error.unwrap().code, "output_limit_exceeded");
+    assert!(result.evidence.is_empty());
+    assert!(!root.join("workspace/.crucible").exists());
+}
+#[test]
+fn completed_process_cannot_hide_cpu_budget_overrun() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    clean_environment();
+    let root = temp_root("cpu-final-observation");
+    make_executable(
+        &root,
+        "runner.sh",
+        "i=0; while [ \"$i\" -lt 200000 ]; do i=$((i + 1)); done",
+    );
+    let mut request = request(&root, "runner.sh");
+    request.limits.timeout_ms = 10_000;
+    request.limits.cpu_millicores = 1;
+
+    let result = execute_request(&root, None, &request).unwrap();
+
+    assert_eq!(result.status, ExchangeStatus::ExecutionError);
+    assert_eq!(result.error.unwrap().code, "cpu_limit_exceeded");
+}
+#[test]
+fn transcript_write_is_valid_json_and_no_follow() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    clean_environment();
+    let root = temp_root("transcript-safety");
+    let target = root.join("outside-transcript");
+    std::fs::write(&target, "keep").unwrap();
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(workspace.join(".crucible")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, workspace.join(TRANSCRIPT_RELATIVE)).unwrap();
+    #[cfg(not(unix))]
+    std::fs::write(workspace.join(TRANSCRIPT_RELATIVE), "keep").unwrap();
+    let path = workspace.join(TRANSCRIPT_RELATIVE);
+    let write = write_transcript(&path, b"line\n\xff", b"err");
+    #[cfg(unix)]
+    assert!(write.is_err());
+    #[cfg(unix)]
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+    #[cfg(not(unix))]
+    assert!(write.is_ok());
+    #[cfg(not(unix))]
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap()
+            ["stdout_bytes_b64"],
+        "bGluZQr/"
+    );
+}
+
+#[test]
+fn transcript_destination_is_exclusive_and_driver_owned() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    clean_environment();
+    let root = temp_root("transcript-exclusive");
+    let workspace = root.join("workspace");
+    let path = workspace.join(TRANSCRIPT_RELATIVE);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"keep").unwrap();
+    let error = write_transcript(&path, b"new", b"").unwrap_err();
+    assert!(error.to_string().contains("exist"));
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+
+    let fresh = workspace.join(".crucible/fresh-transcript.json");
+    write_transcript(&fresh, b"new", b"").unwrap();
+    #[cfg(unix)]
+    assert_eq!(
+        std::fs::metadata(fresh).unwrap().permissions().mode() & 0o777,
+        0o400
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_repairs_read_only_invocation_artifacts() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let root = temp_root("cleanup-readonly");
+    let artifacts = root.join("workspace/.crucible");
+    std::fs::create_dir_all(artifacts.join("nested")).unwrap();
+    std::fs::write(artifacts.join("nested/evidence"), b"partial").unwrap();
+    std::fs::set_permissions(
+        artifacts.join("nested/evidence"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        artifacts.join("nested"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    std::fs::set_permissions(&artifacts, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    cleanup_invocation_artifacts(&artifacts);
+
+    assert!(!artifacts.exists());
+}
+
+#[test]
+fn aggregate_transcript_and_evidence_quota_is_typed_and_cleaned() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    clean_environment();
+    let root = temp_root("aggregate-storage");
+    let content = vec![0u8; 700 * 1024];
+    make_executable(&root, "runner.sh", "while IFS= read -r line || [ -n \"$line\" ]; do printf \"%s\\n\" \"$line\"; done < result.json");
+    let mut request = request(&root, "runner.sh");
+    request.limits.storage_mb = 1;
+    let mut child: Value =
+        serde_json::from_str(&valid_child_result("workspace/final.bin", &content)).unwrap();
+    child["adapter"]["digest"] = json!(request.adapter.digest);
+    std::fs::write(
+        root.join("workspace/result.json"),
+        serde_json::to_vec(&child).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(root.join("workspace/final.bin"), &content).unwrap();
+    request.input.digest = format!(
+        "sha256:{}",
+        input_snapshot_digest(&root.join("workspace")).unwrap()
+    );
+
+    let result = execute_request(&root, None, &request).unwrap();
+
+    assert_eq!(result.status, ExchangeStatus::ExecutionError);
+    assert_eq!(
+        result.error.as_ref().unwrap().code,
+        "storage_limit_exceeded",
+        "error={:?}",
+        result.error
+    );
+    assert!(result.error.as_ref().unwrap().retryable);
+    assert!(result.evidence.is_empty());
+    assert!(!root.join("workspace/.crucible").exists());
+}
+
+#[test]
+fn storage_budget_preserves_zero_and_overflow() {
+    assert!(StorageBudget::new(0, 1).is_err());
+    let mut budget = StorageBudget {
+        limit: u64::MAX,
+        used: u64::MAX - 1,
+    };
+    assert!(budget.commit(2).is_err());
+}
+
+#[test]
+fn preexisting_driver_state_is_refused_before_spawn() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    clean_environment();
+    let root = temp_root("preexisting-driver-state");
+    make_executable(&root, "runner.sh", "printf spawned > marker.txt");
+    std::fs::create_dir_all(root.join("workspace/.crucible")).unwrap();
+    std::fs::write(root.join("workspace/.crucible/config"), "stale").unwrap();
+
+    let result = execute_request(&root, None, &request(&root, "runner.sh")).unwrap();
+
+    assert_eq!(result.status, ExchangeStatus::Refused);
+    assert_eq!(result.error.unwrap().code, "workspace_not_fresh");
+    assert!(!root.join("workspace/marker.txt").exists());
+}
+
+#[test]
+fn child_environment_is_workspace_local() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    clean_environment();
+    let root = temp_root("env-isolation");
+    make_executable(
+        &root,
+        "runner.sh",
+        "printf '%s' \"$HOME\" > home-value.txt
+printf '%s' \"$XDG_CONFIG_HOME\" > config-value.txt
+printf not-json",
+    );
+    let result = execute_request(&root, None, &request(&root, "runner.sh")).unwrap();
+    assert_eq!(result.status, ExchangeStatus::MalformedOutput);
+    let workspace = std::fs::canonicalize(root.join("workspace")).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("home-value.txt")).unwrap(),
+        workspace.join(".crucible/home").display().to_string()
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("config-value.txt")).unwrap(),
+        workspace.join(".crucible/config").display().to_string()
+    );
+}
+
+#[test]
+fn preexisting_workspace_symlink_is_refused_before_spawn() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    clean_environment();
+    let root = temp_root("workspace-symlink");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::remove_dir(root.join("workspace")).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, root.join("workspace")).unwrap();
+        let mut request: RunnerExchangeRequest = serde_json::from_str(include_str!(
+            "../../../crucible-core/tests/fixtures/runner-exchange/generic-request.json"
+        ))
+        .unwrap();
+        request.input.workspace = "workspace".to_string();
+        request.authority.filesystem_roots = vec!["workspace".to_string()];
+        request.authority.network = NetworkAuthority::Deny;
+        request.authority.allowed_hosts.clear();
+        request.authority.credential_refs.clear();
+        let result = execute_request(&root, None, &request).unwrap();
+        assert_eq!(result.status, ExchangeStatus::Refused);
+        assert_eq!(result.error.unwrap().code, "filesystem_authority_refused");
+        assert!(!outside.join("task.txt").exists());
+    }
+}
+#[test]
+fn repeated_invocations_keep_declared_workspaces_disjoint() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    clean_environment();
+    let first = temp_root("disjoint-a");
+    let second = temp_root("disjoint-b");
+    make_executable(
+        &first,
+        "runner.sh",
+        "printf first > marker.txt
+printf not-json",
+    );
+    make_executable(
+        &second,
+        "runner.sh",
+        "printf second > marker.txt
+printf not-json",
+    );
+    let first_result = execute_request(&first, None, &request(&first, "runner.sh")).unwrap();
+    let second_result = execute_request(&second, None, &request(&second, "runner.sh")).unwrap();
+    assert_eq!(first_result.status, ExchangeStatus::MalformedOutput);
+    assert_eq!(second_result.status, ExchangeStatus::MalformedOutput);
+    assert_eq!(
+        std::fs::read_to_string(first.join("workspace/marker.txt")).unwrap(),
+        "first"
+    );
+    assert_eq!(
+        std::fs::read_to_string(second.join("workspace/marker.txt")).unwrap(),
+        "second"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn workspace_under_users_remains_executable() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    clean_environment();
+    let current = std::env::current_dir().unwrap().canonicalize().unwrap();
+    if !current.starts_with("/Users") {
+        return;
+    }
+    let root = current.join("target/runner-exchange-users-workspace");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("workspace")).unwrap();
+    std::fs::write(root.join("outside-secret.txt"), "secret").unwrap();
+    make_executable(
+            &root,
+            "runner.sh",
+            "if IFS= read -r _ < ../outside-secret.txt; then printf leaked > marker.txt; else printf denied > marker.txt; fi\nprintf not-json",
+        );
+
+    let result = execute_request(&root, None, &request(&root, "runner.sh")).unwrap();
+
+    assert_eq!(
+        result.status,
+        ExchangeStatus::MalformedOutput,
+        "{:?}",
+        result.error
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("workspace/marker.txt")).unwrap(),
+        "denied"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn forked_descendant_cannot_escape_runner_cleanup() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    clean_environment();
+    let root = temp_root("fork-deny");
+    make_executable(
+        &root,
+        "runner.sh",
+        "(/bin/sh -c 'printf escaped > escaped-marker') &\nprintf not-json",
+    );
+
+    let result = execute_request(&root, None, &request(&root, "runner.sh")).unwrap();
+    thread::sleep(Duration::from_millis(50));
+
+    assert_ne!(result.status, ExchangeStatus::Success);
+    assert!(!root.join("workspace/escaped-marker").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn deny_network_authority_blocks_loopback_connections() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    clean_environment();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let denied_root = temp_root("network-deny");
+    std::fs::copy("/usr/bin/nc", denied_root.join("workspace/nc")).unwrap();
+    let mut denied_request = request(&denied_root, "nc");
+    denied_request.adapter_payload = json!({
+        "executable": "nc",
+        "args": ["-z", "127.0.0.1", port.to_string()]
+    });
+    denied_request.adapter.digest = format!(
+        "sha256:{}",
+        sha256_file(&denied_root.join("workspace/nc")).unwrap()
+    );
+    denied_request.input.digest = format!(
+        "sha256:{}",
+        input_snapshot_digest(&denied_root.join("workspace")).unwrap()
+    );
+    let denied = execute_request(&denied_root, None, &denied_request).unwrap();
+    assert_eq!(denied.status, ExchangeStatus::ExecutionError);
+    assert_eq!(denied.error.unwrap().code, "process_exit");
+}
+
+#[test]
+fn anonymous_network_is_refused_before_spawn() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    clean_environment();
+    let root = temp_root("network-anonymous-refused");
+    make_executable(&root, "runner.sh", "printf spawned > marker.txt");
+    let mut request = request(&root, "runner.sh");
+    request.authority.network = NetworkAuthority::Anonymous;
+
+    let result = execute_request(&root, None, &request).unwrap();
+
+    assert_eq!(result.status, ExchangeStatus::Refused);
+    assert_eq!(result.error.unwrap().code, "anonymous_network_refused");
+    assert!(!root.join("workspace/marker.txt").exists());
+}
+
+#[test]
+fn network_authority_profile_matches_declared_mode() {
+    let workspace = Path::new("/tmp/crucible-exchange-profile-workspace");
+    let executable_root = Path::new("/tmp/crucible-runner-adapter-test");
+    let deny = sandbox_profile(workspace, executable_root, NetworkAuthority::Deny);
+    let anonymous = sandbox_profile(workspace, executable_root, NetworkAuthority::Anonymous);
+    assert!(deny.contains("(deny network*)"));
+    assert!(!deny.contains("(allow network-outbound)"));
+    assert!(anonymous.contains("(allow network-outbound)"));
+    assert!(!anonymous.contains("(deny network*)"));
+    assert!(deny.contains("(deny process-fork)"));
+    assert!(anonymous.contains("(deny process-fork)"));
+    assert!(deny.contains("/tmp/crucible-runner-adapter-test"));
+}
+
+#[test]
+fn huge_timeout_is_refused_without_overflow() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    clean_environment();
+    let root = temp_root("huge-timeout");
+    make_executable(&root, "runner.sh", "printf spawned > marker.txt");
+    let mut request = request(&root, "runner.sh");
+    request.limits.timeout_ms = u64::MAX;
+    let result = execute_request(&root, None, &request).unwrap();
+    assert_eq!(result.status, ExchangeStatus::Refused);
+    assert_eq!(result.error.unwrap().code, "timeout_limit_unenforceable");
+    assert!(!root.join("workspace/marker.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_does_not_chmod_or_follow_symlink_targets() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let root = temp_root("cleanup-symlink-target");
+    let artifacts = root.join("workspace/.crucible");
+    std::fs::create_dir_all(&artifacts).unwrap();
+    let target = root.join("outside-target");
+    std::fs::write(&target, b"keep-target").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+    std::os::unix::fs::symlink(&target, artifacts.join("target-link")).unwrap();
+
+    cleanup_invocation_artifacts(&artifacts);
+
+    assert!(!artifacts.exists());
+    assert_eq!(std::fs::read(&target).unwrap(), b"keep-target");
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+}

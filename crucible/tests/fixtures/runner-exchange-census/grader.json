@@ -1,0 +1,11 @@
+{
+  "schema_version": "harness_census.grader_receipt.v1",
+  "campaign_id": "harness-census-v0",
+  "trial_id": "census-trial-001",
+  "task_id": "iron-forest-go-checkruns-array",
+  "grader_identity": "harness_census_deterministic",
+  "grader_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "hard_pass": true,
+  "task_points": 1.0,
+  "grader_ms": 4
+}

@@ -1,0 +1,17 @@
+{
+  "prime-agent": {
+    "version": "0.7.0",
+    "required": ["-p, --print", "--mode <text|json|rpc|acp|daemon>", "--tools <list>", "--no-session", "--model <id>", "--thinking <level>"],
+    "removed": ["prime run", "--jsonl", "--no-fallback", "--max-turns", "--kernel-python", "--effort"]
+  },
+  "omp": {
+    "version": "17.2.11",
+    "required": ["--mode=<value>", "--profile=<value>", "--max-time=<value>", "--thinking=<value>", "-p, --print"],
+    "removed": ["--no-fallback", "--max-turns"]
+  },
+  "pi": {
+    "version": "0.83.0",
+    "required": ["--mode <mode>", "--no-session", "--thinking <level>", "--print, -p"],
+    "removed": ["--no-fallback", "--max-turns"]
+  }
+}

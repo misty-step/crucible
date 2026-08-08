@@ -502,7 +502,7 @@ mod tests {
             harness: None,
             tool_allowlist: Vec::new(),
             trusted: true,
-            response_model: String::new(),
+            response_model: None,
             scoring_id: String::new(),
             resource_envelope: None,
             git_sha: None,
