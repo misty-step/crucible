@@ -137,6 +137,12 @@ fn classify_infrastructure_error(
     if code.contains("network") || code.contains("allowlist") || code.contains("anonymous") {
         return Some(("route", "launch"));
     }
+    if code.ends_with("_limit_exceeded") {
+        return Some(("harness", "run"));
+    }
+    if code == "transcript_unavailable" {
+        return Some(("receipt", "collect"));
+    }
     if code.contains("sandbox") {
         return Some(("harness", "launch"));
     }

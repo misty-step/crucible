@@ -1110,6 +1110,27 @@ fn harbor_ingest_maps_infrastructure_and_canonical_errors() {
             "run",
             false,
         ),
+        (
+            "output_limit_exceeded",
+            "execution_error",
+            "harness",
+            "run",
+            false,
+        ),
+        (
+            "cpu_limit_exceeded",
+            "execution_error",
+            "harness",
+            "run",
+            false,
+        ),
+        (
+            "transcript_unavailable",
+            "execution_error",
+            "receipt",
+            "collect",
+            false,
+        ),
     ] {
         let root = variant_root(
             &source,
