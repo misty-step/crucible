@@ -1,3 +1,4 @@
+use super::harbor::content_ref;
 use super::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
@@ -658,4 +659,25 @@ fn cleanup_does_not_chmod_or_follow_symlink_targets() {
         std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
         0o640
     );
+}
+
+#[test]
+fn content_ref_preserves_digest_and_confines_paths() {
+    let root = temp_root("content-ref");
+    let path = root.join("workspace/evidence.txt");
+    std::fs::write(&path, b"").unwrap();
+
+    assert_eq!(
+        content_ref(&root, &path).unwrap(),
+        "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855@workspace/evidence.txt"
+    );
+
+    let outside = root.with_file_name(format!(
+        "{}-outside",
+        root.file_name().unwrap().to_string_lossy()
+    ));
+    std::fs::write(&outside, b"").unwrap();
+    let error = content_ref(&root, &outside).unwrap_err().to_string();
+    assert!(error.contains("escapes ingest root"));
+    let _ = std::fs::remove_file(outside);
 }

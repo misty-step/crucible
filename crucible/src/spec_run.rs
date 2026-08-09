@@ -17,18 +17,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use crucible_core::{
-    agreement, cohen_kappa, findings_from_artifact, harbor_outcome, judge_licence_key, probe_drift,
-    schema_valid, shares_model_family, to_key_findings, AgenticJudgeConfig, AgenticJudgeTask,
-    AggregationMethod, CalibrationRecord, CerberusReceiptTask, ConfusionMatrix, CorpusSpec,
-    EvalSpec, ExpectedKey, GraderKind, HarborOutcome, HarborRunConfig, HarborTaskSpec,
-    IntervalMethod, KeyFinding, ModelProvider, PromptBenchmarkTask, PromptExpectation,
-    PromptModelConfig, ResourceEnvelope, RunnerKind, RunnerSpec, Trace, TraceStep,
-    CALIBRATION_RECORD_SCHEMA, TRACE_SCHEMA,
+    agreement, cohen_kappa, findings_from_artifact, harbor_outcome, harbor_reliability_policy,
+    judge_licence_key, probe_drift, schema_valid, shares_model_family, to_key_findings,
+    AgenticJudgeConfig, AgenticJudgeTask, AggregationMethod, CalibrationRecord,
+    CerberusReceiptTask, ConfusionMatrix, CorpusSpec, EvalSpec, ExpectedKey, GraderKind,
+    HarborOutcome, HarborRunConfig, HarborTaskSpec, IntervalMethod, KeyFinding, ModelProvider,
+    PromptBenchmarkTask, PromptExpectation, PromptModelConfig, ResourceEnvelope, RunnerKind,
+    RunnerSpec, Trace, TraceStep, CALIBRATION_RECORD_SCHEMA, HARBOR_TRIAL_RECEIPT_SCHEMA,
+    TRACE_SCHEMA,
 };
 use serde::{Deserialize, Serialize};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
-use crate::eval_run::{EvalReport, PassAtKScore, RunReport, Score, RUN_REPORT_SCHEMA};
+use crate::eval_run::{write_json, EvalReport, PassAtKScore, RunReport, Score, RUN_REPORT_SCHEMA};
+use crate::run_store::stable_hash_bytes;
 use crate::runner_exchange::{canonical_agent_allowed_hosts_digest, canonical_agent_kwargs_digest};
 use crate::wilson_score;
 
@@ -692,6 +694,26 @@ fn harbor_identity(config: &HarborRunConfig) -> anyhow::Result<HarborIdentity> {
         agent_allowed_hosts_digest: canonical_agent_allowed_hosts_digest(Some(&hosts))?,
     })
 }
+fn validate_harbor_task_id(task_id: &str) -> anyhow::Result<()> {
+    let mut components = Path::new(task_id).components();
+    let has_windows_drive_prefix = task_id.len() >= 2
+        && task_id.as_bytes()[0].is_ascii_alphabetic()
+        && task_id.as_bytes()[1] == b':';
+    let valid = matches!(components.next(), Some(Component::Normal(_)))
+        && components.next().is_none()
+        && !task_id.is_empty()
+        && !task_id.contains('/')
+        && !task_id.contains('\\')
+        && !has_windows_drive_prefix;
+    if !valid {
+        anyhow::bail!(
+            "Harbor task ID {:?} must be one non-empty normal path component",
+            task_id
+        );
+    }
+    Ok(())
+}
+
 fn select_harbor_tasks<'a>(
     tasks: &'a [HarborTaskSpec],
     requested_ids: &[String],
@@ -699,13 +721,19 @@ fn select_harbor_tasks<'a>(
     if tasks.is_empty() {
         anyhow::bail!("harbor_tasks corpus must declare at least one task");
     }
+    let mut available = HashSet::with_capacity(tasks.len());
+    for task in tasks {
+        validate_harbor_task_id(&task.task_id)?;
+        if !available.insert(task.task_id.as_str()) {
+            anyhow::bail!("duplicate Harbor task ID {:?}", task.task_id);
+        }
+    }
     let mut requested = HashSet::with_capacity(requested_ids.len());
     for task_id in requested_ids {
         if !requested.insert(task_id.as_str()) {
             anyhow::bail!("duplicate --task selector {:?}", task_id);
         }
     }
-    let available: HashSet<&str> = tasks.iter().map(|task| task.task_id.as_str()).collect();
     let missing: Vec<&str> = requested_ids
         .iter()
         .filter_map(|task_id| (!available.contains(task_id.as_str())).then_some(task_id.as_str()))
@@ -937,12 +965,11 @@ fn require_harbor_mount_under_home(kind: &str, resolved: &Path) -> anyhow::Resul
 const HARBOR_JOB_NAME: &str = "run";
 
 /// The job output directory a harbor task's trial writes to:
-/// `jobs_root/<task_id>/<HARBOR_JOB_NAME>`. Pure path construction, no I/O —
-/// [`prepare_harbor_job_dir`] is the version that also enforces the
-/// isolation contract (docs/AGENTS.md "Trial isolation"): distinct task ids
-/// get distinct, non-overlapping directories under `jobs_root`.
-fn harbor_job_dir(jobs_root: &Path, task_id: &str) -> std::path::PathBuf {
-    jobs_root.join(task_id).join(HARBOR_JOB_NAME)
+/// `jobs_root/<task_id>/<HARBOR_JOB_NAME>`. The task id is validated before
+/// path construction so the result remains under `jobs_root`.
+fn harbor_job_dir(jobs_root: &Path, task_id: &str) -> anyhow::Result<std::path::PathBuf> {
+    validate_harbor_task_id(task_id)?;
+    Ok(jobs_root.join(task_id).join(HARBOR_JOB_NAME))
 }
 
 /// Prepare a harbor trial's job output directory: create `jobs_root/task_id`
@@ -955,10 +982,12 @@ fn harbor_job_dir(jobs_root: &Path, task_id: &str) -> std::path::PathBuf {
 /// and `harbor_job_directories_are_disjoint_across_task_ids` tests, without
 /// needing a live `harbor`/Docker install.
 fn prepare_harbor_job_dir(jobs_root: &Path, task_id: &str) -> anyhow::Result<std::path::PathBuf> {
-    let jobs_dir = jobs_root.join(task_id);
-    std::fs::create_dir_all(&jobs_dir)
+    let job_dir = harbor_job_dir(jobs_root, task_id)?;
+    let jobs_dir = job_dir
+        .parent()
+        .context("Harbor job path has no task directory parent")?;
+    std::fs::create_dir_all(jobs_dir)
         .with_context(|| format!("creating harbor jobs directory {}", jobs_dir.display()))?;
-    let job_dir = harbor_job_dir(jobs_root, task_id);
     if job_dir.exists() {
         std::fs::remove_dir_all(&job_dir).with_context(|| {
             format!("clearing stale harbor job directory {}", job_dir.display())
@@ -1147,13 +1176,6 @@ fn build_harbor_command(
     Ok(command)
 }
 
-fn harbor_failure_is_retryable(code: &str) -> bool {
-    matches!(
-        code,
-        "provider_request_failed" | "provider_rate_limited" | "adapter_timeout" | "harbor_timeout"
-    )
-}
-
 fn harbor_reliability_result(
     config: &HarborRunConfig,
     task: &HarborTaskSpec,
@@ -1163,13 +1185,16 @@ fn harbor_reliability_result(
     message: impl Into<String>,
     latency_ms: u64,
 ) -> anyhow::Result<HarborTaskResult> {
-    let run_dir = jobs_root.join(&task.task_id).join(HARBOR_JOB_NAME);
+    let (code, retryable) = harbor_reliability_policy(code)
+        .or_else(|| harbor_reliability_policy("harbor_execution_failed"))
+        .expect("Harbor default reliability policy must be supported");
+    let run_dir = harbor_job_dir(jobs_root, &task.task_id)?;
     let trial_dir = run_dir.join("_census-reliability");
     std::fs::create_dir_all(&trial_dir)
         .with_context(|| format!("creating reliability evidence for task {:?}", task.task_id))?;
     let message = message.into();
     let result_json = serde_json::json!({
-        "schema_version": "harness_census.trial_receipt.v1",
+        "schema_version": HARBOR_TRIAL_RECEIPT_SCHEMA,
         "task_name": task.task_id,
         "exception_info": {
             "exception_type": "HarborReliabilityFailure",
@@ -1192,7 +1217,7 @@ fn harbor_reliability_result(
         reward: None,
         reward_breakdown: serde_json::Value::Null,
         reliability_failure: Some(
-            serde_json::json!({"code": code, "retryable": harbor_failure_is_retryable(code), "detail": {"message": message, "log": log_path.display().to_string()}}),
+            serde_json::json!({"code": code, "retryable": retryable, "detail": {"message": message, "log": log_path.display().to_string()}}),
         ),
         latency_ms,
         verifier_summary: None,
@@ -1211,8 +1236,11 @@ fn run_one_harbor_task(
     jobs_root: &Path,
     spec_dir: Option<&Path>,
 ) -> anyhow::Result<HarborTaskResult> {
-    let jobs_dir = jobs_root.join(&task.task_id);
-    let mut command = match build_harbor_command(config, task_dir, &jobs_dir, spec_dir) {
+    let jobs_dir_path = harbor_job_dir(jobs_root, &task.task_id)?;
+    let jobs_dir = jobs_dir_path
+        .parent()
+        .context("Harbor job path has no task directory parent")?;
+    let mut command = match build_harbor_command(config, task_dir, jobs_dir, spec_dir) {
         Ok(command) => command,
         Err(error) => {
             return harbor_reliability_result(
@@ -1470,7 +1498,7 @@ fn read_harbor_trial_result(job_dir: &Path) -> anyhow::Result<HarborTrialResult>
     let result_json: serde_json::Value = match serde_json::from_slice(&bytes) {
         Ok(value) => value,
         Err(error) => {
-            serde_json::json!({"schema_version": "harness_census.trial_receipt.v1", "exception_info": {"exception_type": "HarborTrialMalformed", "exception_message": error.to_string(), "reliability_code": "harbor_trial_malformed"}})
+            serde_json::json!({"schema_version": HARBOR_TRIAL_RECEIPT_SCHEMA, "exception_info": {"exception_type": "HarborTrialMalformed", "exception_message": error.to_string(), "reliability_code": "harbor_trial_malformed"}})
         }
     };
     Ok(HarborTrialResult {
@@ -1709,7 +1737,7 @@ fn run_prompt_benchmark_with_client(
             max_output_units: config.max_output_units,
             harness: config.harness.clone(),
             tool_allowlist: config.tool_allowlist.clone(),
-            system_prompt_hash: stable_hash(&[&config.system_prompt]),
+            system_prompt_hash: stable_hash_bytes([config.system_prompt.as_bytes()]),
             prompt_variant,
             score: &score,
             totals: PromptTotals {
@@ -1827,8 +1855,11 @@ fn run_one_prompt_task(
         task_id: task.task_id.clone(),
         class: task.class.clone(),
         context_file: task.context_file.clone(),
-        prompt_hash: stable_hash(&[&config.system_prompt, &user_prompt]),
-        rubric_hash: stable_hash(&[expectation_kind(&task.expectation), &expectation_value]),
+        prompt_hash: stable_hash_bytes([config.system_prompt.as_bytes(), user_prompt.as_bytes()]),
+        rubric_hash: stable_hash_bytes([
+            expectation_kind(&task.expectation).as_bytes(),
+            expectation_value.as_bytes(),
+        ]),
         expectation: task.expectation.clone(),
         passed: task_passed,
         tracked_results,
@@ -1975,7 +2006,7 @@ fn run_agentic_judge_with_client(
     }
 
     let judge_system_prompt = format!("{}{JUDGE_VERDICT_PROTOCOL}", config.judge_prompt);
-    let system_prompt_hash = stable_hash(&[&judge_system_prompt]);
+    let system_prompt_hash = stable_hash_bytes([judge_system_prompt.as_bytes()]);
     // Self-evaluation bias check (report §6's self-preference bias table):
     // does the judge share a model family with whoever generated the
     // candidates it is scoring? Checked once at construction, not per-task —
@@ -2038,7 +2069,7 @@ fn run_agentic_judge_with_client(
                 task.task_id
             )
         })?;
-        let rubric_hash = stable_hash(&[&task.rubric]);
+        let rubric_hash = stable_hash_bytes([task.rubric.as_bytes()]);
         let verdict_str = match verdict {
             JudgeVerdict::Pass => "pass",
             JudgeVerdict::Fail => "fail",
@@ -2154,7 +2185,10 @@ fn run_agentic_judge_with_client(
 
         task_results.push(AgenticJudgeTaskResult {
             task_id: task.task_id.clone(),
-            prompt_hash: stable_hash(&[&judge_system_prompt, &user_prompt]),
+            prompt_hash: stable_hash_bytes([
+                judge_system_prompt.as_bytes(),
+                user_prompt.as_bytes(),
+            ]),
             rubric_hash,
             expected_pass: task.expected_pass,
             verdict: verdict_str,
@@ -2240,12 +2274,8 @@ fn run_agentic_judge_with_client(
     }
 
     calibration_rubric_hashes.sort();
-    let calibration_rubric_hash = stable_hash(
-        &calibration_rubric_hashes
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
-    );
+    let calibration_rubric_hash =
+        stable_hash_bytes(calibration_rubric_hashes.iter().map(String::as_bytes));
     let licence_key = judge_licence_key(
         &config.model,
         &system_prompt_hash,
@@ -2803,16 +2833,6 @@ fn daedalus_to_threshold_raw(raw: &str) -> Option<PathBuf> {
     }
 }
 
-fn write_json(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating directory {}", parent.display()))?;
-    }
-    let json = serde_json::to_string_pretty(value)
-        .with_context(|| format!("serializing {}", path.display()))?;
-    std::fs::write(path, format!("{json}\n")).with_context(|| format!("writing {}", path.display()))
-}
-
 trait ModelClient {
     fn complete(&self, request: ModelRequest<'_>) -> anyhow::Result<ModelResponse>;
 }
@@ -3354,19 +3374,6 @@ fn push_trace_step(
         outcome: outcome.map(str::to_string),
     });
     *sequence += 1;
-}
-
-fn stable_hash(parts: &[&str]) -> String {
-    let mut hash = 0xcbf29ce484222325u64;
-    for part in parts {
-        for byte in part.as_bytes() {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        hash ^= 0xff;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    format!("fnv1a64:{hash:016x}")
 }
 
 fn truncate_for_error(text: &str) -> String {
@@ -4241,6 +4248,16 @@ mod tests {
     }
 
     #[test]
+    fn harbor_task_selector_rejects_duplicate_declared_ids_before_selection() {
+        let tasks = harbor_task_specs(&["task-a", "task-a", "task-b"]);
+        for requested in [Vec::new(), vec!["task-b".to_string()]] {
+            let err = select_harbor_tasks(&tasks, &requested).unwrap_err();
+            assert!(err.to_string().contains("duplicate Harbor task ID"));
+            assert!(err.to_string().contains("task-a"));
+        }
+    }
+
+    #[test]
     fn harbor_task_selector_rejects_non_harbor_runners_before_dispatch() {
         let spec = minimal_spec(None, "key-recall");
         let runner = RunnerSpec {
@@ -4839,6 +4856,37 @@ mod tests {
             "task-b's freshly prepared directory contains none of task-a's files"
         );
 
+        let _ = std::fs::remove_dir_all(&jobs_root);
+    }
+
+    #[test]
+    fn harbor_job_directory_rejects_path_escape_ids_before_creation() {
+        let jobs_root = unique_temp_dir("crucible-harbor-task-id-paths").expect("temp dir");
+        for task_id in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "nested/task",
+            "/absolute",
+            r"..\escape",
+            r"C:\escape",
+            "C:escape",
+        ] {
+            let err = prepare_harbor_job_dir(&jobs_root, task_id).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("one non-empty normal path component"),
+                "unexpected error for task id {task_id:?}: {err}"
+            );
+            assert!(
+                std::fs::read_dir(&jobs_root)
+                    .expect("read jobs root")
+                    .next()
+                    .is_none(),
+                "invalid task id {task_id:?} created a job directory"
+            );
+        }
         let _ = std::fs::remove_dir_all(&jobs_root);
     }
 

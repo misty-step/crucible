@@ -9,10 +9,9 @@ import shlex
 from typing import Any, Iterable, Iterator
 
 from . import AdapterSetupError
+from .process_guard import MINT_GATEWAY_BASE_URL, MINT_OPENROUTER_MARKER
 
 
-MINT_GATEWAY_BASE_URL = "http://mint-gateway:4949/proxy/https/openrouter.ai/api/v1"
-MINT_OPENROUTER_MARKER = "__mint.openrouter.default__"
 
 PROCESS_GUARD = "/usr/local/bin/crucible-process-guard"
 PRIME_KERNEL_WRAPPER = "/usr/local/bin/crucible-prime-kernel-wrapper"
@@ -372,7 +371,7 @@ class AdapterBase:
         label = shlex.quote(self.BINARY_NAME + " version mismatch:")
         return (
             f"set -eu; {self._VERSION_PATH}command -v {self.BINARY_NAME} >/dev/null; "
-            f'observed="$({self.BINARY_NAME} --version)"; '
+            f'observed="$({self.BINARY_NAME} --version 2>&1)"; '
             f"printf '%s\\n' \"$observed\" | tr '[:space:]' '\\n' | grep -Fqx -- {expected} || "
             f"{{ printf '%s\\n' {label} \"$observed\" >&2; exit 78; }}"
         )

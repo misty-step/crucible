@@ -9,7 +9,7 @@ import tempfile
 import time
 import unittest
 
-from .process_guard import CAPTURE_FAILURE_CODE, MAX_CAPTURE_BYTES
+from .process_guard import CAPTURE_FAILURE_CODE, MINT_GATEWAY_BASE_URL, MINT_OPENROUTER_MARKER, MAX_CAPTURE_BYTES
 
 
 ROOT = Path(__file__).resolve().parent
@@ -43,7 +43,7 @@ class ProcessGuardCaptureTests(unittest.TestCase):
                 "--composition",
                 "controlled_raw",
                 "--expected-base-url",
-                "http://mint-gateway:4949/proxy/https/openrouter.ai/api/v1",
+                MINT_GATEWAY_BASE_URL,
                 "--provider-route",
                 "openrouter/openai/ok",
                 "--reasoning-level",
@@ -71,8 +71,8 @@ class ProcessGuardCaptureTests(unittest.TestCase):
                 command,
                 env={
                     **os.environ,
-                    "OPENROUTER_BASE_URL": "http://mint-gateway:4949/proxy/https/openrouter.ai/api/v1",
-                    "OPENROUTER_API_KEY": "__mint.openrouter.default__",
+                    "OPENROUTER_BASE_URL": MINT_GATEWAY_BASE_URL,
+                    "OPENROUTER_API_KEY": MINT_OPENROUTER_MARKER,
                 },
                 text=True,
                 capture_output=True,

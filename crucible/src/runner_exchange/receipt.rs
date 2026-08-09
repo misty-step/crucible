@@ -1,7 +1,4 @@
 use super::*;
-/// Canonical normal receipt for one model-harness census task.
-pub(crate) const CENSUS_TRIAL_RECEIPT_SCHEMA: &str = "harness_census.trial_receipt.v1";
-
 pub(super) fn is_lower_snake_token(value: &str) -> bool {
     let mut bytes = value.bytes();
     let Some(first) = bytes.next() else {
@@ -533,7 +530,7 @@ impl CanonicalTaskReceipt {
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
-        if self.schema_version != CENSUS_TRIAL_RECEIPT_SCHEMA {
+        if self.schema_version != HARBOR_TRIAL_RECEIPT_SCHEMA {
             bail!(
                 "unsupported census receipt schema {:?}",
                 self.schema_version

@@ -19,8 +19,8 @@ from typing import Any
 TURN_TYPES = {"message_end", "turn_end", "assistant"}
 MAX_CAPTURE_BYTES = 1024 * 1024
 CAPTURE_FAILURE_CODE = "output_limit_exceeded"
-EXPECTED_PROVIDER_ENDPOINT = "http://mint-gateway:4949/proxy/https/openrouter.ai/api/v1"
-EXPECTED_CREDENTIAL_MARKER = "__mint.openrouter.default__"
+MINT_GATEWAY_BASE_URL = "http://mint-gateway:4949/proxy/https/openrouter.ai/api/v1"
+MINT_OPENROUTER_MARKER = "__mint.openrouter.default__"
 
 
 def _objects(event: dict[str, Any]):
@@ -185,21 +185,21 @@ def _terminate(process: subprocess.Popen[str], preexisting_children: set[int]) -
         process.wait(timeout=2)
     _reap_children()
 def _safe_identity(value: str | None) -> str | None:
-    if value is None or EXPECTED_CREDENTIAL_MARKER in value:
+    if value is None or MINT_OPENROUTER_MARKER in value:
         return None
     return value
 
 def _preflight(args: argparse.Namespace) -> tuple[str | None, bool, bool]:
     observed_endpoint = os.environ.get("OPENROUTER_BASE_URL")
-    endpoint_verified = observed_endpoint == EXPECTED_PROVIDER_ENDPOINT
+    endpoint_verified = observed_endpoint == MINT_GATEWAY_BASE_URL
     if observed_endpoint is None:
         return "provider_endpoint_missing", False, False
-    if getattr(args, "expected_base_url", None) != EXPECTED_PROVIDER_ENDPOINT or not endpoint_verified:
+    if getattr(args, "expected_base_url", None) != MINT_GATEWAY_BASE_URL or not endpoint_verified:
         return "provider_endpoint_mismatch", endpoint_verified, False
     observed_marker = os.environ.get("OPENROUTER_API_KEY")
     if observed_marker is None:
         return "credential_marker_missing", True, False
-    if observed_marker != EXPECTED_CREDENTIAL_MARKER:
+    if observed_marker != MINT_OPENROUTER_MARKER:
         return "credential_marker_mismatch", True, False
     return None, True, True
 
@@ -246,7 +246,7 @@ def run(args: argparse.Namespace, command: list[str]) -> int:
             transcript,
             attestation,
             {
-                "provider_endpoint": EXPECTED_PROVIDER_ENDPOINT if endpoint_verified else None,
+                "provider_endpoint": MINT_GATEWAY_BASE_URL if endpoint_verified else None,
                 "credential_marker_verified": marker_verified,
                 "provider_route": None,
                 "observed_identities": [],
@@ -301,7 +301,7 @@ def run(args: argparse.Namespace, command: list[str]) -> int:
     def emit(raw: bytes, inspect: bool) -> None:
         nonlocal turn_count, fallback_count, reason, transcript_bytes
         line = raw.decode("utf-8", errors="replace").replace(
-            EXPECTED_CREDENTIAL_MARKER,
+            MINT_OPENROUTER_MARKER,
             "[redacted]",
         )
         serialized = line.encode("utf-8")
@@ -424,7 +424,7 @@ def run(args: argparse.Namespace, command: list[str]) -> int:
         transcript,
         attestation,
         {
-            "provider_endpoint": EXPECTED_PROVIDER_ENDPOINT,
+            "provider_endpoint": MINT_GATEWAY_BASE_URL,
             "credential_marker_verified": True,
             "provider_route": _safe_identity(resolved_identity if native else args.provider_route) or None,
             "observed_identities": sorted(identity for identity in observed_identities if _safe_identity(identity)),

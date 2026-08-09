@@ -39,6 +39,34 @@ pub enum HarborOutcome {
     Reliability(HarborReliability),
 }
 
+/// Return the canonical Harbor reliability code and retryability policy.
+///
+/// Unknown codes are rejected so callers cannot project arbitrary strings into
+/// the public reliability surface.
+pub fn harbor_reliability_policy(code: &str) -> Option<(&'static str, bool)> {
+    match code {
+        "provider_request_failed" => Some(("provider_request_failed", true)),
+        "provider_rate_limited" => Some(("provider_rate_limited", true)),
+        "adapter_timeout" => Some(("adapter_timeout", true)),
+        "harbor_timeout" => Some(("harbor_timeout", true)),
+        "provider_authentication_failed" => Some(("provider_authentication_failed", false)),
+        "provider_budget_exceeded" => Some(("provider_budget_exceeded", false)),
+        "verifier_reward_missing" => Some(("verifier_reward_missing", false)),
+        "verifier_reward_invalid" => Some(("verifier_reward_invalid", false)),
+        "harbor_execution_failed" => Some(("harbor_execution_failed", false)),
+        "harbor_command_invalid" => Some(("harbor_command_invalid", false)),
+        "harbor_job_setup_failed" => Some(("harbor_job_setup_failed", false)),
+        "harbor_spawn_failed" => Some(("harbor_spawn_failed", false)),
+        "harbor_status_failed" => Some(("harbor_status_failed", false)),
+        "harbor_output_failed" => Some(("harbor_output_failed", false)),
+        "harbor_process_failed" => Some(("harbor_process_failed", false)),
+        "harbor_trial_missing" => Some(("harbor_trial_missing", false)),
+        "harbor_trial_evidence_unreadable" => Some(("harbor_trial_evidence_unreadable", false)),
+        "harbor_trial_malformed" => Some(("harbor_trial_malformed", false)),
+        _ => None,
+    }
+}
+
 /// Resolve Harbor's named or sole verifier reward with one bounded policy.
 pub fn harbor_reward(trial: &Value) -> Result<HarborReward, String> {
     let rewards = trial
@@ -69,29 +97,42 @@ pub fn harbor_reward(trial: &Value) -> Result<HarborReward, String> {
 /// Separate Harbor reliability from verifier-scored quality.
 pub fn harbor_outcome(trial: &Value) -> HarborOutcome {
     if let Some(exception) = trial.get("exception_info").filter(|value| !value.is_null()) {
+        if let Some((code, retryable)) = exception
+            .get("reliability_code")
+            .and_then(Value::as_str)
+            .and_then(harbor_reliability_policy)
+        {
+            return HarborOutcome::Reliability(HarborReliability {
+                code,
+                retryable,
+                detail: exception.clone(),
+            });
+        }
         let exception_type = exception
             .get("exception_type")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let (code, retryable) = if exception_type.contains("auth") {
-            ("provider_authentication_failed", false)
+        let inferred_code = if exception_type.contains("auth") {
+            "provider_authentication_failed"
         } else if exception_type.contains("rate") && exception_type.contains("limit") {
-            ("provider_rate_limited", true)
+            "provider_rate_limited"
         } else if exception_type.contains("budget") {
-            ("provider_budget_exceeded", false)
+            "provider_budget_exceeded"
         } else if exception_type.contains("timeout") || exception_type.contains("deadline") {
-            ("adapter_timeout", true)
+            "adapter_timeout"
         } else if exception_type.contains("transport")
             || exception_type.contains("connection")
             || exception_type.contains("provider")
         {
-            ("provider_request_failed", true)
+            "provider_request_failed"
         } else if exception_type.contains("reward") && exception_type.contains("notfound") {
-            ("verifier_reward_missing", false)
+            "verifier_reward_missing"
         } else {
-            ("harbor_execution_failed", false)
+            "harbor_execution_failed"
         };
+        let (code, retryable) = harbor_reliability_policy(inferred_code)
+            .expect("Harbor exception classification must use a supported code");
         return HarborOutcome::Reliability(HarborReliability {
             code,
             retryable,
@@ -100,18 +141,24 @@ pub fn harbor_outcome(trial: &Value) -> HarborOutcome {
     }
     match harbor_reward(trial) {
         Ok(reward) => HarborOutcome::Quality(reward),
-        Err(message) => HarborOutcome::Reliability(HarborReliability {
-            code: if message.contains("rewards is missing") || message.ends_with("0 entries") {
-                "verifier_reward_missing"
-            } else {
-                "verifier_reward_invalid"
-            },
-            retryable: false,
-            detail: serde_json::json!({
-                "message": message,
-                "verifier_result": trial.get("verifier_result"),
-            }),
-        }),
+        Err(message) => {
+            let inferred_code =
+                if message.contains("rewards is missing") || message.ends_with("0 entries") {
+                    "verifier_reward_missing"
+                } else {
+                    "verifier_reward_invalid"
+                };
+            let (code, retryable) = harbor_reliability_policy(inferred_code)
+                .expect("Harbor reward classification must use a supported code");
+            HarborOutcome::Reliability(HarborReliability {
+                code,
+                retryable,
+                detail: serde_json::json!({
+                    "message": message,
+                    "verifier_result": trial.get("verifier_result"),
+                }),
+            })
+        }
     }
 }
 

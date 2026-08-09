@@ -165,6 +165,40 @@ fn harbor_outcome_classifies_timeouts_and_invalid_rewards_as_reliability() {
 }
 
 #[test]
+fn harbor_explicit_reliability_codes_survive_public_projection() {
+    let request = harbor_request();
+    for (code, expected_code, expected_retryable) in [
+        ("adapter_timeout", "adapter_timeout", true),
+        ("harbor_job_setup_failed", "harbor_job_setup_failed", false),
+        ("harbor_trial_missing", "harbor_trial_missing", false),
+        ("not_a_supported_code", "harbor_execution_failed", false),
+    ] {
+        let trial = serde_json::json!({
+            "task_name": "build-publication-assistant",
+            "exception_info": {
+                "exception_type": "HarborReliabilityFailure",
+                "reliability_code": code
+            }
+        });
+        let result = harbor_task_result_to_exchange(
+            &request,
+            &trial,
+            Vec::new(),
+            None,
+            ExchangeResultProvenance {
+                response_model: None,
+                started_at: "2026-07-13T20:38:12Z".to_string(),
+                finished_at: "2026-07-13T20:38:44Z".to_string(),
+            },
+        );
+        assert_eq!(result.status, ExchangeStatus::ExecutionError);
+        let error = result.error.expect("reliability error");
+        assert_eq!(error.code, expected_code);
+        assert_eq!(error.retryable, expected_retryable);
+    }
+}
+
+#[test]
 fn harbor_exchange_exposes_reliability_without_a_quality_reward() {
     let request = harbor_request();
     let trial = serde_json::json!({

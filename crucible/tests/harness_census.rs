@@ -1269,6 +1269,49 @@ fn harbor_ingest_keeps_missing_controlled_effort_reliable() {
 }
 
 #[test]
+fn harbor_ingest_rejects_contradictory_trial_and_result_failures_before_receipt() {
+    let source = fixture_root();
+    let root = variant_root(
+        &source,
+        "contradictory-failure-projection",
+        "trial.json",
+        "census-trial-contradictory-failure",
+        "census-run-contradictory-failure",
+    );
+    let trial_path = root.join("trial.json");
+    let mut trial: Value = serde_json::from_str(&fs::read_to_string(&trial_path).unwrap()).unwrap();
+    trial["failure_class"] = Value::String("provider".to_string());
+    trial["failure_stage"] = Value::String("launch".to_string());
+    trial["failure_code"] = Value::String("provider_authentication_failed".to_string());
+    fs::write(&trial_path, serde_json::to_vec_pretty(&trial).unwrap()).unwrap();
+
+    let result_path = root.join("result.json");
+    let mut result: Value =
+        serde_json::from_str(&fs::read_to_string(&result_path).unwrap()).unwrap();
+    result["adapter_payload"]["failure_class"] = Value::String("provider".to_string());
+    result["adapter_payload"]["failure_stage"] = Value::String("launch".to_string());
+    result["adapter_payload"]["failure_code"] = Value::String("provider_timeout".to_string());
+    fs::write(&result_path, serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+
+    let db = root.join("runs.sqlite");
+    let output = run_ingest(
+        &root,
+        &db,
+        &trial_path,
+        &result_path,
+        Some(&root.join("grader.json")),
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("Harbor failure projections are contradictory"));
+    assert!(
+        !db.exists(),
+        "contradictory failures must not create a receipt"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn harbor_ingest_rejects_contradictory_trial_and_exchange_identity() {
     let source = fixture_root();
     let root = variant_root(

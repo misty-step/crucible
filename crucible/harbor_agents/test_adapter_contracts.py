@@ -192,7 +192,7 @@ class AdapterContractTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(mismatch.returncode, 78)
-            binary.write_text("#!/bin/sh\nprintf '%s\\n' 'prime-agent 1.2.3'\n")
+            binary.write_text("#!/bin/sh\nprintf '%s\\n' 'prime-agent 1.2.3' >&2\n")
             exact = subprocess.run(
                 ["sh", "-c", command],
                 env=environment,
@@ -854,7 +854,7 @@ class AdapterContractTests(unittest.TestCase):
     def test_guard_redacts_marker_from_transcript_and_attestation(self):
         producer = (
             "import json, sys; event = {'type':'message_end',"
-            "'credential':'__mint.openrouter.default__',"
+            "'credential':" + repr(MINT_OPENROUTER_MARKER) + ","
             "'message':{'role':'assistant','provider':'openrouter','model':'openai/ok'}}; "
             "sys.stdout.write(json.dumps(event) + '\\n')"
         )
@@ -964,7 +964,7 @@ class AdapterContractTests(unittest.TestCase):
                 env.update(
                     {
                         "HOME": str(root),
-                        "OPENROUTER_API_KEY": "__mint.openrouter.default__",
+                        "OPENROUTER_API_KEY": MINT_OPENROUTER_MARKER,
                         "OPENROUTER_BASE_URL": MINT_GATEWAY_BASE_URL,
                         "PI_OFFLINE": "1",
                     }
@@ -1012,7 +1012,7 @@ class AdapterContractTests(unittest.TestCase):
         self.assertEqual(omp["retry"]["fallbackChains"], {})
         self.assertEqual(
             mint_environment(mint_base_url=MINT_GATEWAY_BASE_URL)["OPENROUTER_API_KEY"],
-            "__mint.openrouter.default__",
+            MINT_OPENROUTER_MARKER,
         )
         self.assertNotIn(
             "sk-", json.dumps(mint_environment(mint_base_url=MINT_GATEWAY_BASE_URL))
@@ -1068,6 +1068,7 @@ class AdapterContractTests(unittest.TestCase):
                 self.assertIn(("process_guard.py", "/usr/local/bin/crucible-process-guard"), environment.uploads)
                 if adapter_class.name() == "prime":
                     self.assertIn(("prime_kernel_wrapper.sh", PRIME_KERNEL_WRAPPER), environment.uploads)
+                    self.assertTrue(any("--unshare-user --uid 0 --gid 0 --unshare-net" in command for command in commands))
                 self.assertTrue(roots)
 
 

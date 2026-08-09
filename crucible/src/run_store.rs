@@ -1490,6 +1490,215 @@ fn validate_staged_receipt_identity(root: &Path, receipt: &CanonicalTaskReceipt)
     }
     Ok(())
 }
+fn persisted_harbor_trial(
+    db_path: &Path,
+    receipt: &CanonicalTaskReceipt,
+    exchange_record_id: i64,
+    request_ref: &str,
+    result_ref: &str,
+) -> PersistedHarborTrial {
+    PersistedHarborTrial {
+        schema_version: RUN_STORE_SCHEMA,
+        db: db_path.display().to_string(),
+        run_id: receipt.cell_run_id.clone(),
+        crucible_run_id: receipt.crucible_run_id.clone(),
+        cell_id: receipt.cell_id.clone(),
+        cell_run_id: receipt.cell_run_id.clone(),
+        task_set_digest: receipt.task_set_digest.clone(),
+        task_set_size: receipt.task_set_size,
+        retry_policy_digest: receipt.retry_policy_digest.clone(),
+        comparison_task_digest: receipt.comparison_task_digest.clone(),
+        agent_kwargs_base_digest: receipt.agent_kwargs_base_digest.clone(),
+        trial_id: receipt.trial_id.clone(),
+        receipt_id: format!("{}:{}", receipt.campaign_id, receipt.trial_id),
+        exchange_record_id,
+        trial_status: receipt.trial_status.clone(),
+        failure_class: receipt.failure_class.clone(),
+        failure_detail_ref: receipt.failure_detail_ref.clone(),
+        failure_stage: receipt.failure_stage.clone(),
+        failure_code: receipt.failure_code.clone(),
+        request_ref: request_ref.to_string(),
+        result_ref: result_ref.to_string(),
+        stage_manifest_digest: receipt.stage_manifest_digest.clone(),
+        grader_receipt_ref: receipt.grader_receipt_ref.clone(),
+        transcript_ref: receipt.transcript_ref.clone(),
+        evidence_refs: receipt.evidence_refs.clone(),
+        row_id: receipt.row_id.clone(),
+        cohort_id: receipt.cohort_id.clone(),
+        baseline_id: receipt.baseline_id.clone(),
+        profile_digest: receipt.profile_digest.clone(),
+    }
+}
+struct CensusRunRecordInsert<'a> {
+    receipt_json: &'a str,
+    trial_json: &'a str,
+    now_ms: i64,
+    run_report_path: Option<&'a str>,
+    evidence_path: Option<&'a str>,
+    is_reliability_failure: bool,
+    has_reliability: bool,
+}
+
+fn ensure_census_run_record(
+    tx: &Transaction<'_>,
+    request: &RunnerExchangeRequest,
+    receipt: &CanonicalTaskReceipt,
+    insert: CensusRunRecordInsert<'_>,
+) -> Result<bool> {
+    let CensusRunRecordInsert {
+        receipt_json,
+        trial_json,
+        now_ms,
+        run_report_path,
+        evidence_path,
+        is_reliability_failure,
+        has_reliability,
+    } = insert;
+
+    let run_exists = tx
+        .query_row(
+            "SELECT 1 FROM run_records WHERE run_id = ?1",
+            params![&receipt.cell_run_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    let model_provider = request
+        .candidate
+        .model
+        .as_ref()
+        .map(|model| model.provider.as_str());
+    let model_name = request
+        .candidate
+        .model
+        .as_ref()
+        .map(|model| model.name.as_str());
+    let config_id = harbor_receipt_config_id(receipt);
+    if run_exists {
+        let matches = tx
+            .query_row(
+                "SELECT 1 FROM run_records
+                 WHERE run_id = ?1
+                   AND benchmark_id = ?2
+                   AND title = ?1
+                   AND runner_kind = 'harbor_task'
+                   AND config_id = ?3
+                   AND provider IS ?4
+                   AND model IS ?5
+                   AND harness IS ?6
+                   AND response_model IS ?7
+                   AND git_sha IS ?8
+                   AND repo IS ?9
+                   AND cell_id = ?10
+                   AND cell_run_id = ?1
+                   AND stage_manifest_digest = ?11
+                   AND task_set_digest = ?12
+                   AND task_set_size = ?13
+                   AND retry_policy_digest = ?14
+                   AND agent_kwargs_base_digest = ?15
+                   AND score_metric = 'hard_pass'",
+                params![
+                    &receipt.cell_run_id,
+                    &receipt.campaign_id,
+                    config_id,
+                    model_provider,
+                    model_name,
+                    &receipt.harness,
+                    receipt.response_model_attestation.as_deref(),
+                    &request.provenance.git_sha,
+                    &request.provenance.repo,
+                    &receipt.cell_id,
+                    &receipt.stage_manifest_digest,
+                    &receipt.task_set_digest,
+                    receipt.task_set_size as i64,
+                    &receipt.retry_policy_digest,
+                    &receipt.agent_kwargs_base_digest,
+                ],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !matches {
+            bail!(
+                "census cell_run_id {:?} collides with a different run identity",
+                receipt.cell_run_id
+            );
+        }
+        return Ok(true);
+    }
+    if is_reliability_failure {
+        return Ok(false);
+    }
+    let run_report_path = run_report_path.context("missing census report path")?;
+    let output_dir = Path::new(run_report_path)
+        .parent()
+        .map(|path| path.display().to_string())
+        .context("census report path has no parent")?;
+    let trial_value: Value = serde_json::from_str(trial_json)?;
+    let trial_schema_version = trial_value
+        .get("schema_version")
+        .and_then(Value::as_str)
+        .context("Harbor trial is missing schema_version")?;
+    tx.execute(
+        "INSERT OR IGNORE INTO invocations (invocation_id, created_at_unix_ms, output_dir,
+         run_report_path, report_schema_version, report_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            &request.provenance.invocation_id,
+            now_ms,
+            output_dir,
+            run_report_path,
+            trial_schema_version,
+            trial_json,
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO run_records (
+            run_id, invocation_id, ordinal, benchmark_id, title, runner_kind,
+            config_id, provider, model, created_at_unix_ms, output_dir,
+            run_report_path, evidence_path, spec_path, score_metric, successes, n, point,
+            lower, upper, confidence, score_method, eval_json, harness, tool_allowlist,
+            trace_path, trusted, response_model, scoring_id, resource_envelope, git_sha,
+            repo, cell_id, cell_run_id, stage_manifest_digest, task_set_digest,
+            comparison_task_digest, task_set_size, retry_policy_digest,
+            agent_kwargs_base_digest, cell_status
+         ) VALUES (?1, ?2, 0, ?3, ?4, 'harbor_task', ?5, ?6, ?7, ?8, ?9,
+            ?10, ?11, NULL, 'hard_pass', 0, 0, NULL, 0, 0, 0.95, 'wilson', ?12,
+            ?13, '[]', NULL, 0, ?14, '', NULL, ?15, ?16, ?17, ?18, ?19, ?20,
+            ?21, ?22, ?23, ?24, ?25)",
+        params![
+            &receipt.cell_run_id,
+            &request.provenance.invocation_id,
+            &receipt.campaign_id,
+            &receipt.cell_run_id,
+            config_id,
+            model_provider,
+            model_name,
+            now_ms,
+            output_dir,
+            run_report_path,
+            evidence_path,
+            receipt_json,
+            &receipt.harness,
+            receipt.response_model_attestation.as_deref(),
+            &request.provenance.git_sha,
+            &request.provenance.repo,
+            &receipt.cell_id,
+            &receipt.cell_run_id,
+            &receipt.stage_manifest_digest,
+            &receipt.task_set_digest,
+            None::<&str>,
+            receipt.task_set_size as i64,
+            &receipt.retry_policy_digest,
+            &receipt.agent_kwargs_base_digest,
+            if has_reliability {
+                "invalid"
+            } else {
+                "incomplete"
+            },
+        ],
+    )?;
+    Ok(true)
+}
 
 pub(crate) fn persist_harbor_trial(
     db_path: &Path,
@@ -1546,9 +1755,10 @@ pub(crate) fn persist_harbor_trial(
             .optional()?
             .is_some()
         {
-            anyhow::bail!("duplicate {label} {:?}", value);
+            bail!("duplicate {label} {:?}", value);
         }
     }
+
     let mut existing = Vec::new();
     let mut statement = tx.prepare(
         "SELECT receipt_json FROM harness_census_receipts WHERE cell_run_id = ?1 ORDER BY task_id",
@@ -1719,7 +1929,10 @@ pub(crate) fn persist_harbor_trial(
         }
     }
     if existing.iter().any(|item| item.task_id == receipt.task_id) {
-        anyhow::bail!("duplicate census cell task {:?}", receipt.task_id);
+        anyhow::bail!(
+            "duplicate census cell task {:?} has a different receipt identity",
+            receipt.task_id
+        );
     }
     let expected_size = usize::try_from(receipt.task_set_size)
         .context("census task_set_size exceeds platform limits")?;
@@ -1745,13 +1958,6 @@ pub(crate) fn persist_harbor_trial(
         || existing
             .iter()
             .any(|item| item.trial_status == "reliability_failure");
-    let (model_provider, model_name) = request
-        .candidate
-        .model
-        .as_ref()
-        .map_or((None, None), |model| {
-            (Some(model.provider.as_str()), Some(model.name.as_str()))
-        });
     let (run_report_path, evidence_path) = if is_reliability_failure {
         (None, None)
     } else {
@@ -1766,29 +1972,20 @@ pub(crate) fn persist_harbor_trial(
             Some(evidence_path.display().to_string()),
         )
     };
-    if !is_reliability_failure {
-        tx.execute(
-            "INSERT OR IGNORE INTO invocations (invocation_id, created_at_unix_ms, output_dir,
-             run_report_path, report_schema_version, report_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                &request.provenance.invocation_id,
-                now_ms,
-                run_report_path
-                    .as_deref()
-                    .and_then(|path| Path::new(path).parent())
-                    .map(|path| path.display().to_string())
-                    .context("census report path has no parent")?,
-                run_report_path
-                    .as_deref()
-                    .context("missing census report path")?,
-                trial
-                    .get("schema_version")
-                    .and_then(Value::as_str)
-                    .context("Harbor trial is missing schema_version")?,
-                &trial_json,
-            ],
-        )?;
-    }
+    let census_run_exists = ensure_census_run_record(
+        &tx,
+        request,
+        receipt,
+        CensusRunRecordInsert {
+            receipt_json: &receipt_json,
+            trial_json: &trial_json,
+            now_ms,
+            run_report_path: run_report_path.as_deref(),
+            evidence_path: evidence_path.as_deref(),
+            is_reliability_failure,
+            has_reliability,
+        },
+    )?;
     let exchange_record_id = insert_runner_exchange_record(
         &tx,
         request,
@@ -1866,57 +2063,6 @@ pub(crate) fn persist_harbor_trial(
                 &trial_json,
             ],
         )?;
-        let output_dir = run_report_path
-            .as_deref()
-            .and_then(|path| Path::new(path).parent())
-            .map(|path| path.display().to_string())
-            .context("census report path has no parent")?;
-        tx.execute(
-            "INSERT OR IGNORE INTO run_records (
-                run_id, invocation_id, ordinal, benchmark_id, title, runner_kind,
-                config_id, provider, model, created_at_unix_ms, output_dir,
-                run_report_path, evidence_path, spec_path, score_metric, successes, n, point,
-                lower, upper, confidence, score_method, eval_json, harness, tool_allowlist,
-                trace_path, trusted, response_model, scoring_id, resource_envelope, git_sha,
-                repo, cell_id, cell_run_id, stage_manifest_digest, task_set_digest,
-                comparison_task_digest, task_set_size, retry_policy_digest,
-                agent_kwargs_base_digest, cell_status
-             ) VALUES (?1, ?2, 0, ?3, ?4, 'harbor_task', ?5, ?6, ?7, ?8, ?9,
-                ?10, ?11, NULL, 'hard_pass', 0, 0, NULL, 0, 0, 0.95, 'wilson', ?12,
-                ?13, '[]', NULL, 0, ?14, '', NULL, ?15, ?16, ?17, ?18, ?19, ?20,
-                ?21, ?22, ?23, ?24, ?25)",
-            params![
-                &receipt.cell_run_id,
-                &request.provenance.invocation_id,
-                &receipt.campaign_id,
-                &receipt.cell_run_id,
-                harbor_receipt_config_id(receipt),
-                model_provider,
-                model_name,
-                now_ms,
-                &output_dir,
-                run_report_path.as_deref(),
-                evidence_path.as_deref(),
-                &receipt_json,
-                &receipt.harness,
-                receipt.response_model_attestation.as_deref(),
-                request.provenance.git_sha.as_str(),
-                request.provenance.repo.as_str(),
-                &receipt.cell_id,
-                &receipt.cell_run_id,
-                &receipt.stage_manifest_digest,
-                &receipt.task_set_digest,
-                None::<&str>,
-                receipt.task_set_size as i64,
-                &receipt.retry_policy_digest,
-                &receipt.agent_kwargs_base_digest,
-                if has_reliability {
-                    "invalid"
-                } else {
-                    "incomplete"
-                },
-            ],
-        )?;
     }
     let mut all_receipts = existing;
     all_receipts.push(receipt.clone());
@@ -1948,15 +2094,7 @@ pub(crate) fn persist_harbor_trial(
     } else {
         "incomplete"
     };
-    if tx
-        .query_row(
-            "SELECT 1 FROM run_records WHERE run_id = ?1",
-            params![&receipt.cell_run_id],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some()
-    {
+    if census_run_exists {
         let (n, successes, point_sum): (i64, i64, f64) = tx.query_row(
             "SELECT COUNT(*), COALESCE(SUM(CASE WHEN passed != 0 THEN 1 ELSE 0 END), 0), COALESCE(SUM(reward), 0.0) FROM harbor_task_results WHERE run_id = ?1",
             params![&receipt.cell_run_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)) )?;
@@ -1980,37 +2118,13 @@ pub(crate) fn persist_harbor_trial(
         )?;
     }
     tx.commit().context("committing canonical census cell")?;
-    Ok(PersistedHarborTrial {
-        schema_version: RUN_STORE_SCHEMA,
-        db: db_path.display().to_string(),
-        run_id: receipt.cell_run_id.clone(),
-        crucible_run_id: receipt.crucible_run_id.clone(),
-        cell_id: receipt.cell_id.clone(),
-        cell_run_id: receipt.cell_run_id.clone(),
-        task_set_digest: receipt.task_set_digest.clone(),
-        task_set_size: receipt.task_set_size,
-        retry_policy_digest: receipt.retry_policy_digest.clone(),
-        comparison_task_digest: receipt.comparison_task_digest.clone(),
-        agent_kwargs_base_digest: receipt.agent_kwargs_base_digest.clone(),
-        trial_id: receipt.trial_id.clone(),
-        receipt_id: format!("{}:{}", receipt.campaign_id, receipt.trial_id),
+    Ok(persisted_harbor_trial(
+        db_path,
+        receipt,
         exchange_record_id,
-        trial_status: receipt.trial_status.clone(),
-        failure_class: receipt.failure_class.clone(),
-        failure_detail_ref: receipt.failure_detail_ref.clone(),
-        failure_stage: receipt.failure_stage.clone(),
-        failure_code: receipt.failure_code.clone(),
-        request_ref: request_ref.to_string(),
-        result_ref: result_ref.to_string(),
-        stage_manifest_digest: receipt.stage_manifest_digest.clone(),
-        grader_receipt_ref: receipt.grader_receipt_ref.clone(),
-        transcript_ref: receipt.transcript_ref.clone(),
-        evidence_refs: receipt.evidence_refs.clone(),
-        row_id: receipt.row_id.clone(),
-        cohort_id: receipt.cohort_id.clone(),
-        baseline_id: receipt.baseline_id.clone(),
-        profile_digest: receipt.profile_digest.clone(),
-    })
+        request_ref,
+        result_ref,
+    ))
 }
 fn candidate_kind_label(kind: CandidateKind) -> &'static str {
     match kind {
@@ -6036,7 +6150,7 @@ fn declared_fixture_refs(spec_path: Option<&str>) -> Result<Vec<FixtureRef>> {
     Ok(spec.fixtures)
 }
 
-fn stable_hash_bytes<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> String {
+pub(crate) fn stable_hash_bytes<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> String {
     let mut hash = 0xcbf29ce484222325u64;
     for part in parts {
         for byte in part {
@@ -6606,6 +6720,125 @@ mod tests {
             "transport_retry_count": 0
         }"#)
         .expect("build identity receipt")
+    }
+
+    #[test]
+    fn census_cell_run_id_collision_refuses_before_child_or_aggregate_mutation() {
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/runner-exchange-census");
+        let root = temp_dir("census-run-id-collision");
+        let db = root.join("runs.sqlite");
+        let ordinary_run_id = "harness-census-v0--cell-001";
+        {
+            let conn = open_initialized(&db).expect("create collision ledger");
+            conn.execute(
+                "INSERT INTO invocations (
+                    invocation_id, created_at_unix_ms, output_dir, run_report_path,
+                    report_schema_version, report_json
+                ) VALUES ('ordinary-invocation', 1, 'out', 'out/report.json', 'v1', '{}')",
+                [],
+            )
+            .expect("seed ordinary invocation");
+            conn.execute(
+                "INSERT INTO run_records (
+                    run_id, invocation_id, ordinal, benchmark_id, title, runner_kind,
+                    config_id, provider, model, created_at_unix_ms, output_dir,
+                    run_report_path, evidence_path, spec_path, score_metric, successes,
+                    n, point, lower, upper, confidence, score_method, eval_json,
+                    harness, tool_allowlist, trace_path, trusted, response_model,
+                    scoring_id, resource_envelope, git_sha, repo, cell_id, cell_run_id,
+                    stage_manifest_digest, task_set_digest, comparison_task_digest,
+                    task_set_size, retry_policy_digest, agent_kwargs_base_digest, cell_status
+                ) VALUES (
+                    ?1, 'ordinary-invocation', 0, 'ordinary-benchmark', 'ordinary run',
+                    'prompt_benchmark', 'ordinary-config', NULL, NULL, 1, 'out',
+                    'out/report.json', NULL, NULL, 'pass', 7, 8, 0.875, 0.0, 1.0,
+                    0.95, 'wilson', '{}', NULL, NULL, NULL, 1, NULL, '', NULL, NULL,
+                    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+                params![ordinary_run_id],
+            )
+            .expect("seed ordinary run row");
+        }
+        type CollisionSnapshot = (
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            Option<i64>,
+            Option<i64>,
+            Option<f64>,
+        );
+        let before: CollisionSnapshot = {
+            let conn = Connection::open(&db).expect("open collision ledger before ingest");
+            conn.query_row(
+                "SELECT
+                    (SELECT count(*) FROM invocations),
+                    (SELECT count(*) FROM run_records),
+                    (SELECT count(*) FROM runner_exchange_records),
+                    (SELECT count(*) FROM harness_census_receipts),
+                    (SELECT count(*) FROM harbor_task_results),
+                    successes, n, point
+                 FROM run_records WHERE run_id = ?1",
+                params![ordinary_run_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                    ))
+                },
+            )
+            .expect("read collision ledger before ingest")
+        };
+        let options = crate::runner_exchange::HarborIngestOptions {
+            root: source.clone(),
+            ..Default::default()
+        };
+        let error = crate::runner_exchange::ingest_harbor_files(
+            &source.join("request.json"),
+            &source.join("result.json"),
+            &source.join("trial.json"),
+            Some(&source.join("grader.json")),
+            &options,
+            &db,
+        )
+        .expect_err("ordinary run ID collision must be refused");
+        assert!(error
+            .to_string()
+            .contains("collides with a different run identity"));
+        let conn = Connection::open(&db).expect("open collision ledger after ingest");
+        let after: CollisionSnapshot = conn
+            .query_row(
+                "SELECT
+                    (SELECT count(*) FROM invocations),
+                    (SELECT count(*) FROM run_records),
+                    (SELECT count(*) FROM runner_exchange_records),
+                    (SELECT count(*) FROM harness_census_receipts),
+                    (SELECT count(*) FROM harbor_task_results),
+                    successes, n, point
+                 FROM run_records WHERE run_id = ?1",
+                params![ordinary_run_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                    ))
+                },
+            )
+            .expect("read collision ledger after ingest");
+        assert_eq!(after, before);
     }
 
     #[test]

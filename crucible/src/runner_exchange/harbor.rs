@@ -162,8 +162,9 @@ pub(crate) fn prepare_harbor_ingest(
         bail!("Harbor trial task_id does not match exchange task identity");
     }
     let payload = result.adapter_payload.as_object();
-    let normalized_failure = normalized_failure_fields(payload)?;
     let request_payload = request.adapter_payload.as_object();
+    let normalized_request_failure = normalized_failure_fields(request_payload)?;
+    let normalized_result_failure = normalized_failure_fields(payload)?;
     let failure_detail_ref = reconcile_identity(
         "failure_detail_ref",
         [
@@ -712,19 +713,22 @@ pub(crate) fn prepare_harbor_ingest(
     } else {
         None
     };
-    let reliability_failure = exchange_infrastructure_failure
-        .or(trial_failure)
-        .or_else(|| normalized_failure.clone())
-        .or_else(|| {
-            derived_reliability.map(|(class, code)| {
-                let stage = if code.starts_with("verifier_") || code.starts_with("grader_") {
-                    "grade"
-                } else {
-                    "collect"
-                };
-                (class.to_string(), stage.to_string(), code.to_string())
-            })
-        });
+    let explicit_failure = reconcile_failure_projections([
+        exchange_infrastructure_failure,
+        trial_failure,
+        normalized_request_failure,
+        normalized_result_failure,
+    ])?;
+    let reliability_failure = explicit_failure.or_else(|| {
+        derived_reliability.map(|(class, code)| {
+            let stage = if code.starts_with("verifier_") || code.starts_with("grader_") {
+                "grade"
+            } else {
+                "collect"
+            };
+            (class.to_string(), stage.to_string(), code.to_string())
+        })
+    });
     if trial.fields.trial_status.as_deref() == Some("reliability_failure")
         && reliability_failure.is_none()
     {
@@ -887,7 +891,7 @@ pub(crate) fn prepare_harbor_ingest(
     let cache_count = result.usage.as_ref().and_then(|usage| usage.cache_tokens);
     let out_count = result.usage.as_ref().and_then(|usage| usage.output_tokens);
     let receipt_base = CanonicalTaskReceipt {
-        schema_version: CENSUS_TRIAL_RECEIPT_SCHEMA.to_string(),
+        schema_version: HARBOR_TRIAL_RECEIPT_SCHEMA.to_string(),
         crucible_run_id,
         cell_id,
         cell_run_id,
@@ -1194,6 +1198,22 @@ pub(super) fn reconcile_identity(
     Ok(resolved)
 }
 
+fn reconcile_failure_projections(
+    values: impl IntoIterator<Item = Option<(String, String, String)>>,
+) -> Result<Option<(String, String, String)>> {
+    let mut resolved = None;
+    for value in values.into_iter().flatten() {
+        if let Some(previous) = resolved.as_ref() {
+            if previous != &value {
+                bail!("Harbor failure projections are contradictory");
+            }
+        } else {
+            resolved = Some(value);
+        }
+    }
+    Ok(resolved)
+}
+
 pub(super) fn reconcile_payload_value(
     field: &str,
     values: impl IntoIterator<Item = Option<Value>>,
@@ -1297,11 +1317,9 @@ pub(super) fn content_ref(root: &Path, path: &Path) -> Result<String> {
             root.display()
         )
     })?;
-    let bytes = std::fs::read(&path).with_context(|| format!("opening {}", path.display()))?;
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
+    let digest = sha256_file(&path).with_context(|| format!("opening {}", path.display()))?;
     let relative = relative.to_string_lossy().replace('\\', "/");
-    Ok(format!("sha256:{:x}@{relative}", hasher.finalize()))
+    Ok(format!("sha256:{digest}@{relative}"))
 }
 fn verified_content_ref(root: &Path, field: &str, value: String) -> Result<String> {
     validate_content_ref(field, &value)?;
