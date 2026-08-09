@@ -21,6 +21,7 @@ MAX_CAPTURE_BYTES = 1024 * 1024
 CAPTURE_FAILURE_CODE = "output_limit_exceeded"
 MINT_GATEWAY_BASE_URL = "http://mint-gateway:4949/proxy/https/openrouter.ai/api/v1"
 MINT_OPENROUTER_MARKER = "__mint.openrouter.default__"
+PROVIDER_POLICY_REFUSAL = "No endpoints available matching your guardrail restrictions and data policy"
 
 
 def _objects(event: dict[str, Any]):
@@ -56,10 +57,14 @@ def _is_assistant_turn(event: dict[str, Any], completed: set[str]) -> bool:
     return False
 
 
+def _provider(value: dict[str, Any]) -> object:
+    return value.get("provider") or value.get("providerId") or value.get("provider_id")
+
+
 def _identity(event: dict[str, Any]) -> str | None:
     for value in _objects(event):
         model = value.get("model") or value.get("modelId") or value.get("model_id")
-        provider = value.get("provider") or value.get("providerId") or value.get("provider_id")
+        provider = _provider(value)
         if model:
             model = str(model)
             if provider and not model.startswith(f"{provider}/"):
@@ -100,14 +105,27 @@ def _fallback_marker(event: dict[str, Any]) -> bool:
                 return True
     return False
 
-def _provider_error(event: dict[str, Any]) -> bool:
+def _provider_error(event: dict[str, Any]) -> str | None:
+    generic_error = False
     for value in _objects(event):
         if value.get("role") != "assistant":
             continue
-        for key in ("stopReason", "stop_reason", "finishReason", "finish_reason"):
-            if str(value.get(key, "")).lower() == "error":
-                return True
-    return False
+        if not any(
+            str(value.get(key, "")).lower() == "error"
+            for key in ("stopReason", "stop_reason", "finishReason", "finish_reason")
+        ):
+            continue
+        generic_error = True
+        if (
+            str(_provider(value) or "").casefold() == "openrouter"
+            and any(
+                isinstance(value.get(key), str)
+                and PROVIDER_POLICY_REFUSAL.casefold() in value[key].casefold()
+                for key in ("errorMessage", "error_message")
+            )
+        ):
+            return "provider_policy_refused"
+    return "provider_error" if generic_error else None
 
 
 
@@ -327,8 +345,9 @@ def run(args: argparse.Namespace, command: list[str]) -> int:
             return
         if not isinstance(event, dict):
             return
-        if _provider_error(event):
-            reason = reason or "provider_error"
+        provider_reason = _provider_error(event)
+        if provider_reason:
+            reason = reason or provider_reason
             return
         if _fallback_marker(event):
             fallback_count += 1

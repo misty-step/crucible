@@ -763,8 +763,64 @@ class AdapterContractTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(record["status"], "failed")
             self.assertEqual(record["reason"], "provider_error")
+            self.assertEqual(record["failure_code"], "provider_error")
             self.assertNotEqual(record["exit_code"], 0)
             self.assertIn('"stopReason":"error"', transcript)
+
+    def test_provider_policy_refusal_fails_attestation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stream = (ROOT / "fixtures" / "streams" / "provider-policy-refused.jsonl").read_text()
+            producer = f"import sys; sys.stdout.write({stream!r}); sys.stdout.flush()"
+            result, record, _ = run_guard(Path(directory), timeout=5, producer=producer)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(record["status"], "failed")
+            self.assertEqual(record["reason"], "provider_policy_refused")
+            self.assertEqual(record["failure_code"], "provider_policy_refused")
+            self.assertNotEqual(record["exit_code"], 0)
+
+    def test_policy_phrase_from_other_provider_is_generic_error(self):
+        producer = (
+            "import json, sys; "
+            "event = {'type':'message_end','message':{"
+            "'role':'assistant','provider':'other','stopReason':'error',"
+            "'errorMessage':'No endpoints available matching your guardrail restrictions and data policy'}}; "
+            "sys.stdout.write(json.dumps(event)+'\\n')"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            result, record, _ = run_guard(Path(directory), timeout=5, producer=producer)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(record["reason"], "provider_error")
+            self.assertEqual(record["failure_code"], "provider_error")
+
+    def test_policy_refusal_accepts_provider_alias_and_wins_precedence(self):
+        producer = (
+            "import json, sys; "
+            "event = {'type':'message_end',"
+            "'message':{'role':'assistant','provider':'other','stopReason':'error'},"
+            "'data':{'role':'assistant','providerId':'openrouter','stop_reason':'error',"
+            "'error_message':'No endpoints available matching your guardrail restrictions and data policy'}}; "
+            "sys.stdout.write(json.dumps(event)+'\\n')"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            result, record, _ = run_guard(Path(directory), timeout=5, producer=producer)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(record["reason"], "provider_policy_refused")
+            self.assertEqual(record["failure_code"], "provider_policy_refused")
+
+    def test_policy_phrase_in_non_error_text_is_ignored(self):
+        producer = (
+            "import json, sys; "
+            "event = {'type':'message_end','message':{"
+            "'role':'assistant','provider':'openrouter','model':'openai/ok',"
+            "'stopReason':'stop','content':'No endpoints available matching your guardrail restrictions and data policy'}}; "
+            "sys.stdout.write(json.dumps(event)+'\\n')"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            result, record, _ = run_guard(Path(directory), timeout=5, producer=producer)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(record["status"], "passed")
+            self.assertIsNone(record["reason"])
+            self.assertIsNone(record["failure_code"])
 
     def test_identity_attestation_requires_and_sorts_observations(self):
         with tempfile.TemporaryDirectory() as directory:

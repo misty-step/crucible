@@ -968,7 +968,7 @@ trait HarborIdentitySource {
     fn label(&self) -> &'static str;
 }
 
-impl<'a> HarborIdentitySource for Option<&'a serde_json::Map<String, Value>> {
+impl HarborIdentitySource for Option<&serde_json::Map<String, Value>> {
     fn value(&self, key: &str) -> Option<&Value> {
         self.as_ref().and_then(|payload| payload.get(key))
     }
@@ -978,7 +978,7 @@ impl<'a> HarborIdentitySource for Option<&'a serde_json::Map<String, Value>> {
     }
 }
 
-impl<'a> HarborIdentitySource for &'a HarborTrialInput {
+impl HarborIdentitySource for &HarborTrialInput {
     fn value(&self, key: &str) -> Option<&Value> {
         HarborTrialInput::get(self, key)
     }
