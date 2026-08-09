@@ -285,6 +285,10 @@ pub(crate) struct CanonicalTaskReceipt {
     pub trial_id: String,
     pub source_cluster: String,
     pub task_id: String,
+    pub dockerfile_digest: String,
+    pub gateway_digest: String,
+    pub gateway_dockerfile_digest: String,
+    pub compose_digest: String,
     pub task_digest: String,
     pub comparison_task_digest: String,
     pub task_set_digest: String,
@@ -401,6 +405,12 @@ pub(crate) struct GraderReceipt {
     pub(super) campaign_id: String,
     pub(super) trial_id: String,
     pub(super) task_id: String,
+    #[serde(default)]
+    pub(super) row_id: Option<String>,
+    #[serde(default)]
+    pub(super) cohort_id: Option<String>,
+    #[serde(default)]
+    pub(super) baseline_id: Option<String>,
     pub(super) hard_pass: bool,
     pub(super) task_points: f64,
     #[serde(default)]
@@ -426,6 +436,15 @@ impl GraderReceipt {
         ] {
             if value.trim().is_empty() {
                 bail!("grader receipt {field} must not be blank");
+            }
+        }
+        for (field, value) in [
+            ("row_id", self.row_id.as_deref()),
+            ("cohort_id", self.cohort_id.as_deref()),
+            ("baseline_id", self.baseline_id.as_deref()),
+        ] {
+            if let Some(value) = value {
+                validate_sha256_digest(&format!("grader receipt {field}"), value)?;
             }
         }
         if !self.task_points.is_finite() || !(0.0..=1.0).contains(&self.task_points) {
@@ -660,6 +679,10 @@ impl CanonicalTaskReceipt {
             ("trial_id", &self.trial_id),
             ("task_id", &self.task_id),
             ("task_digest", &self.task_digest),
+            ("dockerfile_digest", &self.dockerfile_digest),
+            ("gateway_digest", &self.gateway_digest),
+            ("gateway_dockerfile_digest", &self.gateway_dockerfile_digest),
+            ("compose_digest", &self.compose_digest),
             ("comparison_task_digest", &self.comparison_task_digest),
             ("task_set_digest", &self.task_set_digest),
             ("retry_policy_digest", &self.retry_policy_digest),
@@ -690,10 +713,13 @@ impl CanonicalTaskReceipt {
         for (name, value) in [
             ("stage_manifest_digest", &self.stage_manifest_digest),
             ("task_digest", &self.task_digest),
+            ("dockerfile_digest", &self.dockerfile_digest),
+            ("gateway_digest", &self.gateway_digest),
+            ("gateway_dockerfile_digest", &self.gateway_dockerfile_digest),
+            ("compose_digest", &self.compose_digest),
             ("task_set_digest", &self.task_set_digest),
             ("retry_policy_digest", &self.retry_policy_digest),
             ("comparison_task_digest", &self.comparison_task_digest),
-            ("agent_kwargs_base_digest", &self.agent_kwargs_base_digest),
             ("profile_digest", &self.profile_digest),
             ("agent_kwargs_digest", &self.agent_kwargs_digest),
             (
@@ -720,12 +746,6 @@ impl CanonicalTaskReceipt {
             bail!("census receipt cell_run_id must equal campaign_id--cell_id");
         }
         let trial_status = TrialStatus::parse(&self.trial_status)?;
-        if trial_status != TrialStatus::ReliabilityFailure && self.tool_manifest_digest.is_none() {
-            bail!("quality census receipt requires observed tool_manifest_digest");
-        }
-        if let Some(value) = self.tool_manifest_digest.as_deref() {
-            validate_sha256_digest("tool_manifest_digest", value)?;
-        }
         for (name, value) in [
             (
                 "runner_exchange_request_ref",
@@ -741,6 +761,15 @@ impl CanonicalTaskReceipt {
         ] {
             if let Some(value) = value {
                 validate_content_ref(name, value)?;
+            }
+        }
+        for (name, value) in [
+            ("row_id", self.row_id.as_deref()),
+            ("cohort_id", self.cohort_id.as_deref()),
+            ("baseline_id", self.baseline_id.as_deref()),
+        ] {
+            if let Some(value) = value {
+                validate_sha256_digest(name, value)?;
             }
         }
         for value in &self.evidence_refs {
@@ -765,10 +794,10 @@ impl CanonicalTaskReceipt {
             bail!("census cell_kind and composition are contradictory");
         }
         let expected_network = (
-            "no-network",
+            "public",
             "allowlist",
-            "harbor_agent_allowlist_mint",
-            "docker_no_network",
+            "docker_internal_mint_gateway",
+            "docker_internal_network",
         );
         if (
             self.network_mode.as_str(),
@@ -842,6 +871,21 @@ impl CanonicalTaskReceipt {
                     bail!("native effort evidence disagrees with resolved adapter effort");
                 }
             }
+        }
+        match self.cell_kind.as_str() {
+            "controlled" => {
+                if self.row_id.is_none() || self.cohort_id.is_none() || self.baseline_id.is_some() {
+                    bail!("controlled census receipts require row_id/cohort_id and forbid baseline_id");
+                }
+            }
+            "native_default" => {
+                if self.baseline_id.is_none() || self.row_id.is_some() || self.cohort_id.is_some() {
+                    bail!(
+                        "native-default receipts require baseline_id and forbid row_id/cohort_id"
+                    );
+                }
+            }
+            _ => bail!("unsupported census cell_kind {:?}", self.cell_kind),
         }
         if self.trial_status != "reliability_failure"
             && self.cell_kind == "controlled"

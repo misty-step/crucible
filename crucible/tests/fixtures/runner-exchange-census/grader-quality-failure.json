@@ -3,6 +3,8 @@
   "campaign_id": "harness-census-v0",
   "trial_id": "census-trial-quality-failure",
   "task_id": "iron-forest-go-checkruns-array",
+  "row_id": "sha256:98fdbef186cc980ec45310d5652fefcd9ae5c8fea5a759ad950cf57ce7ed53af",
+  "cohort_id": "sha256:0820dd002a9203c8efc1a8a4b3dde5e346abef034746ab596096fff9db66135f",
   "grader_identity": "harness_census_deterministic",
   "grader_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "hard_pass": false,

@@ -61,16 +61,38 @@ fn variant_root(
     for file in ["evidence/final-state.txt", "evidence/transcript.jsonl"] {
         fs::copy(source.join(file), root.join(file)).unwrap();
     }
+    let request: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("request.json")).unwrap()).unwrap();
     let trial_path = root.join("trial.json");
     let mut trial: Value = serde_json::from_str(&fs::read_to_string(&trial_path).unwrap()).unwrap();
     trial["trial_id"] = Value::String(trial_id.to_string());
     trial["crucible_run_id"] = Value::String(run_id.to_string());
-    fs::write(&trial_path, serde_json::to_vec_pretty(&trial).unwrap()).unwrap();
+    trial["task_id"] = request["task_id"].clone();
     let result_path = root.join("result.json");
     let mut result: Value =
         serde_json::from_str(&fs::read_to_string(&result_path).unwrap()).unwrap();
     result["adapter_payload"]["trial_id"] = Value::String(trial_id.to_string());
     result["adapter_payload"]["crucible_run_id"] = Value::String(run_id.to_string());
+    for field in ["row_id", "cohort_id", "baseline_id"] {
+        if let Some(value) = result["adapter_payload"]
+            .get(field)
+            .filter(|value| !value.is_null())
+        {
+            trial[field] = value.clone();
+        } else {
+            trial.as_object_mut().unwrap().remove(field);
+        }
+    }
+    for field in [
+        "dockerfile_digest",
+        "gateway_digest",
+        "gateway_dockerfile_digest",
+        "compose_digest",
+    ] {
+        trial[field] = result["adapter_payload"][field].clone();
+    }
+    trial["stage_manifest_digest"] = result["adapter_payload"]["stage_manifest_digest"].clone();
+    fs::write(&trial_path, serde_json::to_vec_pretty(&trial).unwrap()).unwrap();
     fs::write(&result_path, serde_json::to_vec_pretty(&result).unwrap()).unwrap();
     let grader_path = root.join("grader.json");
     let mut grader: Value =
@@ -163,6 +185,13 @@ fn cell_task_root(
         "comparison_task_digest".to_string(),
         Value::String(comparison_task_digest.to_string()),
     );
+    payload.insert("dockerfile_digest".to_string(), Value::String(digest('d')));
+    payload.insert("gateway_digest".to_string(), Value::String(digest('e')));
+    payload.insert(
+        "gateway_dockerfile_digest".to_string(),
+        Value::String(digest('f')),
+    );
+    payload.insert("compose_digest".to_string(), Value::String(digest('0')));
     payload.insert(
         "source_cluster".to_string(),
         Value::String(cluster.to_string()),
@@ -239,7 +268,7 @@ fn cell_task_root(
     };
     let staged_tasks = task_specs
         .into_iter()
-        .map(|(id, task, comparison)| json!({"task_id": id, "task_digest": task, "comparison_task_digest": comparison, "source_cluster": cluster, "context_digest": payload["context_digest"], "skill_digest": payload["skill_digest"]}))
+        .map(|(id, task, comparison)| json!({"task_id": id, "task_digest": task, "comparison_task_digest": comparison, "dockerfile_digest": payload["dockerfile_digest"], "gateway_digest": payload["gateway_digest"], "gateway_dockerfile_digest": payload["gateway_dockerfile_digest"], "compose_digest": payload["compose_digest"], "source_cluster": cluster, "context_digest": payload["context_digest"], "skill_digest": payload["skill_digest"]}))
         .collect::<Vec<_>>();
     let stage_summary = |stage_cell_id: &str, stage_composition: &str| {
         let stage_kwargs = json!({"composition": stage_composition, "thinking": "high"});
@@ -260,6 +289,7 @@ fn cell_task_root(
             "retry_policy_digest": payload["retry_policy_digest"], "agent_kwargs_base_digest": json_digest(&json!({})),
             "agent_kwargs_digest": json_digest(&stage_kwargs), "agent_allowed_hosts_digest": json_digest(&payload["agent_allowed_hosts"]),
             "composition_digest": stage_composition_digest, "adapter_digest": adapter_digest, "mcp_digest": payload["mcp_digest"], "tool_manifest_digest": payload["tool_manifest_digest"],
+            "dockerfile_digest": payload["dockerfile_digest"], "gateway_digest": payload["gateway_digest"], "gateway_dockerfile_digest": payload["gateway_dockerfile_digest"], "compose_digest": payload["compose_digest"],
             "network_mode": payload["network_mode"], "transport_network_mode": payload["transport_network_mode"], "network_enforcement": payload["network_enforcement"], "task_network_enforcement": payload["task_network_enforcement"]
         })
     };
@@ -296,11 +326,13 @@ fn cell_task_root(
         "stage_manifest_digest".to_string(),
         Value::String(bound_stage_digest.clone()),
     );
+    let payload_identity = payload.clone();
     fs::write(&result_path, serde_json::to_vec_pretty(&result).unwrap()).unwrap();
 
     let trial_path = root.join("trial.json");
     let mut trial: Value = serde_json::from_str(&fs::read_to_string(&trial_path).unwrap()).unwrap();
     trial["task_name"] = Value::String(task_id.to_string());
+    trial["task_id"] = Value::String(task_id.to_string());
     trial["source_cluster"] = Value::String(cluster.to_string());
     trial["stage_manifest_digest"] = Value::String(bound_stage_digest);
     trial["cell_id"] = Value::String(cell_id.to_string());
@@ -309,6 +341,25 @@ fn cell_task_root(
     trial["task_set_size"] = Value::Number(3.into());
     trial["task_digest"] = Value::String(task_digest.to_string());
     trial["comparison_task_digest"] = Value::String(comparison_task_digest.to_string());
+    for field in [
+        "row_id",
+        "cohort_id",
+        "baseline_id",
+        "dockerfile_digest",
+        "gateway_digest",
+        "gateway_dockerfile_digest",
+        "compose_digest",
+        "network_mode",
+        "transport_network_mode",
+        "network_enforcement",
+        "task_network_enforcement",
+    ] {
+        if let Some(value) = payload_identity.get(field).filter(|value| !value.is_null()) {
+            trial[field] = value.clone();
+        } else {
+            trial.as_object_mut().unwrap().remove(field);
+        }
+    }
     fs::write(&trial_path, serde_json::to_vec_pretty(&trial).unwrap()).unwrap();
 
     let grader_path = root.join("grader.json");
@@ -316,6 +367,13 @@ fn cell_task_root(
         serde_json::from_str(&fs::read_to_string(&grader_path).unwrap()).unwrap();
     grader["trial_id"] = Value::String(trial_id);
     grader["task_id"] = Value::String(task_id.to_string());
+    for field in ["row_id", "cohort_id", "baseline_id"] {
+        if let Some(value) = payload_identity.get(field).filter(|value| !value.is_null()) {
+            grader[field] = value.clone();
+        } else {
+            grader.as_object_mut().unwrap().remove(field);
+        }
+    }
     fs::write(&grader_path, serde_json::to_vec_pretty(&grader).unwrap()).unwrap();
     root
 }
@@ -353,6 +411,29 @@ fn reliability_cell_task_root(
     trial["task_set_size"] = Value::Number(3.into());
     trial["task_digest"] = Value::String(task_digest.to_string());
     trial["comparison_task_digest"] = Value::String(comparison_task_digest.to_string());
+    trial["task_id"] = Value::String(task_id.to_string());
+    for field in [
+        "row_id",
+        "cohort_id",
+        "baseline_id",
+        "dockerfile_digest",
+        "gateway_digest",
+        "gateway_dockerfile_digest",
+        "compose_digest",
+        "network_mode",
+        "transport_network_mode",
+        "network_enforcement",
+        "task_network_enforcement",
+    ] {
+        if let Some(value) = result["adapter_payload"]
+            .get(field)
+            .filter(|value| !value.is_null())
+        {
+            trial[field] = value.clone();
+        } else {
+            trial.as_object_mut().unwrap().remove(field);
+        }
+    }
     fs::write(&trial_path, serde_json::to_vec_pretty(&trial).unwrap()).unwrap();
     root
 }
@@ -461,8 +542,7 @@ fn harbor_ingest_persists_canonical_kwargs_and_allowed_host_digests() {
         "thinking": "high",
         "composition": "controlled_raw"
     });
-    request["adapter_payload"]["agent_allowed_hosts"] =
-        serde_json::json!(["mint.tail5f5eb4.ts.net"]);
+    request["adapter_payload"]["agent_allowed_hosts"] = serde_json::json!(["mint-gateway"]);
     fs::write(&request_path, serde_json::to_vec_pretty(&request).unwrap()).unwrap();
     let db = root.join("runs.sqlite");
     let output = run_ingest(
@@ -621,7 +701,7 @@ fn harbor_ingest_persists_native_provider_auth_failure_without_grader() {
     let result_path = root.join("result.json");
     let mut result: Value =
         serde_json::from_str(&fs::read_to_string(&result_path).unwrap()).unwrap();
-    let mint_host = "mint.tail5f5eb4.ts.net";
+    let mint_host = "mint-gateway";
     let request_path = root.join("request.json");
     let mut request: Value =
         serde_json::from_str(&fs::read_to_string(&request_path).unwrap()).unwrap();
@@ -635,12 +715,12 @@ fn harbor_ingest_persists_native_provider_auth_failure_without_grader() {
     result["adapter_payload"]["cell_kind"] = Value::String("native_default".to_string());
     result["adapter_payload"]["composition"] = Value::String("native_default".to_string());
     result["adapter_payload"]["baseline_id"] = Value::String(format!("sha256:{}", "a".repeat(64)));
-    result["adapter_payload"]["network_mode"] = Value::String("no-network".to_string());
+    result["adapter_payload"]["network_mode"] = Value::String("public".to_string());
     result["adapter_payload"]["transport_network_mode"] = Value::String("allowlist".to_string());
     result["adapter_payload"]["network_enforcement"] =
-        Value::String("harbor_agent_allowlist_mint".to_string());
+        Value::String("docker_internal_mint_gateway".to_string());
     result["adapter_payload"]["task_network_enforcement"] =
-        Value::String("docker_no_network".to_string());
+        Value::String("docker_internal_network".to_string());
     result["adapter_payload"]["agent_kwargs"] =
         serde_json::json!({"composition": "native_default"});
     result["adapter_payload"]["agent_allowed_hosts"] = serde_json::json!([mint_host]);
@@ -659,10 +739,13 @@ fn harbor_ingest_persists_native_provider_auth_failure_without_grader() {
     }
     let trial_path = root.join("trial.json");
     let mut trial: Value = serde_json::from_str(&fs::read_to_string(&trial_path).unwrap()).unwrap();
-    trial["network_mode"] = Value::String("no-network".to_string());
+    trial["network_mode"] = Value::String("public".to_string());
     trial["transport_network_mode"] = Value::String("allowlist".to_string());
-    trial["network_enforcement"] = Value::String("harbor_agent_allowlist_mint".to_string());
-    trial["task_network_enforcement"] = Value::String("docker_no_network".to_string());
+    trial["network_enforcement"] = Value::String("docker_internal_mint_gateway".to_string());
+    trial["task_network_enforcement"] = Value::String("docker_internal_network".to_string());
+    trial.as_object_mut().unwrap().remove("row_id");
+    trial.as_object_mut().unwrap().remove("cohort_id");
+    trial["baseline_id"] = result["adapter_payload"]["baseline_id"].clone();
 
     result["status"] = Value::String("execution_error".to_string());
     result["output"] = Value::Null;
@@ -754,9 +837,12 @@ fn harbor_ingest_persists_native_provider_auth_failure_without_grader() {
     assert_eq!(receipt["transport_network_mode"], "allowlist");
     assert_eq!(
         receipt["network_enforcement"],
-        "harbor_agent_allowlist_mint"
+        "docker_internal_mint_gateway"
     );
-    assert_eq!(receipt["task_network_enforcement"], "docker_no_network");
+    assert_eq!(
+        receipt["task_network_enforcement"],
+        "docker_internal_network"
+    );
     assert_eq!(receipt["failure_class"], "provider");
     assert_eq!(receipt["failure_stage"], "launch");
     assert_eq!(receipt["failure_code"], "provider_authentication_failed");
@@ -922,6 +1008,52 @@ fn harbor_ingest_rejects_malformed_failure_fields() {
     let _ = fs::remove_dir_all(root);
 }
 #[test]
+fn harbor_ingest_maps_infrastructure_errors_to_non_provider_classes() {
+    let source = fixture_root();
+    for (code, status, class, stage) in [
+        ("ambient_credentials_refused", "refused", "scope", "launch"),
+        ("sandbox_unavailable", "refused", "harness", "launch"),
+        ("filesystem_authority_refused", "refused", "scope", "launch"),
+        ("network_allowlist_refused", "refused", "route", "launch"),
+        ("credential_authority_refused", "refused", "scope", "launch"),
+        ("malformed_output", "malformed_output", "receipt", "collect"),
+    ] {
+        let root = variant_root(
+            &source,
+            code,
+            "trial.json",
+            &format!("census-trial-{code}"),
+            &format!("census-run-{code}"),
+        );
+        let result_path = root.join("result.json");
+        let mut result: Value =
+            serde_json::from_str(&fs::read_to_string(&result_path).unwrap()).unwrap();
+        result["status"] = Value::String(status.to_string());
+        result["output"] = Value::Null;
+        result["evidence"] = Value::Array(Vec::new());
+        result["error"] = json!({
+            "code": code,
+            "message": "controlled infrastructure failure",
+            "retryable": false,
+            "detail": {}
+        });
+        fs::write(&result_path, serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+        let db = root.join("runs.sqlite");
+        let output = run_ingest(&root, &db, &root.join("trial.json"), &result_path, None);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(receipt["trial_status"], "reliability_failure");
+        assert_eq!(receipt["failure_class"], class);
+        assert_eq!(receipt["failure_stage"], stage);
+        assert_eq!(receipt["failure_code"], code);
+        let _ = fs::remove_dir_all(root);
+    }
+}
+#[test]
 fn harbor_ingest_rejects_typed_grader_schema_and_numbers() {
     let source = fixture_root();
     let root = variant_root(
@@ -983,6 +1115,34 @@ fn harbor_ingest_rejects_typed_grader_schema_and_numbers() {
     );
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("grader_digest"));
+    let _ = fs::remove_dir_all(root);
+}
+#[test]
+fn harbor_ingest_rejects_cross_cell_selector_swap() {
+    let source = fixture_root();
+    let root = variant_root(
+        &source,
+        "grader-selector-swap",
+        "trial.json",
+        "census-trial-grader-selector-swap",
+        "census-run-grader-selector-swap",
+    );
+    let grader_path = root.join("grader.json");
+    let mut grader: Value =
+        serde_json::from_str(&fs::read_to_string(&grader_path).unwrap()).unwrap();
+    grader["row_id"] = Value::String(digest('b'));
+    fs::write(&grader_path, serde_json::to_vec_pretty(&grader).unwrap()).unwrap();
+    let db = root.join("runs.sqlite");
+    let output = run_ingest(
+        &root,
+        &db,
+        &root.join("trial.json"),
+        &root.join("result.json"),
+        Some(&grader_path),
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("row_id"));
+    assert!(!db.exists());
     let _ = fs::remove_dir_all(root);
 }
 

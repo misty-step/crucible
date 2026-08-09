@@ -94,6 +94,40 @@ impl HarborIdentityAggregate {
         Ok(value)
     }
 }
+fn classify_infrastructure_error(
+    status: ExchangeStatus,
+    code: Option<&str>,
+) -> Option<(&'static str, &'static str)> {
+    let code = code.unwrap_or_default();
+    if status == ExchangeStatus::MalformedOutput
+        || matches!(
+            code,
+            "malformed_output" | "invalid_result" | "invalid_evidence"
+        )
+        || code.contains("malformed")
+    {
+        return Some(("receipt", "collect"));
+    }
+    if code.contains("ambient") || code.contains("credential_authority") {
+        return Some(("scope", "launch"));
+    }
+    if code.contains("filesystem_authority")
+        || code.contains("authority_refused")
+        || code == "workspace_missing"
+    {
+        return Some(("scope", "launch"));
+    }
+    if code.contains("network") || code.contains("allowlist") || code.contains("anonymous") {
+        return Some(("route", "launch"));
+    }
+    if code.contains("sandbox") {
+        return Some(("harness", "launch"));
+    }
+    if status == ExchangeStatus::Refused {
+        return Some(("route", "launch"));
+    }
+    None
+}
 
 pub(crate) struct PreparedHarborIngest {
     pub receipt: CanonicalTaskReceipt,
@@ -129,6 +163,11 @@ pub(crate) fn prepare_harbor_ingest(
     validate_harbor_trial_identity(&request, trial.as_value())
         .map_err(|errors| anyhow::anyhow!("Harbor trial identity rejected: {errors:?}"))?;
     let task_id = request.task_id.clone();
+    let trial_task_id =
+        checked_trial_string(&trial, "task_id")?.context("Harbor ingest requires trial task_id")?;
+    if trial_task_id != task_id {
+        bail!("Harbor trial task_id does not match exchange task identity");
+    }
     let payload = result.adapter_payload.as_object();
     let normalized_failure = normalized_failure_fields(payload)?;
     let request_payload = request.adapter_payload.as_object();
@@ -251,6 +290,58 @@ pub(crate) fn prepare_harbor_ingest(
             ],
         )?
         .context("Harbor ingest requires comparison_task_digest")?;
+    let dockerfile_digest = identity
+        .resolve(
+            "dockerfile_digest",
+            [
+                checked_payload_string(request_payload, "dockerfile_digest")?,
+                checked_payload_string(payload, "dockerfile_digest")?,
+                Some(
+                    checked_trial_string(&trial, "dockerfile_digest")?
+                        .context("Harbor ingest requires trial dockerfile_digest")?,
+                ),
+            ],
+        )?
+        .context("Harbor ingest requires dockerfile_digest")?;
+    let gateway_digest = identity
+        .resolve(
+            "gateway_digest",
+            [
+                checked_payload_string(request_payload, "gateway_digest")?,
+                checked_payload_string(payload, "gateway_digest")?,
+                Some(
+                    checked_trial_string(&trial, "gateway_digest")?
+                        .context("Harbor ingest requires trial gateway_digest")?,
+                ),
+            ],
+        )?
+        .context("Harbor ingest requires gateway_digest")?;
+    let gateway_dockerfile_digest = identity
+        .resolve(
+            "gateway_dockerfile_digest",
+            [
+                checked_payload_string(request_payload, "gateway_dockerfile_digest")?,
+                checked_payload_string(payload, "gateway_dockerfile_digest")?,
+                Some(
+                    checked_trial_string(&trial, "gateway_dockerfile_digest")?
+                        .context("Harbor ingest requires trial gateway_dockerfile_digest")?,
+                ),
+            ],
+        )?
+        .context("Harbor ingest requires gateway_dockerfile_digest")?;
+    let compose_digest = identity
+        .resolve(
+            "compose_digest",
+            [
+                checked_payload_string(request_payload, "compose_digest")?,
+                checked_payload_string(payload, "compose_digest")?,
+                Some(
+                    checked_trial_string(&trial, "compose_digest")?
+                        .context("Harbor ingest requires trial compose_digest")?,
+                ),
+            ],
+        )?
+        .context("Harbor ingest requires compose_digest")?;
     let cell_id = identity
         .resolve(
             "cell_id",
@@ -534,6 +625,21 @@ pub(crate) fn prepare_harbor_ingest(
             bail!("Harbor exchange error code must be a lower_snake_case token");
         }
     }
+    let exchange_infrastructure_failure = classify_infrastructure_error(
+        result.status,
+        result.error.as_ref().map(|error| error.code.as_str()),
+    )
+    .map(|(class, stage)| {
+        (
+            class.to_string(),
+            stage.to_string(),
+            result
+                .error
+                .as_ref()
+                .map(|error| error.code.clone())
+                .unwrap_or_else(|| "exchange_refused".to_string()),
+        )
+    });
     let fallback = trial.fields.fallback_used == Some(true)
         || payload
             .and_then(|p| p.get("fallback_used"))
@@ -593,7 +699,8 @@ pub(crate) fn prepare_harbor_ingest(
     } else {
         None
     };
-    let reliability_failure = trial_failure
+    let reliability_failure = exchange_infrastructure_failure
+        .or(trial_failure)
         .or_else(|| normalized_failure.clone())
         .or_else(|| {
             derived_reliability.map(|(class, code)| {
@@ -683,6 +790,7 @@ pub(crate) fn prepare_harbor_ingest(
             checked_payload_string(request_payload, "row_id")?,
             checked_payload_string(payload, "row_id")?,
             checked_trial_string(&trial, "row_id")?,
+            grader_identity_string(grader.as_ref(), "row_id"),
         ],
     )?;
     let cohort_id = identity.resolve(
@@ -692,6 +800,7 @@ pub(crate) fn prepare_harbor_ingest(
             checked_payload_string(request_payload, "cohort_id")?,
             checked_payload_string(payload, "cohort_id")?,
             checked_trial_string(&trial, "cohort_id")?,
+            grader_identity_string(grader.as_ref(), "cohort_id"),
         ],
     )?;
     let baseline_id = identity.resolve(
@@ -701,8 +810,39 @@ pub(crate) fn prepare_harbor_ingest(
             checked_payload_string(request_payload, "baseline_id")?,
             checked_payload_string(payload, "baseline_id")?,
             checked_trial_string(&trial, "baseline_id")?,
+            grader_identity_string(grader.as_ref(), "baseline_id"),
         ],
     )?;
+    validate_selector_source(
+        &cell_kind,
+        "Harbor trial",
+        [
+            checked_trial_string(&trial, "row_id")?.as_deref(),
+            checked_trial_string(&trial, "cohort_id")?.as_deref(),
+            checked_trial_string(&trial, "baseline_id")?.as_deref(),
+        ],
+        [
+            row_id.as_deref(),
+            cohort_id.as_deref(),
+            baseline_id.as_deref(),
+        ],
+    )?;
+    if let Some(grader) = grader.as_ref() {
+        validate_selector_source(
+            &cell_kind,
+            "grader receipt",
+            [
+                grader.row_id.as_deref(),
+                grader.cohort_id.as_deref(),
+                grader.baseline_id.as_deref(),
+            ],
+            [
+                row_id.as_deref(),
+                cohort_id.as_deref(),
+                baseline_id.as_deref(),
+            ],
+        )?;
+    }
     let default_resolution_source = identity.resolve(
         "default_resolution_source",
         [
@@ -737,6 +877,10 @@ pub(crate) fn prepare_harbor_ingest(
         trial_id,
         source_cluster,
         task_id,
+        dockerfile_digest,
+        gateway_digest,
+        gateway_dockerfile_digest,
+        compose_digest,
         task_digest,
         comparison_task_digest,
         task_set_digest,
@@ -904,6 +1048,41 @@ fn checked_trial_string(trial: &HarborTrialInput, key: &str) -> Result<Option<St
         bail!("Harbor trial identity field {key} must not be blank");
     }
     Ok(Some(value.to_string()))
+}
+fn grader_identity_string(grader: Option<&GraderReceipt>, key: &str) -> Option<String> {
+    let grader = grader?;
+    match key {
+        "row_id" => grader.row_id.clone(),
+        "cohort_id" => grader.cohort_id.clone(),
+        "baseline_id" => grader.baseline_id.clone(),
+        _ => None,
+    }
+}
+
+fn validate_selector_source(
+    cell_kind: &str,
+    source: &str,
+    selectors: [Option<&str>; 3],
+    expected: [Option<&str>; 3],
+) -> Result<()> {
+    let [row_id, cohort_id, baseline_id] = selectors;
+    match cell_kind {
+        "controlled" => {
+            if row_id.is_none() || cohort_id.is_none() || baseline_id.is_some() {
+                bail!("{source} must carry exactly controlled row_id/cohort_id");
+            }
+        }
+        "native_default" => {
+            if baseline_id.is_none() || row_id.is_some() || cohort_id.is_some() {
+                bail!("{source} must carry exactly native baseline_id");
+            }
+        }
+        other => bail!("unsupported census cell_kind {other:?}"),
+    }
+    if selectors != expected {
+        bail!("{source} selector identity does not match the bound cell");
+    }
+    Ok(())
 }
 
 fn checked_payload_u64(

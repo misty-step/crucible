@@ -11,11 +11,7 @@ from typing import Any, Iterable, Iterator
 from . import AdapterSetupError
 
 
-MINT_OPENROUTER_BASE_URL = (
-    "http://mint.tail5f5eb4.ts.net:4949/proxy/https/openrouter.ai/api/v1"
-)
 MINT_GATEWAY_BASE_URL = "http://mint-gateway:4949/proxy/https/openrouter.ai/api/v1"
-MINT_BASE_URLS = (MINT_OPENROUTER_BASE_URL, MINT_GATEWAY_BASE_URL)
 MINT_OPENROUTER_MARKER = "__mint.openrouter.default__"
 
 PROCESS_GUARD = "/usr/local/bin/crucible-process-guard"
@@ -45,16 +41,16 @@ def parse_openrouter_model(model_name: str | None) -> tuple[str, str]:
     return provider, model
 
 
-def validate_mint_base_url(value: str | None) -> str:
-    if value is None:
-        return MINT_OPENROUTER_BASE_URL
-    if value not in MINT_BASE_URLS:
-        choices = ", ".join(MINT_BASE_URLS)
-        raise ValueError(f"mint_base_url must be one of: {choices}")
+def validate_mint_base_url(value: str) -> str:
+    if value != MINT_GATEWAY_BASE_URL:
+        raise ValueError(
+            "mint_base_url is required and must be "
+            f"{MINT_GATEWAY_BASE_URL}"
+        )
     return value
 
 
-def mint_environment(*, mint_base_url: str | None = None) -> dict[str, str]:
+def mint_environment(*, mint_base_url: str) -> dict[str, str]:
     return {
         "OPENROUTER_API_KEY": MINT_OPENROUTER_MARKER,
         "OPENROUTER_BASE_URL": validate_mint_base_url(mint_base_url),
@@ -90,7 +86,7 @@ def models_json(
     model_name: str,
     reasoning_level: str,
     *,
-    mint_base_url: str | None = None,
+    mint_base_url: str,
 ) -> str:
     """Render the private, exact-model catalog used by controlled runs."""
     _, model = parse_openrouter_model(model_name)
@@ -121,7 +117,7 @@ def models_json(
     ) + "\n"
 
 
-def config_digest(settings: str, catalog: str = "", *, mint_base_url: str | None = None) -> str:
+def config_digest(settings: str, catalog: str = "", *, mint_base_url: str) -> str:
     identity = {"settings": settings, "catalog": catalog, "mint_base_url": validate_mint_base_url(mint_base_url)}
     return sha256_text(json.dumps(identity, sort_keys=True, separators=(",", ":")))
 
@@ -338,7 +334,7 @@ class AdapterBase:
         *args,
         composition: str | None = None,
         thinking: str | None = None,
-        mint_base_url: str | None = None,
+        mint_base_url: str,
         **kwargs,
     ):
         self._composition = validate_composition(composition)

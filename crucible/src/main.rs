@@ -659,6 +659,19 @@ enum RunsCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Render and persist the frozen six-cell controlled harness census comparison.
+    CompareCensus {
+        /// SQLite run ledger path. Defaults to CRUCIBLE_DB when set and
+        /// non-empty, else the local gitignored run store.
+        #[arg(long, value_name = "PATH")]
+        db: Option<PathBuf>,
+        /// Census campaign identity to compare.
+        #[arg(long, value_name = "ID")]
+        campaign_id: String,
+        /// Emit stable JSON instead of a readable cell report.
+        #[arg(long)]
+        json: bool,
+    },
     /// Query a judge's standing calibration licence by its licence key (the
     /// `licence_key` field on a `crucible.calibration_record.v1`, or the
     /// value logged in an agentic-judge run's notes) — "is this exact judge
@@ -1217,6 +1230,19 @@ fn run_runs(command: RunsCommand) -> anyhow::Result<()> {
                 }
             }
         }
+        RunsCommand::CompareCensus {
+            db,
+            campaign_id,
+            json,
+        } => {
+            let db = db.unwrap_or_else(run_store::default_db_path);
+            let comparison = run_store::compare_census(&db, &campaign_id)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&comparison)?);
+            } else {
+                print_census_comparison(&comparison);
+            }
+        }
         RunsCommand::JudgeStatus {
             licence_key,
             db,
@@ -1480,6 +1506,68 @@ pub(crate) fn print_config_comparison(comparison: &run_store::ConfigComparison) 
         }
     }
     println!("  note      {}", comparison.note);
+}
+
+fn print_census_comparison(comparison: &run_store::CensusComparison) {
+    println!("crucible runs compare-census");
+    println!("  db          {}", comparison.db);
+    println!("  campaign    {}", comparison.campaign_id);
+    println!(
+        "  cohort      {}",
+        comparison.cohort_id.as_deref().unwrap_or("mixed/unknown")
+    );
+    println!(
+        "  task_set    {}",
+        comparison
+            .task_set_digest
+            .as_deref()
+            .unwrap_or("mixed/unknown")
+    );
+    println!(
+        "  attribution {}  scope={}",
+        comparison.attribution, comparison.scope
+    );
+    println!(
+        "  verdict    resolution={} noise_floor={}",
+        comparison.resolution, comparison.noise_floor_verdict
+    );
+    println!(
+        "  eligible   {}  cells={}/{}",
+        comparison.eligible, comparison.present_cell_count, comparison.expected_cell_count
+    );
+    for cell in &comparison.cells {
+        let point = cell
+            .point
+            .map(|value| format!("{value:.4}"))
+            .unwrap_or_else(|| "n/a".to_string());
+        println!(
+            "  cell        {} {} {}  score={}/{} point={} eligible={}",
+            cell.harness,
+            cell.composition,
+            cell.cell_run_id,
+            cell.successes,
+            cell.n,
+            point,
+            cell.eligible
+        );
+        if !cell.eligibility_reasons.is_empty() {
+            println!("              {}", cell.eligibility_reasons.join(", "));
+        }
+    }
+    for pair in &comparison.harness_comparisons {
+        println!(
+            "  pair        {} raw={} enriched={} delta={:+.4} CI=[{:+.4}, {:+.4}] n={} {}",
+            pair.harness,
+            pair.raw_cell_run_id,
+            pair.enriched_cell_run_id,
+            pair.point_delta,
+            pair.interval.lower,
+            pair.interval.upper,
+            pair.shared_task_count,
+            pair.noise_floor_verdict,
+        );
+    }
+    println!("  note        {}", comparison.note);
 }
 
 /// One line reporting Kotawala's resolution ratio and MDE (arXiv:2605.30315)
