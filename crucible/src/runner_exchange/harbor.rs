@@ -121,6 +121,22 @@ fn classify_infrastructure_error(
     }
     None
 }
+fn classify_canonical_reliability(code: &str) -> Option<(&'static str, &'static str)> {
+    harbor_reliability_policy(code)?;
+    if code.starts_with("provider_") {
+        Some(("provider", "run"))
+    } else if matches!(code, "adapter_timeout" | "harbor_timeout") {
+        Some(("timeout", "run"))
+    } else if code.starts_with("verifier_") {
+        Some(("harness", "grade"))
+    } else if matches!(code, "harbor_job_setup_failed" | "harbor_spawn_failed") {
+        Some(("harness", "launch"))
+    } else if code.starts_with("harbor_") {
+        Some(("harness", "collect"))
+    } else {
+        None
+    }
+}
 
 pub(crate) struct PreparedHarborIngest {
     pub receipt: CanonicalTaskReceipt,
@@ -677,11 +693,8 @@ pub(crate) fn prepare_harbor_ingest(
         Some(("scope", "confinement_violation"))
     } else if harbor_exception {
         let failure = harbor_reliability.context("Harbor exception lacks reliability detail")?;
-        let class = if failure.code.contains("timeout") {
-            "timeout"
-        } else {
-            "provider"
-        };
+        let (class, _) = classify_canonical_reliability(failure.code)
+            .context("Harbor exception has an unsupported reliability code")?;
         Some((class, failure.code))
     } else if trial_failure.is_some() {
         None
@@ -692,7 +705,9 @@ pub(crate) fn prepare_harbor_ingest(
     } else if result.status == ExchangeStatus::Success && response_identity_verified != Some(true) {
         Some(("receipt", "response_identity_unverified"))
     } else if let Some(error) = result.error.as_ref() {
-        let class = if error.code.contains("fallback") {
+        let class = if let Some((class, _)) = classify_canonical_reliability(&error.code) {
+            class
+        } else if error.code.contains("fallback") {
             "fallback"
         } else if error.code.contains("timeout") {
             "timeout"
@@ -721,14 +736,37 @@ pub(crate) fn prepare_harbor_ingest(
     ])?;
     let reliability_failure = explicit_failure.or_else(|| {
         derived_reliability.map(|(class, code)| {
-            let stage = if code.starts_with("verifier_") || code.starts_with("grader_") {
-                "grade"
-            } else {
-                "collect"
-            };
+            let stage = classify_canonical_reliability(code)
+                .map(|(_, stage)| stage)
+                .unwrap_or_else(|| {
+                    if code.starts_with("verifier_") || code.starts_with("grader_") {
+                        "grade"
+                    } else {
+                        "collect"
+                    }
+                });
             (class.to_string(), stage.to_string(), code.to_string())
         })
     });
+    if let Some((class, stage, code)) = reliability_failure.as_ref() {
+        if let Some((expected_class, expected_stage)) = classify_canonical_reliability(code) {
+            if class.as_str() != expected_class || stage.as_str() != expected_stage {
+                bail!(
+                    "Harbor reliability envelope contradicts canonical code {code:?}: expected {expected_class}/{expected_stage}, got {class}/{stage}"
+                );
+            }
+            if let Some(error) = result.error.as_ref() {
+                let (_, expected_retryable) = harbor_reliability_policy(code)
+                    .expect("canonical Harbor reliability classification has a policy");
+                if error.retryable != expected_retryable {
+                    bail!(
+                        "Harbor exchange error retryable contradicts canonical code {code:?}: expected {expected_retryable}, got {}",
+                        error.retryable
+                    );
+                }
+            }
+        }
+    }
     if trial.fields.trial_status.as_deref() == Some("reliability_failure")
         && reliability_failure.is_none()
     {

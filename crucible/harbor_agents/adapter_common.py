@@ -374,7 +374,7 @@ class AdapterBase:
         return (
             f"set -eu; {self._VERSION_PATH}command -v {self.BINARY_NAME} >/dev/null; "
             f'observed="$({self.BINARY_NAME} --version 2>&1)"; '
-            f"printf '%s\\n' \"$observed\" | tr '[:space:]' '\\n' | grep -Fqx -- {expected} || "
+            f"printf '%s\\n' \"$observed\" | tr '/[:space:]' '\\n' | grep -Fqx -- {expected} || "
             f"{{ printf '%s\\n' {label} \"$observed\" >&2; exit 78; }}"
         )
 

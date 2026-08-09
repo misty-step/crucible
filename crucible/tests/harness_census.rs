@@ -251,33 +251,40 @@ fn cell_task_root(
         candidate["model"]["provider"].as_str().unwrap(),
         candidate["model"]["name"].as_str().unwrap()
     );
-    let task_specs = if task_id.starts_with("task-") {
-        vec![
-            ("task-a", digest('1'), digest('a')),
-            ("task-b", digest('2'), digest('b')),
-            ("task-c", digest('3'), digest('c')),
-        ]
-    } else if task_id.starts_with("quality-") || task_id == "reliability" {
-        vec![
-            ("quality-a", digest('1'), digest('a')),
-            ("quality-b", digest('2'), digest('b')),
-            ("reliability", digest('3'), digest('c')),
-        ]
-    } else {
-        vec![
-            (
-                task_id,
-                task_digest.to_string(),
-                comparison_task_digest.to_string(),
-            ),
-            ("placeholder-b", digest('b'), digest('b')),
-            ("placeholder-c", digest('c'), digest('c')),
-        ]
+    let staged_tasks = |stage_cell_id: &str| {
+        let task_specs = if task_id.starts_with("task-") {
+            let execution_digests = if stage_cell_id == "enriched" {
+                [digest('4'), digest('5'), digest('6')]
+            } else {
+                [digest('1'), digest('2'), digest('3')]
+            };
+            vec![
+                ("task-a", execution_digests[0].clone(), digest('a')),
+                ("task-b", execution_digests[1].clone(), digest('b')),
+                ("task-c", execution_digests[2].clone(), digest('c')),
+            ]
+        } else if task_id.starts_with("quality-") || task_id == "reliability" {
+            vec![
+                ("quality-a", digest('1'), digest('a')),
+                ("quality-b", digest('2'), digest('b')),
+                ("reliability", digest('3'), digest('c')),
+            ]
+        } else {
+            vec![
+                (
+                    task_id,
+                    task_digest.to_string(),
+                    comparison_task_digest.to_string(),
+                ),
+                ("placeholder-b", digest('b'), digest('b')),
+                ("placeholder-c", digest('c'), digest('c')),
+            ]
+        };
+        task_specs
+            .into_iter()
+            .map(|(id, task, comparison)| json!({"task_id": id, "task_digest": task, "comparison_task_digest": comparison, "dockerfile_digest": payload["dockerfile_digest"], "gateway_digest": payload["gateway_digest"], "gateway_dockerfile_digest": payload["gateway_dockerfile_digest"], "compose_digest": payload["compose_digest"], "source_cluster": cluster, "context_manifest_digest": payload["context_manifest_digest"], "context_pack_digest": payload["context_pack_digest"], "context_digest": payload["context_digest"], "skill_digest": payload["skill_digest"], "grader_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}))
+            .collect::<Vec<_>>()
     };
-    let staged_tasks = task_specs
-        .into_iter()
-        .map(|(id, task, comparison)| json!({"task_id": id, "task_digest": task, "comparison_task_digest": comparison, "dockerfile_digest": payload["dockerfile_digest"], "gateway_digest": payload["gateway_digest"], "gateway_dockerfile_digest": payload["gateway_dockerfile_digest"], "compose_digest": payload["compose_digest"], "source_cluster": cluster, "context_manifest_digest": payload["context_manifest_digest"], "context_pack_digest": payload["context_pack_digest"], "context_digest": payload["context_digest"], "skill_digest": payload["skill_digest"], "grader_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}))
-        .collect::<Vec<_>>();
     let stage_summary = |stage_cell_id: &str, stage_composition: &str| {
         let stage_kwargs = json!({"composition": stage_composition, "thinking": "high"});
         let stage_composition_digest = digest(if stage_composition.ends_with("enriched") {
@@ -309,13 +316,13 @@ fn cell_task_root(
         ] {
             stage_cells.insert(
                 stage_cell_id.to_string(),
-                json!({"summary": stage_summary(stage_cell_id, stage_composition), "tasks": staged_tasks.clone()}),
+                json!({"summary": stage_summary(stage_cell_id, stage_composition), "tasks": staged_tasks(stage_cell_id)}),
             );
         }
     } else {
         stage_cells.insert(
             cell_id.to_string(),
-            json!({"summary": stage_summary(cell_id, composition), "tasks": staged_tasks}),
+            json!({"summary": stage_summary(cell_id, composition), "tasks": staged_tasks(cell_id)}),
         );
     }
     let stage = json!({"schema_version": "harness_census.stage_manifest.v1", "campaign_id": "harness-census-v0", "cells": stage_cells});
@@ -769,7 +776,7 @@ fn harbor_ingest_persists_native_provider_auth_failure_without_grader() {
         "detail": {}
     });
     result["adapter_payload"]["failure_class"] = Value::String("provider".to_string());
-    result["adapter_payload"]["failure_stage"] = Value::String("launch".to_string());
+    result["adapter_payload"]["failure_stage"] = Value::String("run".to_string());
     result["adapter_payload"]["failure_code"] =
         Value::String("provider_authentication_failed".to_string());
     let stage_path = root.join("stage-manifest.json");
@@ -857,7 +864,7 @@ fn harbor_ingest_persists_native_provider_auth_failure_without_grader() {
         "docker_internal_network"
     );
     assert_eq!(receipt["failure_class"], "provider");
-    assert_eq!(receipt["failure_stage"], "launch");
+    assert_eq!(receipt["failure_stage"], "run");
     assert_eq!(receipt["failure_code"], "provider_authentication_failed");
     for field in [
         "hard_pass",
@@ -1021,15 +1028,80 @@ fn harbor_ingest_rejects_malformed_failure_fields() {
     let _ = fs::remove_dir_all(root);
 }
 #[test]
-fn harbor_ingest_maps_infrastructure_errors_to_non_provider_classes() {
+fn harbor_ingest_maps_infrastructure_and_canonical_errors() {
     let source = fixture_root();
-    for (code, status, class, stage) in [
-        ("ambient_credentials_refused", "refused", "scope", "launch"),
-        ("sandbox_unavailable", "refused", "harness", "launch"),
-        ("filesystem_authority_refused", "refused", "scope", "launch"),
-        ("network_allowlist_refused", "refused", "route", "launch"),
-        ("credential_authority_refused", "refused", "scope", "launch"),
-        ("malformed_output", "malformed_output", "receipt", "collect"),
+    for (code, status, class, stage, retryable) in [
+        (
+            "ambient_credentials_refused",
+            "refused",
+            "scope",
+            "launch",
+            false,
+        ),
+        ("sandbox_unavailable", "refused", "harness", "launch", false),
+        (
+            "filesystem_authority_refused",
+            "refused",
+            "scope",
+            "launch",
+            false,
+        ),
+        (
+            "network_allowlist_refused",
+            "refused",
+            "route",
+            "launch",
+            false,
+        ),
+        (
+            "credential_authority_refused",
+            "refused",
+            "scope",
+            "launch",
+            false,
+        ),
+        (
+            "malformed_output",
+            "malformed_output",
+            "receipt",
+            "collect",
+            false,
+        ),
+        (
+            "provider_authentication_failed",
+            "execution_error",
+            "provider",
+            "run",
+            false,
+        ),
+        (
+            "provider_budget_exceeded",
+            "execution_error",
+            "provider",
+            "run",
+            false,
+        ),
+        (
+            "provider_rate_limited",
+            "execution_error",
+            "provider",
+            "run",
+            true,
+        ),
+        (
+            "provider_request_failed",
+            "execution_error",
+            "provider",
+            "run",
+            true,
+        ),
+        (
+            "harbor_job_setup_failed",
+            "execution_error",
+            "harness",
+            "launch",
+            false,
+        ),
     ] {
         let root = variant_root(
             &source,
@@ -1047,7 +1119,7 @@ fn harbor_ingest_maps_infrastructure_errors_to_non_provider_classes() {
         result["error"] = json!({
             "code": code,
             "message": "controlled infrastructure failure",
-            "retryable": false,
+            "retryable": retryable,
             "detail": {}
         });
         fs::write(&result_path, serde_json::to_vec_pretty(&result).unwrap()).unwrap();
@@ -1063,6 +1135,15 @@ fn harbor_ingest_maps_infrastructure_errors_to_non_provider_classes() {
         assert_eq!(receipt["failure_class"], class);
         assert_eq!(receipt["failure_stage"], stage);
         assert_eq!(receipt["failure_code"], code);
+        let conn = Connection::open(&db).unwrap();
+        let stored_retryable: i64 = conn
+            .query_row(
+                "SELECT retryable FROM runner_exchange_records LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_retryable != 0, retryable);
         let _ = fs::remove_dir_all(root);
     }
 }
@@ -1359,17 +1440,23 @@ fn census_cells_aggregate_three_tasks_and_refuse_mismatched_stage() {
             .collect::<Vec<_>>(),
     );
     let stage = "sha256:7f68b245bd52db6b3049118ea67a15664931a4ff67633c635bcf4309c7d2603a";
+    let enriched_task_digests = [digest('4'), digest('5'), digest('6')];
     for (cell_id, composition) in [
         ("raw", "controlled_raw"),
         ("enriched", "controlled_enriched"),
     ] {
         for (index, (task_id, comparison_digest, task_digest)) in tasks.iter().enumerate() {
+            let execution_digest = if cell_id == "enriched" {
+                enriched_task_digests[index].as_str()
+            } else {
+                task_digest.as_str()
+            };
             let root = cell_task_root(
                 &source,
                 &format!("{cell_id}-{index}"),
                 cell_id,
                 composition,
-                (task_id, task_digest, comparison_digest),
+                (task_id, execution_digest, comparison_digest),
                 (&set_digest, "cluster", &digest('4'), stage),
             );
             let output = run_ingest(
@@ -1388,6 +1475,21 @@ fn census_cells_aggregate_three_tasks_and_refuse_mismatched_stage() {
         }
     }
     let conn = Connection::open(&db).unwrap();
+    let raw_task_digest: String = conn
+        .query_row(
+            "SELECT task_digest FROM harbor_task_results WHERE run_id = ?1 AND task_id = 'task-a'",
+            ["harness-census-v0--raw"],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let enriched_task_digest: String = conn
+        .query_row(
+            "SELECT task_digest FROM harbor_task_results WHERE run_id = ?1 AND task_id = 'task-a'",
+            ["harness-census-v0--enriched"],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_ne!(raw_task_digest, enriched_task_digest);
     for cell_id in ["raw", "enriched"] {
         let run_id = format!("harness-census-v0--{cell_id}");
         let (n, trusted, status, tasks_count, receipts_count): (
@@ -1623,7 +1725,7 @@ fn harbor_ingest_binds_receipt_to_stage_cell_and_selected_task() {
         &source,
         "stage-identity-task-substitution",
         |stage| {
-            stage["cells"]["cell-001"]["tasks"][0]["task_digest"] = Value::String(digest('z'));
+            stage["cells"]["cell-001"]["tasks"][0]["task_digest"] = Value::String(digest('9'));
         },
         "immutable stage task",
     );

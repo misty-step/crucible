@@ -192,6 +192,15 @@ class AdapterContractTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(mismatch.returncode, 78)
+            binary.write_text("#!/bin/sh\nprintf '%s\\n' 'omp/17.2.11'\n")
+            slash = subprocess.run(
+                ["sh", "-c", agent._version_check_command("17.2.11")],
+                env=environment,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(slash.returncode, 0, slash.stderr)
             binary.write_text("#!/bin/sh\nprintf '%s\\n' 'prime-agent 1.2.3' >&2\n")
             exact = subprocess.run(
                 ["sh", "-c", command],

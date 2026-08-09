@@ -313,12 +313,18 @@ pub struct StoredArtifact {
 /// without adding it to the quality denominator.
 pub(crate) trait TaskOutcome {
     fn task_id(&self) -> &str;
+    fn comparison_task_digest(&self) -> Option<&str> {
+        None
+    }
     fn passed(&self) -> Option<bool>;
 }
 
 impl<T: TaskOutcome + ?Sized> TaskOutcome for &T {
     fn task_id(&self) -> &str {
         (**self).task_id()
+    }
+    fn comparison_task_digest(&self) -> Option<&str> {
+        (**self).comparison_task_digest()
     }
     fn passed(&self) -> Option<bool> {
         (**self).passed()
@@ -377,6 +383,8 @@ pub struct StoredHarborTask {
     pub task_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison_task_digest: Option<String>,
     pub passed: Option<bool>,
     pub reward: Option<f64>,
     pub reward_breakdown_json: Value,
@@ -392,6 +400,9 @@ pub struct StoredHarborTask {
 }
 
 impl TaskOutcome for StoredHarborTask {
+    fn comparison_task_digest(&self) -> Option<&str> {
+        self.comparison_task_digest.as_deref()
+    }
     fn task_id(&self) -> &str {
         &self.task_id
     }
@@ -889,6 +900,7 @@ struct PromptTaskInsert {
 #[derive(Debug, Clone)]
 struct HarborTaskInsert {
     task_id: String,
+    comparison_task_digest: Option<String>,
     quality_eligible: bool,
     passed: bool,
     reward: f64,
@@ -1086,15 +1098,16 @@ pub fn persist_report(db_path: &Path, report: &RunReport) -> Result<PersistedRep
         for task in metadata.harbor_tasks {
             tx.execute(
                 "INSERT INTO harbor_task_results (
-                    run_id, task_id, passed, reward, reward_breakdown_json,
+                    run_id, task_id, comparison_task_digest, passed, reward, reward_breakdown_json,
                     agent_name, harbor_task_ref, latency_ms, verifier_summary,
                     artifacts_json, quality_eligible, reliability_failure_json, evidence_json
                 ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14
                 )",
                 params![
                     run_id,
                     task.task_id,
+                    task.comparison_task_digest,
                     if task.passed { 1i64 } else { 0i64 },
                     task.reward,
                     task.reward_breakdown_json,
@@ -2042,14 +2055,15 @@ pub(crate) fn persist_harbor_trial(
             .cloned()
             .unwrap_or_else(|| serde_json::json!({"reward": reward}));
         tx.execute(
-            "INSERT INTO harbor_task_results (run_id, task_id, task_digest, passed, reward,
+            "INSERT INTO harbor_task_results (run_id, task_id, task_digest, comparison_task_digest, passed, reward,
              reward_breakdown_json, agent_name, harbor_task_ref, latency_ms, verifier_summary,
              artifacts_json, quality_eligible, reliability_failure_json, evidence_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, NULL, ?12)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, NULL, ?13)",
             params![
                 &receipt.cell_run_id,
                 &receipt.task_id,
                 &receipt.task_digest,
+                &receipt.comparison_task_digest,
                 i64::from(receipt.hard_pass == Some(true)),
                 reward,
                 serde_json::to_string(&reward_breakdown)?,
@@ -2903,12 +2917,39 @@ pub fn compare_configs(
             "context_digest",
             "skill_digest",
             "mcp_digest",
-            "task_digest",
             "profile_digest",
         ]
         .into_iter()
         .all(same_field);
-        if !complete || !same_identity || (!composition_changed && !same_treatment_derivatives) {
+        let same_task_identity = {
+            let receipt_identity = |run_id: &str| -> Result<Vec<(String, String)>> {
+                let mut identities = query_census_receipts(&conn, run_id)?
+                    .into_iter()
+                    .map(|receipt| {
+                        (
+                            receipt
+                                .get("task_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            receipt
+                                .get("comparison_task_digest")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                identities.sort();
+                Ok(identities)
+            };
+            receipt_identity(&left_run.run_id)? == receipt_identity(&right_run.run_id)?
+        };
+        if !complete
+            || !same_identity
+            || !same_task_identity
+            || (!composition_changed && !same_treatment_derivatives)
+        {
             return Ok(ConfigComparison {
                 schema_version: RUN_STORE_SCHEMA,
                 db: db_path.display().to_string(),
@@ -3682,6 +3723,7 @@ fn census_pair_identity_match(cells: &[CensusCell]) -> bool {
             pair.len() == 2
                 && pair[0].harness_version == pair[1].harness_version
                 && pair[0].adapter_digest == pair[1].adapter_digest
+                && pair[0].profile_digest == pair[1].profile_digest
                 && pair[0].dockerfile_digest == pair[1].dockerfile_digest
         })
 }
@@ -3746,24 +3788,37 @@ fn census_harness_comparisons(
                 .task_scores
                 .iter()
                 .filter_map(|score| {
-                    score
-                        .task_points
-                        .map(|points| (score.task_id.as_str(), points))
+                    score.task_points.map(|points| {
+                        (
+                            (
+                                score.task_id.as_str(),
+                                score.comparison_task_digest.as_str(),
+                            ),
+                            points,
+                        )
+                    })
                 })
                 .collect::<BTreeMap<_, _>>();
             let enriched_points = enriched
                 .task_scores
                 .iter()
                 .filter_map(|score| {
-                    score
-                        .task_points
-                        .map(|points| (score.task_id.as_str(), points))
+                    score.task_points.map(|points| {
+                        (
+                            (
+                                score.task_id.as_str(),
+                                score.comparison_task_digest.as_str(),
+                            ),
+                            points,
+                        )
+                    })
                 })
                 .collect::<BTreeMap<_, _>>();
             let mut task_deltas = raw_points
                 .iter()
-                .filter_map(|(task_id, raw_points)| {
-                    let enriched_points = *enriched_points.get(*task_id)?;
+                .filter_map(|((task_id, comparison_task_digest), raw_points)| {
+                    let enriched_points =
+                        *enriched_points.get(&(*task_id, *comparison_task_digest))?;
                     Some(CensusTaskPointDelta {
                         task_id: (*task_id).to_string(),
                         raw_points: *raw_points,
@@ -3828,16 +3883,10 @@ fn census_bootstrap_seed(harness: &str) -> u64 {
     )
 }
 
-fn census_task_identity(cell: &CensusCell) -> Vec<(String, String, String)> {
+fn census_task_identity(cell: &CensusCell) -> Vec<(String, String)> {
     cell.task_scores
         .iter()
-        .map(|score| {
-            (
-                score.task_id.clone(),
-                score.task_digest.clone(),
-                score.comparison_task_digest.clone(),
-            )
-        })
+        .map(|score| (score.task_id.clone(), score.comparison_task_digest.clone()))
         .collect()
 }
 
@@ -4181,12 +4230,10 @@ fn prompt_metric_incompatibility(
     })
 }
 
-/// McNemar outcome over the task ids common to both sides, or `None` when
-/// either side is empty or the two share no task id. Generic over
-/// [`TaskOutcome`] (backlog/Powder crucible-034) so the same join/pairing
-/// logic serves every runner kind with a real per-task stored row —
-/// [`StoredPromptTask`] and [`StoredHarborTask`] today — rather than being
-/// duplicated per kind or hardcoded to one.
+/// McNemar outcome over canonical task identities common to both sides, or
+/// `None` when either side is empty or the two share no task identity.
+/// Generic over [`TaskOutcome`] so prompt and Harbor task rows share one
+/// pairing implementation without duplicating runner-specific logic.
 fn paired_mcnemar<T: TaskOutcome>(
     left: &[T],
     right: &[T],
@@ -4195,9 +4242,12 @@ fn paired_mcnemar<T: TaskOutcome>(
     if left.is_empty() || right.is_empty() {
         return None;
     }
-    let right_by_task: HashMap<&str, bool> = right
+    let right_by_task: HashMap<(&str, Option<&str>), bool> = right
         .iter()
-        .filter_map(|task| task.passed().map(|passed| (task.task_id(), passed)))
+        .filter_map(|task| {
+            task.passed()
+                .map(|passed| ((task.task_id(), task.comparison_task_digest()), passed))
+        })
         .collect();
 
     let mut b: u64 = 0; // left passed, right failed
@@ -4207,7 +4257,9 @@ fn paired_mcnemar<T: TaskOutcome>(
         let Some(left_passed) = task.passed() else {
             continue;
         };
-        let Some(&right_passed) = right_by_task.get(task.task_id()) else {
+        let Some(&right_passed) =
+            right_by_task.get(&(task.task_id(), task.comparison_task_digest()))
+        else {
             continue;
         };
         common += 1;
@@ -4395,6 +4447,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
             run_id TEXT NOT NULL REFERENCES run_records(run_id) ON DELETE CASCADE,
             task_id TEXT NOT NULL,
             task_digest TEXT,
+            comparison_task_digest TEXT,
             passed INTEGER NOT NULL,
             reward REAL NOT NULL,
             reward_breakdown_json TEXT NOT NULL,
@@ -4594,6 +4647,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
         ("harness_census_receipts", "cell_id", "TEXT"),
         ("harness_census_receipts", "cell_run_id", "TEXT"),
         ("harness_census_receipts", "task_id", "TEXT"),
+        ("harness_census_receipts", "task_digest", "TEXT"),
         (
             "runner_exchange_records",
             "agent_kwargs_base_digest",
@@ -4605,7 +4659,6 @@ fn init_schema(conn: &Connection) -> Result<()> {
         ("runner_exchange_records", "task_set_size", "INTEGER"),
         ("runner_exchange_records", "retry_policy_digest", "TEXT"),
         ("runner_exchange_records", "comparison_task_digest", "TEXT"),
-        ("harness_census_receipts", "task_digest", "TEXT"),
         ("harness_census_receipts", "task_set_digest", "TEXT"),
         ("harness_census_receipts", "comparison_task_digest", "TEXT"),
         ("harness_census_receipts", "task_set_size", "INTEGER"),
@@ -4619,6 +4672,12 @@ fn init_schema(conn: &Connection) -> Result<()> {
         ensure_column(conn, table, column, declaration)?;
     }
     ensure_column(conn, "harbor_task_results", "task_digest", "TEXT")?;
+    ensure_column(
+        conn,
+        "harbor_task_results",
+        "comparison_task_digest",
+        "TEXT",
+    )?;
     conn.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_census_cell_task\n             ON harness_census_receipts(cell_run_id, task_id);\n         CREATE INDEX IF NOT EXISTS idx_census_cell_run\n             ON harness_census_receipts(cell_run_id, created_at_unix_ms DESC);\n         CREATE UNIQUE INDEX IF NOT EXISTS idx_harbor_cell_task\n             ON harbor_task_results(run_id, task_id);"
     )?;
@@ -5739,6 +5798,10 @@ fn merge_harbor_metadata(metadata: &mut EvidenceMetadata, artifact: &str, value:
             .to_string();
         metadata.harbor_tasks.push(HarborTaskInsert {
             task_id: task_id.to_string(),
+            comparison_task_digest: task
+                .get("comparison_task_digest")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             quality_eligible,
             passed: passed.unwrap_or(false),
             reward: reward.unwrap_or(0.0),
@@ -5888,7 +5951,7 @@ fn query_prompt_tasks(conn: &Connection, run_id: &str) -> Result<Vec<StoredPromp
 fn query_harbor_tasks(conn: &Connection, run_id: &str) -> Result<Vec<StoredHarborTask>> {
     let mut stmt = conn
         .prepare(
-            "SELECT task_id, task_digest, passed, reward, reward_breakdown_json, agent_name,
+            "SELECT task_id, task_digest, comparison_task_digest, passed, reward, reward_breakdown_json, agent_name,
                 harbor_task_ref, latency_ms, verifier_summary, artifacts_json,
                 quality_eligible, reliability_failure_json, evidence_json
              FROM harbor_task_results
@@ -5898,11 +5961,11 @@ fn query_harbor_tasks(conn: &Connection, run_id: &str) -> Result<Vec<StoredHarbo
         .context("preparing harbor task query")?;
     let tasks = stmt
         .query_map(params![run_id], |row| {
-            let reward_breakdown_json: String = row.get(4)?;
-            let artifacts_json: String = row.get(9)?;
-            let quality_eligible = row.get::<_, i64>(10)? != 0;
-            let reliability_failure_json: Option<String> = row.get(11)?;
-            let evidence_json: String = row.get(12)?;
+            let reward_breakdown_json: String = row.get(5)?;
+            let artifacts_json: String = row.get(10)?;
+            let quality_eligible = row.get::<_, i64>(11)? != 0;
+            let reliability_failure_json: Option<String> = row.get(12)?;
+            let evidence_json: String = row.get(13)?;
             let reliability_failure = reliability_failure_json
                 .map(|json| serde_json::from_str(&json))
                 .transpose()
@@ -5910,17 +5973,18 @@ fn query_harbor_tasks(conn: &Connection, run_id: &str) -> Result<Vec<StoredHarbo
             Ok(StoredHarborTask {
                 task_id: row.get(0)?,
                 task_digest: row.get(1)?,
+                comparison_task_digest: row.get(2)?,
                 passed: quality_eligible
-                    .then(|| row.get::<_, i64>(2).map(|value| value != 0))
+                    .then(|| row.get::<_, i64>(3).map(|value| value != 0))
                     .transpose()?,
-                reward: quality_eligible.then(|| row.get(3)).transpose()?,
+                reward: quality_eligible.then(|| row.get(4)).transpose()?,
                 reward_breakdown_json: serde_json::from_str(&reward_breakdown_json)
                     .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?,
                 reliability_failure,
-                agent_name: row.get(5)?,
-                harbor_task_ref: row.get(6)?,
-                latency_ms: opt_i64_to_u64(row.get(7)?),
-                verifier_summary: row.get(8)?,
+                agent_name: row.get(6)?,
+                harbor_task_ref: row.get(7)?,
+                latency_ms: opt_i64_to_u64(row.get(8)?),
+                verifier_summary: row.get(9)?,
                 artifacts: serde_json::from_str(&artifacts_json)
                     .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?,
                 evidence_json: serde_json::from_str(&evidence_json)
@@ -9965,6 +10029,12 @@ mod tests {
         let mut mixed = cell.clone();
         mixed.task_scores[2].comparison_task_digest = "mixed-task-set".to_string();
         assert_ne!(census_task_identity(&cell), census_task_identity(&mixed));
+        let mut execution_drift = cell.clone();
+        execution_drift.task_scores[2].task_digest = "different-execution-digest".to_string();
+        assert_eq!(
+            census_task_identity(&cell),
+            census_task_identity(&execution_drift)
+        );
         let mut cells = Vec::new();
         for harness in ["harness-a", "harness-b", "harness-c"] {
             for (composition, digest) in [
@@ -9991,6 +10061,9 @@ mod tests {
         }
         assert_eq!(cells.len(), 6);
         assert!(cells.iter().all(|candidate| candidate.eligible));
+        let mut profile_mismatch = cells.clone();
+        profile_mismatch[1].profile_digest = "different-profile".to_string();
+        assert!(!census_pair_identity_match(&profile_mismatch));
         let comparisons = census_harness_comparisons(&cells, true);
         assert_eq!(comparisons.len(), 3);
         assert!(comparisons.iter().all(|comparison| {

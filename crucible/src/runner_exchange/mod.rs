@@ -20,9 +20,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use crucible_core::{
-    harbor_outcome, validate_harbor_trial_identity, EvidenceReference, ExchangeError,
-    ExchangeResultProvenance, ExchangeStatus, ExchangeUsage, HarborOutcome, NetworkAuthority,
-    RunnerExchangeRequest, RunnerExchangeResult, HARBOR_TRIAL_RECEIPT_SCHEMA,
+    harbor_outcome, harbor_reliability_policy, validate_harbor_trial_identity, EvidenceReference,
+    ExchangeError, ExchangeResultProvenance, ExchangeStatus, ExchangeUsage, HarborOutcome,
+    NetworkAuthority, RunnerExchangeRequest, RunnerExchangeResult, HARBOR_TRIAL_RECEIPT_SCHEMA,
     RUNNER_EXCHANGE_RESULT_SCHEMA,
 };
 use serde::{Deserialize, Serialize};
