@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use crucible_core::{
     minimum_detectable_effect_paired, required_n_paired, CandidateKind, DeltaVerdict, EvalSpec,
     EvaluationCard, ExchangeStatus, FixtureRef, McnemarOutcome, PairedComparison, Provenance,
@@ -24,6 +24,7 @@ use crucible_core::{
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 use crate::eval_run::{EvalReport, RunReport};
@@ -292,6 +293,9 @@ pub struct RunDetail {
     pub prompt_tasks: Vec<StoredPromptTask>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub harbor_tasks: Vec<StoredHarborTask>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub census_receipts: Vec<Value>,
+    /// Compatibility alias for callers that consumed the first census receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub census_receipt: Option<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1196,6 +1200,115 @@ fn content_ref_path(root: &Path, field: &str, value: &str) -> Result<PathBuf> {
     }
     Ok(path)
 }
+fn canonical_stage_manifest_digest(root: &Path) -> Result<String> {
+    let path = root.join("stage-manifest.json");
+    let value: Value = serde_json::from_slice(
+        &std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?,
+    )
+    .with_context(|| format!("parsing {}", path.display()))?;
+    let bytes = serde_json::to_vec(&value).context("serializing canonical stage manifest")?;
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    Ok(format!("sha256:{:x}", hasher.finalize()))
+}
+fn staged_identity_matches(field: &str, staged: Option<&Value>, receipt: Option<&Value>) -> bool {
+    let staged = staged.filter(|value| !value.is_null());
+    let receipt = receipt.filter(|value| !value.is_null());
+    if field.ends_with("_digest") || matches!(field, "row_id" | "cohort_id" | "baseline_id") {
+        return match (
+            staged.and_then(Value::as_str),
+            receipt.and_then(Value::as_str),
+        ) {
+            (Some(left), Some(right)) => {
+                left.strip_prefix("sha256:").unwrap_or(left)
+                    == right.strip_prefix("sha256:").unwrap_or(right)
+            }
+            _ => staged == receipt,
+        };
+    }
+    staged == receipt
+}
+
+fn validate_staged_receipt_identity(root: &Path, receipt: &CanonicalTaskReceipt) -> Result<()> {
+    let path = root.join("stage-manifest.json");
+    let stage: Value = serde_json::from_slice(
+        &std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?,
+    )
+    .with_context(|| format!("parsing {}", path.display()))?;
+    let cells = stage
+        .get("cells")
+        .and_then(Value::as_object)
+        .context("stage manifest is missing immutable cells")?;
+    let cell = cells
+        .get(&receipt.cell_id)
+        .and_then(Value::as_object)
+        .with_context(|| format!("stage manifest has no cell {:?}", receipt.cell_id))?;
+    let summary = cell
+        .get("summary")
+        .and_then(Value::as_object)
+        .context("stage manifest cell is missing summary")?;
+    let receipt_value = serde_json::to_value(receipt).context("serializing receipt identity")?;
+    for field in [
+        "cell_id",
+        "cell_run_id",
+        "cell_kind",
+        "harness",
+        "harness_version",
+        "composition",
+        "model_requested",
+        "effort_requested",
+        "provider_route_resolved",
+        "provider_effort_resolved",
+        "default_resolution_source",
+        "effort_source",
+        "profile_digest",
+        "task_set_digest",
+        "task_set_size",
+        "retry_policy_digest",
+        "agent_kwargs_base_digest",
+        "agent_kwargs_digest",
+        "agent_allowed_hosts_digest",
+        "composition_digest",
+        "adapter_digest",
+        "mcp_digest",
+        "tool_manifest_digest",
+        "network_mode",
+        "transport_network_mode",
+        "network_enforcement",
+        "task_network_enforcement",
+    ] {
+        if !staged_identity_matches(field, summary.get(field), receipt_value.get(field)) {
+            bail!("census receipt {field} does not match immutable stage cell");
+        }
+    }
+    let tasks = cell
+        .get("tasks")
+        .and_then(Value::as_array)
+        .context("stage manifest cell is missing tasks")?;
+    if tasks.len() != receipt.task_set_size as usize {
+        bail!("census receipt task_set_size does not match immutable stage task set");
+    }
+    let task = tasks
+        .iter()
+        .find(|value| {
+            value.get("task_id").and_then(Value::as_str) == Some(receipt.task_id.as_str())
+        })
+        .context("stage manifest cell has no receipt task")?;
+    for field in [
+        "task_id",
+        "task_digest",
+        "comparison_task_digest",
+        "source_cluster",
+        "context_digest",
+        "skill_digest",
+    ] {
+        if !staged_identity_matches(field, task.get(field), receipt_value.get(field)) {
+            bail!("census receipt {field} does not match immutable stage task");
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn persist_harbor_trial(
     db_path: &Path,
     root: &Path,
@@ -1205,6 +1318,11 @@ pub(crate) fn persist_harbor_trial(
     trial: &Value,
 ) -> Result<PersistedHarborTrial> {
     receipt.validate().context("validating census receipt")?;
+    let actual_stage_manifest_digest = canonical_stage_manifest_digest(root)?;
+    if receipt.stage_manifest_digest != actual_stage_manifest_digest {
+        anyhow::bail!("census receipt stage_manifest_digest identity does not match canonical stage-manifest.json");
+    }
+    validate_staged_receipt_identity(root, receipt)?;
     if receipt.task_id != request.task_id {
         anyhow::bail!("census receipt task identity mismatch");
     }
@@ -1262,6 +1380,9 @@ pub(crate) fn persist_harbor_trial(
     }
     drop(statement);
     if let Some(first) = existing.first() {
+        if first.tool_manifest_digest != receipt.tool_manifest_digest {
+            anyhow::bail!("census cell identity drift in tool_manifest_digest");
+        }
         for (field, expected, actual) in [
             ("cell_id", &first.cell_id, &receipt.cell_id),
             ("cell_run_id", &first.cell_run_id, &receipt.cell_run_id),
@@ -1321,11 +1442,6 @@ pub(crate) fn persist_harbor_trial(
             ),
             ("skill_digest", &first.skill_digest, &receipt.skill_digest),
             ("mcp_digest", &first.mcp_digest, &receipt.mcp_digest),
-            (
-                "tool_manifest_digest",
-                &first.tool_manifest_digest,
-                &receipt.tool_manifest_digest,
-            ),
             ("network_mode", &first.network_mode, &receipt.network_mode),
             (
                 "transport_network_mode",
@@ -2143,7 +2259,8 @@ pub fn show_run(db_path: &Path, run_id: &str) -> Result<RunDetail> {
     let artifacts = query_artifacts(&conn, run_id)?;
     let prompt_tasks = query_prompt_tasks(&conn, run_id)?;
     let harbor_tasks = query_harbor_tasks(&conn, run_id)?;
-    let census_receipt = query_census_receipt(&conn, run_id)?;
+    let census_receipts = query_census_receipts(&conn, run_id)?;
+    let census_receipt = census_receipts.first().cloned();
     let exchange_references = query_exchange_references(&conn, run_id)?;
     let materialization = query_materialization(&conn, run_id)?;
     Ok(RunDetail {
@@ -2153,6 +2270,7 @@ pub fn show_run(db_path: &Path, run_id: &str) -> Result<RunDetail> {
         artifacts,
         prompt_tasks,
         harbor_tasks,
+        census_receipts,
         census_receipt,
         exchange_references,
         run_record: materialization
@@ -2182,7 +2300,9 @@ fn show_receipt_only(conn: &Connection, db_path: &Path, run_id: &str) -> Result<
                 e.git_sha, e.repo
              FROM harness_census_receipts c
              JOIN runner_exchange_records e ON e.record_id = c.exchange_record_id
-             WHERE c.crucible_run_id = ?1",
+             WHERE c.crucible_run_id = ?1 OR c.cell_run_id = ?1
+             ORDER BY c.created_at_unix_ms, c.task_id, c.crucible_run_id
+             LIMIT 1",
             params![run_id],
             |row| {
                 Ok(ReceiptOnlyIdentity {
@@ -2214,8 +2334,8 @@ fn show_receipt_only(conn: &Connection, db_path: &Path, run_id: &str) -> Result<
     else {
         return Ok(None);
     };
-    let census_receipt = query_census_receipt(conn, run_id)?;
-    let Some(census_receipt) = census_receipt else {
+    let census_receipts = query_census_receipts(conn, run_id)?;
+    let Some(census_receipt) = census_receipts.first().cloned() else {
         return Ok(None);
     };
     let response_model = census_receipt
@@ -2307,6 +2427,7 @@ fn show_receipt_only(conn: &Connection, db_path: &Path, run_id: &str) -> Result<
         artifacts: Vec::new(),
         prompt_tasks: Vec::new(),
         harbor_tasks: Vec::new(),
+        census_receipts,
         census_receipt: Some(census_receipt.clone()),
         exchange_references,
         run_record: None,
@@ -2479,12 +2600,24 @@ pub fn compare_configs(
                     .as_ref()
                     .and_then(|value| value.get(key))
         };
-        let complete = left_run.runner_kind == "harbor_task"
+        let complete = left_census_receipt.is_some()
+            && right_census_receipt.is_some()
+            && left_run.runner_kind == "harbor_task"
             && right_run.runner_kind == "harbor_task"
             && left_run.trusted
             && right_run.trusted
             && left_run.cell_status.as_deref() == Some("complete")
-            && right_run.cell_status.as_deref() == Some("complete");
+            && right_run.cell_status.as_deref() == Some("complete")
+            && left_census_receipt
+                .as_ref()
+                .and_then(|value| value.get("task_set_size"))
+                .and_then(Value::as_u64)
+                == Some(3)
+            && right_census_receipt
+                .as_ref()
+                .and_then(|value| value.get("task_set_size"))
+                .and_then(Value::as_u64)
+                == Some(3);
         let same_identity = [
             "campaign_id",
             "stage_manifest_digest",
@@ -2492,13 +2625,36 @@ pub fn compare_configs(
             "task_set_size",
             "retry_policy_digest",
             "agent_kwargs_base_digest",
+            "cohort_id",
+            "model_requested",
+            "effort_requested",
+            "provider_route_resolved",
+            "provider_effort_resolved",
+            "harness",
+            "harness_version",
+            "adapter_digest",
             "tool_manifest_digest",
+            "agent_allowed_hosts_digest",
+            "network_mode",
+            "transport_network_mode",
+            "network_enforcement",
+            "task_network_enforcement",
         ]
         .into_iter()
         .all(same_field);
-        let same_hosts = harbor_identity_value(&left_run.config_id, "agent_allowed_hosts_digest")
-            == harbor_identity_value(&right_run.config_id, "agent_allowed_hosts_digest");
-        if !complete || !same_identity || !same_hosts {
+        let composition_changed = !same_field("composition");
+        let same_treatment_derivatives = [
+            "row_id",
+            "composition_digest",
+            "context_digest",
+            "skill_digest",
+            "mcp_digest",
+            "task_digest",
+            "profile_digest",
+        ]
+        .into_iter()
+        .all(same_field);
+        if !complete || !same_identity || (!composition_changed && !same_treatment_derivatives) {
             return Ok(ConfigComparison {
                 schema_version: RUN_STORE_SCHEMA,
                 db: db_path.display().to_string(),
@@ -2513,7 +2669,7 @@ pub fn compare_configs(
                 resolution: None,
                 class_breakdowns: Vec::new(),
                 comparison_kind: "census_cell_refused",
-                note: "Refused: Harbor census comparisons require two complete trusted cells with matching campaign, stage, task-set, retry, kwargs-base, and host identity.",
+                note: "Refused: Harbor census comparisons require two complete trusted three-task cells with matching cohort, stage, task-set, runtime, network, and resolved identity; only composition treatment derivatives may differ.",
                 response_model_drift_warning: None,
                 attribution,
                 attribution_note,
@@ -4761,20 +4917,26 @@ fn query_harbor_tasks(conn: &Connection, run_id: &str) -> Result<Vec<StoredHarbo
     Ok(tasks)
 }
 
-fn query_census_receipt(conn: &Connection, run_id: &str) -> Result<Option<Value>> {
-    let receipt: Option<String> = conn
-        .query_row(
+fn query_census_receipts(conn: &Connection, run_id: &str) -> Result<Vec<Value>> {
+    let mut statement = conn
+        .prepare(
             "SELECT receipt_json FROM harness_census_receipts
              WHERE crucible_run_id = ?1 OR cell_run_id = ?1
-             ORDER BY created_at_unix_ms LIMIT 1",
-            params![run_id],
-            |row| row.get(0),
+             ORDER BY created_at_unix_ms, task_id, crucible_run_id",
         )
-        .optional()
-        .context("querying census receipt")?;
-    receipt
-        .map(|json| serde_json::from_str(&json).context("parsing census receipt JSON"))
-        .transpose()
+        .context("preparing census receipt query")?;
+    let rows = statement
+        .query_map(params![run_id], |row| row.get::<_, String>(0))
+        .context("querying census receipts")?;
+    rows.map(|row| {
+        let json = row.context("reading census receipt")?;
+        serde_json::from_str(&json).context("parsing census receipt JSON")
+    })
+    .collect()
+}
+
+fn query_census_receipt(conn: &Connection, run_id: &str) -> Result<Option<Value>> {
+    Ok(query_census_receipts(conn, run_id)?.into_iter().next())
 }
 
 fn query_exchange_references(

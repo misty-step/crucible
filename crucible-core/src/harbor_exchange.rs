@@ -101,7 +101,11 @@ pub fn harbor_outcome(trial: &Value) -> HarborOutcome {
     match harbor_reward(trial) {
         Ok(reward) => HarborOutcome::Quality(reward),
         Err(message) => HarborOutcome::Reliability(HarborReliability {
-            code: "verifier_reward_invalid",
+            code: if message.contains("rewards is missing") || message.ends_with("0 entries") {
+                "verifier_reward_missing"
+            } else {
+                "verifier_reward_invalid"
+            },
             retryable: false,
             detail: serde_json::json!({
                 "message": message,
@@ -247,5 +251,29 @@ pub fn harbor_task_result_to_exchange(
         provenance,
         adapter_payload,
         extra: BTreeMap::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_reward_is_reliability_not_quality_failure() {
+        let outcome = harbor_outcome(&serde_json::json!({"verifier_result": {"rewards": {}}}));
+        let HarborOutcome::Reliability(failure) = outcome else {
+            panic!("missing reward was scored")
+        };
+        assert_eq!(failure.code, "verifier_reward_missing");
+    }
+
+    #[test]
+    fn malformed_reward_is_reliability_not_quality_failure() {
+        let outcome =
+            harbor_outcome(&serde_json::json!({"verifier_result": {"rewards": {"reward": "bad"}}}));
+        let HarborOutcome::Reliability(failure) = outcome else {
+            panic!("malformed reward was scored")
+        };
+        assert_eq!(failure.code, "verifier_reward_invalid");
     }
 }

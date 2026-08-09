@@ -160,7 +160,7 @@ fn harbor_outcome_classifies_timeouts_and_invalid_rewards_as_reliability() {
     let HarborOutcome::Reliability(invalid) = harbor_outcome(&invalid) else {
         panic!("invalid verifier output must be reliability")
     };
-    assert_eq!(invalid.code, "verifier_reward_invalid");
+    assert_eq!(invalid.code, "verifier_reward_missing");
     assert!(!invalid.retryable);
 }
 

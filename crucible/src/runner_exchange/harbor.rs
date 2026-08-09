@@ -478,17 +478,15 @@ pub(crate) fn prepare_harbor_ingest(
             ],
         )?
         .context("Harbor ingest requires mcp_digest")?;
-    let tool_manifest_digest = identity
-        .resolve(
-            "tool_manifest_digest",
-            [
-                options.tool_manifest_digest.clone(),
-                checked_payload_string(request_payload, "tool_manifest_digest")?,
-                checked_payload_string(payload, "tool_manifest_digest")?,
-                checked_trial_string(&trial, "tool_manifest_digest")?,
-            ],
-        )?
-        .context("Harbor ingest requires tool_manifest_digest")?;
+    let tool_manifest_digest = identity.resolve(
+        "tool_manifest_digest",
+        [
+            options.tool_manifest_digest.clone(),
+            checked_payload_string(request_payload, "tool_manifest_digest")?,
+            checked_payload_string(payload, "tool_manifest_digest")?,
+            checked_trial_string(&trial, "tool_manifest_digest")?,
+        ],
+    )?;
     let network_mode = identity
         .resolve(
             "network_mode",
@@ -570,7 +568,7 @@ pub(crate) fn prepare_harbor_ingest(
     } else if result.status == ExchangeStatus::Success && harbor_reliability.is_some() {
         let failure =
             harbor_reliability.context("Harbor reward failure lacks reliability detail")?;
-        Some(("verifier", failure.code))
+        Some(("harness", failure.code))
     } else if result.status == ExchangeStatus::Success && response_identity_verified != Some(true) {
         Some(("receipt", "response_identity_unverified"))
     } else if let Some(error) = result.error.as_ref() {
@@ -580,6 +578,12 @@ pub(crate) fn prepare_harbor_ingest(
             "timeout"
         } else if error.code.contains("identity") {
             "receipt"
+        } else if error.code.starts_with("verifier_")
+            || error.code.starts_with("grader_")
+            || error.code.starts_with("harbor_")
+            || error.code.starts_with("adapter_")
+        {
+            "harness"
         } else {
             "provider"
         };
@@ -592,8 +596,14 @@ pub(crate) fn prepare_harbor_ingest(
     let reliability_failure = trial_failure
         .or_else(|| normalized_failure.clone())
         .or_else(|| {
-            derived_reliability
-                .map(|(class, code)| (class.to_string(), "collect".to_string(), code.to_string()))
+            derived_reliability.map(|(class, code)| {
+                let stage = if code.starts_with("verifier_") || code.starts_with("grader_") {
+                    "grade"
+                } else {
+                    "collect"
+                };
+                (class.to_string(), stage.to_string(), code.to_string())
+            })
         });
     if trial.fields.trial_status.as_deref() == Some("reliability_failure")
         && reliability_failure.is_none()
@@ -948,7 +958,12 @@ pub(crate) fn canonical_task_set_digest(pairs: &[(String, String)]) -> Result<St
         .map(|(task_id, comparison_task_digest)| {
             vec![
                 Value::String(task_id),
-                Value::String(comparison_task_digest),
+                Value::String(
+                    comparison_task_digest
+                        .strip_prefix("sha256:")
+                        .unwrap_or(&comparison_task_digest)
+                        .to_string(),
+                ),
             ]
         })
         .collect::<Vec<_>>();

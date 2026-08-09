@@ -255,7 +255,7 @@ pub(crate) struct ReceiptEnvironment {
     pub context_digest: String,
     pub skill_digest: String,
     pub mcp_digest: String,
-    pub tool_manifest_digest: String,
+    pub tool_manifest_digest: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -332,7 +332,8 @@ pub(crate) struct CanonicalTaskReceipt {
     pub context_digest: String,
     pub skill_digest: String,
     pub mcp_digest: String,
-    pub tool_manifest_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_manifest_digest: Option<String>,
     pub network_mode: String,
     pub transport_network_mode: String,
     pub network_enforcement: String,
@@ -451,6 +452,58 @@ fn validate_sha256_digest(field: &str, value: &str) -> Result<()> {
         .with_context(|| format!("census receipt {field} must use sha256:<64 lowercase hex>"))?;
     if !is_hex_len(digest, 64) {
         bail!("census receipt {field} must use sha256:<64 lowercase hex>");
+    }
+    Ok(())
+}
+fn canonical_array_digest(value: &[Value]) -> Result<String> {
+    let bytes = serde_json::to_vec(value).context("serializing census identity array")?;
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    Ok(format!("sha256:{:x}", hasher.finalize()))
+}
+
+fn validate_controlled_identities(receipt: &CanonicalTaskReceipt) -> Result<()> {
+    if receipt.cell_kind != "controlled" {
+        return Ok(());
+    }
+    let model = receipt
+        .model_requested
+        .as_deref()
+        .context("controlled census receipt is missing model_requested")?;
+    let effort = receipt
+        .effort_requested
+        .as_deref()
+        .context("controlled census receipt is missing effort_requested")?;
+    let route = receipt
+        .provider_route_resolved
+        .as_deref()
+        .context("controlled census receipt is missing provider_route_resolved")?;
+    let resolved_effort = receipt
+        .provider_effort_resolved
+        .as_deref()
+        .context("controlled census receipt is missing provider_effort_resolved")?;
+    let expected_row = canonical_array_digest(&[
+        Value::String(receipt.campaign_id.clone()),
+        Value::String(model.to_string()),
+        Value::String(effort.to_string()),
+        Value::String(receipt.harness.clone()),
+        Value::String(receipt.composition.clone()),
+    ])?;
+    if receipt.row_id.as_deref() != Some(expected_row.as_str()) {
+        bail!(
+            "controlled census receipt row_id does not match its identity fields: expected {expected_row}, got {:?}",
+            receipt.row_id
+        );
+    }
+    let expected_cohort = canonical_array_digest(&[
+        Value::String(receipt.campaign_id.clone()),
+        Value::String(model.to_string()),
+        Value::String(effort.to_string()),
+        Value::String(route.to_string()),
+        Value::String(resolved_effort.to_string()),
+    ])?;
+    if receipt.cohort_id.as_deref() != Some(expected_cohort.as_str()) {
+        bail!("controlled census receipt cohort_id does not match its identity fields");
     }
     Ok(())
 }
@@ -625,7 +678,6 @@ impl CanonicalTaskReceipt {
             ("context_digest", &self.context_digest),
             ("skill_digest", &self.skill_digest),
             ("mcp_digest", &self.mcp_digest),
-            ("tool_manifest_digest", &self.tool_manifest_digest),
             ("network_mode", &self.network_mode),
             ("transport_network_mode", &self.transport_network_mode),
             ("network_enforcement", &self.network_enforcement),
@@ -653,7 +705,6 @@ impl CanonicalTaskReceipt {
             ("context_digest", &self.context_digest),
             ("skill_digest", &self.skill_digest),
             ("mcp_digest", &self.mcp_digest),
-            ("tool_manifest_digest", &self.tool_manifest_digest),
         ] {
             validate_sha256_digest(name, value)?;
         }
@@ -661,10 +712,20 @@ impl CanonicalTaskReceipt {
         if self.task_set_size == 0 {
             bail!("census receipt task_set_size must be greater than zero");
         }
+        if self.campaign_id == "harness-census-v0" && self.task_set_size != 3 {
+            bail!("harness-census-v0 receipts require task_set_size=3");
+        }
+        validate_controlled_identities(self)?;
         if self.cell_run_id != format!("{}--{}", self.campaign_id, self.cell_id) {
             bail!("census receipt cell_run_id must equal campaign_id--cell_id");
         }
         let trial_status = TrialStatus::parse(&self.trial_status)?;
+        if trial_status != TrialStatus::ReliabilityFailure && self.tool_manifest_digest.is_none() {
+            bail!("quality census receipt requires observed tool_manifest_digest");
+        }
+        if let Some(value) = self.tool_manifest_digest.as_deref() {
+            validate_sha256_digest("tool_manifest_digest", value)?;
+        }
         for (name, value) in [
             (
                 "runner_exchange_request_ref",

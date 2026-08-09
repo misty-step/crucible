@@ -5,7 +5,7 @@
   "crucible_run_id": "census-run-fallback",
   "source_cluster": "c1",
   "task_name": "iron-forest-go-checkruns-array",
-  "stage_manifest_digest": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+  "stage_manifest_digest": "sha256:3ec297437c951ba51078693d4364b692d4344c9b43c9abf64507d950ef9de1a3",
   "assistant_turns": 2,
   "fallback_used": true,
   "verifier_result": {"rewards": {"reward": 1.0}}

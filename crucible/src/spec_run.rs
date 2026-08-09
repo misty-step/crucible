@@ -766,9 +766,32 @@ fn run_harbor_task(
 /// this machine, with an actionable message instead of a raw spawn failure or
 /// a confusing mid-run Docker error.
 const REQUIRED_HARBOR_VERSION: &str = "0.13.1";
+const HARBOR_SAFE_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "HOME",
+];
+
+fn apply_harbor_environment(command: &mut Command) {
+    command.env_clear();
+    for key in HARBOR_SAFE_ENV_KEYS {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+}
 
 fn check_harbor_available() -> anyhow::Result<String> {
-    let harbor = Command::new("harbor")
+    let mut harbor_command = Command::new("harbor");
+    apply_harbor_environment(&mut harbor_command);
+    let harbor = harbor_command
         .arg("--version")
         .stdin(Stdio::null())
         .output()
@@ -791,7 +814,9 @@ fn check_harbor_available() -> anyhow::Result<String> {
             harbor_version.trim()
         );
     }
-    let docker_ok = Command::new("docker")
+    let mut docker_command = Command::new("docker");
+    apply_harbor_environment(&mut docker_command);
+    let docker_ok = docker_command
         .arg("info")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -996,9 +1021,6 @@ fn harbor_pythonpath(spec_dir: &Path) -> anyhow::Result<std::ffi::OsString> {
     if let Some(repo_root) = spec_dir.parent() {
         paths.push(repo_root.to_path_buf());
     }
-    if let Some(existing) = std::env::var_os("PYTHONPATH") {
-        paths.extend(std::env::split_paths(&existing));
-    }
     std::env::join_paths(paths).context("constructing Harbor child PYTHONPATH")
 }
 
@@ -1011,6 +1033,7 @@ fn build_harbor_command(
     validate_harbor_agent_selection(config)?;
 
     let mut command = Command::new("harbor");
+    apply_harbor_environment(&mut command);
     command.arg("run").arg("-p").arg(task_dir);
     match &config.agent_import_path {
         Some(import_path) => {
@@ -1050,6 +1073,63 @@ fn build_harbor_command(
     Ok(command)
 }
 
+fn harbor_failure_is_retryable(code: &str) -> bool {
+    matches!(
+        code,
+        "provider_request_failed" | "provider_rate_limited" | "adapter_timeout" | "harbor_timeout"
+    )
+}
+
+fn harbor_reliability_result(
+    config: &HarborRunConfig,
+    task: &HarborTaskSpec,
+    task_dir: &Path,
+    jobs_root: &Path,
+    code: &str,
+    message: impl Into<String>,
+    latency_ms: u64,
+) -> anyhow::Result<HarborTaskResult> {
+    let run_dir = jobs_root.join(&task.task_id).join(HARBOR_JOB_NAME);
+    let trial_dir = run_dir.join("_census-reliability");
+    std::fs::create_dir_all(&trial_dir)
+        .with_context(|| format!("creating reliability evidence for task {:?}", task.task_id))?;
+    let message = message.into();
+    let result_json = serde_json::json!({
+        "schema_version": "harness_census.trial_receipt.v1",
+        "task_name": task.task_id,
+        "exception_info": {
+            "exception_type": "HarborReliabilityFailure",
+            "exception_message": message,
+            "reliability_code": code,
+        },
+    });
+    write_json(&trial_dir.join("result.json"), &result_json)?;
+    let log_path = run_dir.join("harbor-run.log");
+    if !log_path.exists() {
+        std::fs::write(&log_path, format!("reliability_code={code}\n{message}\n"))
+            .with_context(|| format!("writing Harbor reliability log {}", log_path.display()))?;
+    }
+    Ok(HarborTaskResult {
+        task_id: task.task_id.clone(),
+        task_dir: task_dir.display().to_string(),
+        agent: config.agent.clone(),
+        harbor_task_ref: task.task_dir.clone(),
+        passed: None,
+        reward: None,
+        reward_breakdown: serde_json::Value::Null,
+        reliability_failure: Some(
+            serde_json::json!({"code": code, "retryable": harbor_failure_is_retryable(code), "detail": {"message": message, "log": log_path.display().to_string()}}),
+        ),
+        latency_ms,
+        verifier_summary: None,
+        artifacts: vec![
+            log_path.display().to_string(),
+            trial_dir.join("result.json").display().to_string(),
+        ],
+        evidence_json: result_json,
+    })
+}
+
 fn run_one_harbor_task(
     config: &HarborRunConfig,
     task: &HarborTaskSpec,
@@ -1058,42 +1138,97 @@ fn run_one_harbor_task(
     spec_dir: Option<&Path>,
 ) -> anyhow::Result<HarborTaskResult> {
     let jobs_dir = jobs_root.join(&task.task_id);
-    // Build and validate the command before creating the job directory or
-    // spawning Harbor, so malformed custom-agent paths fail closed.
-    let mut command = build_harbor_command(config, task_dir, &jobs_dir, spec_dir)?;
-    let job_dir = prepare_harbor_job_dir(jobs_root, &task.task_id)?;
+    let mut command = match build_harbor_command(config, task_dir, &jobs_dir, spec_dir) {
+        Ok(command) => command,
+        Err(error) => {
+            return harbor_reliability_result(
+                config,
+                task,
+                task_dir,
+                jobs_root,
+                "harbor_command_invalid",
+                error.to_string(),
+                0,
+            )
+        }
+    };
+    let job_dir = match prepare_harbor_job_dir(jobs_root, &task.task_id) {
+        Ok(path) => path,
+        Err(error) => {
+            return harbor_reliability_result(
+                config,
+                task,
+                task_dir,
+                jobs_root,
+                "harbor_job_setup_failed",
+                error.to_string(),
+                0,
+            )
+        }
+    };
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
     let started = Instant::now();
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("spawning `harbor run` for task {:?}", task.task_id))?;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return harbor_reliability_result(
+                config,
+                task,
+                task_dir,
+                jobs_root,
+                "harbor_spawn_failed",
+                format!("spawning `harbor run` failed: {error}"),
+                0,
+            )
+        }
+    };
     let timeout_ms = config
         .job_timeout_ms
         .unwrap_or(HARBOR_DEFAULT_JOB_TIMEOUT_MS);
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let timed_out = loop {
-        if let Some(_status) = child
-            .try_wait()
-            .context("checking harbor run subprocess status")?
-        {
-            break false;
+        match child.try_wait() {
+            Ok(Some(_status)) => break false,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break true;
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return harbor_reliability_result(
+                    config,
+                    task,
+                    task_dir,
+                    jobs_root,
+                    "harbor_status_failed",
+                    format!("checking Harbor subprocess status failed: {error}"),
+                    started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+                );
+            }
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            break true;
-        }
-        thread::sleep(Duration::from_millis(50));
     };
-    let output = child
-        .wait_with_output()
-        .context("collecting harbor run subprocess output")?;
+    let output = match child.wait_with_output() {
+        Ok(output) => output,
+        Err(error) => {
+            return harbor_reliability_result(
+                config,
+                task,
+                task_dir,
+                jobs_root,
+                "harbor_output_failed",
+                format!("collecting Harbor subprocess output failed: {error}"),
+                started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+            )
+        }
+    };
     let latency_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
-
     let log_path = jobs_dir.join("harbor-run.log");
     std::fs::write(
         &log_path,
@@ -1101,30 +1236,62 @@ fn run_one_harbor_task(
             "exit_status={:?}\ntimed_out={timed_out}\n--- stdout ---\n{}\n--- stderr ---\n{}\n",
             output.status.code(),
             String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stderr)
         ),
     )
     .with_context(|| format!("writing harbor run log {}", log_path.display()))?;
-
     if timed_out {
-        anyhow::bail!(
-            "harbor run for task {:?} did not finish within {timeout_ms}ms and was killed; see {}",
-            task.task_id,
-            log_path.display()
+        return harbor_reliability_result(
+            config,
+            task,
+            task_dir,
+            jobs_root,
+            "adapter_timeout",
+            format!(
+                "Harbor run exceeded {timeout_ms}ms and was killed; see {}",
+                log_path.display()
+            ),
+            latency_ms,
         );
     }
-
-    let trial_result = read_harbor_trial_result(&job_dir).with_context(|| {
-        format!(
-            "reading harbor trial result for task {:?} under {}",
-            task.task_id,
-            job_dir.display()
-        )
-    })?;
+    if !output.status.success() {
+        return harbor_reliability_result(
+            config,
+            task,
+            task_dir,
+            jobs_root,
+            "harbor_process_failed",
+            format!("Harbor exited unsuccessfully; see {}", log_path.display()),
+            latency_ms,
+        );
+    }
+    let trial_result = match read_harbor_trial_result(&job_dir) {
+        Ok(value) => value,
+        Err(error) => {
+            return harbor_reliability_result(
+                config,
+                task,
+                task_dir,
+                jobs_root,
+                "harbor_trial_missing",
+                error.to_string(),
+                latency_ms,
+            )
+        }
+    };
     let trial_dir = trial_result.trial_dir;
-    ensure_harbor_trial_evidence_readable(&trial_dir)?;
+    if let Err(error) = ensure_harbor_trial_evidence_readable(&trial_dir) {
+        return harbor_reliability_result(
+            config,
+            task,
+            task_dir,
+            jobs_root,
+            "harbor_trial_evidence_unreadable",
+            error.to_string(),
+            latency_ms,
+        );
+    }
     let result_json = trial_result.result_json;
-
     let (passed, reward, reward_breakdown, reliability_failure) = match harbor_outcome(&result_json)
     {
         HarborOutcome::Quality(reward) => (
@@ -1137,25 +1304,20 @@ fn run_one_harbor_task(
             None,
             None,
             serde_json::Value::Null,
-            Some(serde_json::json!({
-                "code": failure.code,
-                "retryable": failure.retryable,
-                "detail": failure.detail,
-            })),
+            Some(
+                serde_json::json!({"code": failure.code, "retryable": failure.retryable, "detail": failure.detail}),
+            ),
         ),
     };
-
     let harbor_task_ref = result_json
         .get("task_name")
         .and_then(serde_json::Value::as_str)
         .unwrap_or(&task.task_dir)
         .to_string();
-
     let verifier_summary =
         std::fs::read_to_string(trial_dir.join("verifier").join("test-stdout.txt"))
             .ok()
             .map(|text| truncate_for_summary(&text, 2000));
-
     let mut artifacts = Vec::new();
     for candidate in ["verifier/reward.txt", "verifier/test-stdout.txt"] {
         let path = trial_dir.join(candidate);
@@ -1167,7 +1329,6 @@ fn run_one_harbor_task(
     if artifacts_manifest.exists() {
         artifacts.push(artifacts_manifest.display().to_string());
     }
-
     Ok(HarborTaskResult {
         task_id: task.task_id.clone(),
         task_dir: task_dir.display().to_string(),
@@ -1198,11 +1359,10 @@ struct HarborTrialResult {
     result_json: serde_json::Value,
 }
 
-/// Locate and read the single trial's `result.json` under a Harbor job
-/// directory. One `harbor run -p <task_dir>` invocation with the default
-/// single attempt produces exactly one trial subdirectory; anything else (no
-/// subdirectory, or more than one) is reported as a distinct, named error
-/// rather than silently picking one.
+/// Locate and read the single trial's `result.json` under a Harbor job.
+/// Missing or duplicated trial directories remain typed execution failures in
+/// `run_one_harbor_task`; malformed JSON keeps its directory and becomes a
+/// reliability-shaped result so later ingest can persist the attempt.
 fn read_harbor_trial_result(job_dir: &Path) -> anyhow::Result<HarborTrialResult> {
     let mut trial_dirs = Vec::new();
     for entry in std::fs::read_dir(job_dir)
@@ -1233,8 +1393,12 @@ fn read_harbor_trial_result(job_dir: &Path) -> anyhow::Result<HarborTrialResult>
             result_path.display()
         )
     })?;
-    let result_json: serde_json::Value = serde_json::from_slice(&bytes)
-        .with_context(|| format!("parsing harbor trial result {}", result_path.display()))?;
+    let result_json: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            serde_json::json!({"schema_version": "harness_census.trial_receipt.v1", "exception_info": {"exception_type": "HarborTrialMalformed", "exception_message": error.to_string(), "reliability_code": "harbor_trial_malformed"}})
+        }
+    };
     Ok(HarborTrialResult {
         trial_dir,
         result_json,
@@ -4079,6 +4243,39 @@ mod tests {
                 .all(|(key, _)| key != std::ffi::OsStr::new("PYTHONPATH")),
             "named Harbor runs must not rewrite PYTHONPATH"
         );
+        for forbidden in [
+            "OPENROUTER_API_KEY",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "SSH_AUTH_SOCK",
+            "DOCKER_CONFIG",
+            "PYTHONPATH",
+        ] {
+            assert!(
+                command
+                    .get_envs()
+                    .all(|(key, _)| key != std::ffi::OsStr::new(forbidden)),
+                "named Harbor runs must omit {forbidden}"
+            );
+        }
+        assert!(
+            command.get_envs().all(|(key, _)| {
+                HARBOR_SAFE_ENV_KEYS
+                    .iter()
+                    .any(|allowed| key == std::ffi::OsStr::new(allowed))
+            }),
+            "named Harbor runs must use only the safe runtime environment"
+        );
+        assert_eq!(
+            command
+                .get_envs()
+                .find(|(key, _)| *key == std::ffi::OsStr::new("PATH"))
+                .and_then(|(_, value)| value),
+            std::env::var_os("PATH").as_deref(),
+            "Harbor command must retain PATH for command lookup"
+        );
     }
 
     #[test]
@@ -4137,14 +4334,38 @@ mod tests {
             .and_then(|(_, value)| value)
             .expect("custom Harbor runs set child-only PYTHONPATH");
         let paths: Vec<PathBuf> = std::env::split_paths(pythonpath).collect();
-        assert_eq!(paths.first(), Some(&spec_dir.to_path_buf()));
-        let expected_repo_root = spec_dir.parent().map(Path::to_path_buf);
-        assert_eq!(paths.get(1), expected_repo_root.as_ref());
-        let inherited_offset = if expected_repo_root.is_some() { 2 } else { 1 };
-        if let Some(existing) = std::env::var_os("PYTHONPATH") {
-            let inherited: Vec<PathBuf> = std::env::split_paths(&existing).collect();
-            assert_eq!(&paths[inherited_offset..], inherited.as_slice());
+        assert_eq!(
+            paths,
+            vec![
+                spec_dir.to_path_buf(),
+                spec_dir.parent().unwrap().to_path_buf()
+            ]
+        );
+        for forbidden in [
+            "OPENROUTER_API_KEY",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "SSH_AUTH_SOCK",
+            "DOCKER_CONFIG",
+        ] {
+            assert!(
+                command
+                    .get_envs()
+                    .all(|(key, _)| key != std::ffi::OsStr::new(forbidden)),
+                "custom Harbor runs must omit {forbidden}"
+            );
         }
+        assert!(
+            command.get_envs().all(|(key, _)| {
+                key == std::ffi::OsStr::new("PYTHONPATH")
+                    || HARBOR_SAFE_ENV_KEYS
+                        .iter()
+                        .any(|allowed| key == std::ffi::OsStr::new(allowed))
+            }),
+            "custom Harbor runs must use only safe runtime keys plus staged PYTHONPATH"
+        );
     }
 
     #[test]

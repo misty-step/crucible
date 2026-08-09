@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rusqlite::Connection;
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::Digest;
 
 fn fixture_root() -> PathBuf {
@@ -53,6 +53,11 @@ fn variant_root(
         fs::copy(source.join(file), root.join(file)).unwrap();
     }
     fs::copy(source.join(trial_name), root.join("trial.json")).unwrap();
+    fs::copy(
+        source.join("stage-manifest.json"),
+        root.join("stage-manifest.json"),
+    )
+    .unwrap();
     for file in ["evidence/final-state.txt", "evidence/transcript.jsonl"] {
         fs::copy(source.join(file), root.join(file)).unwrap();
     }
@@ -77,11 +82,35 @@ fn variant_root(
 fn digest(ch: char) -> String {
     format!("sha256:{}", std::iter::repeat_n(ch, 64).collect::<String>())
 }
+fn identity_digest(values: &[&str]) -> String {
+    let bytes = serde_json::to_vec(values).unwrap();
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(bytes);
+    format!("sha256:{:x}", hasher.finalize())
+}
+fn json_digest(value: &Value) -> String {
+    let bytes = serde_json::to_vec(value).unwrap();
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(bytes);
+    format!("sha256:{:x}", hasher.finalize())
+}
 
 fn task_set_digest(tasks: &[(String, String)]) -> String {
     let mut sorted = tasks.to_vec();
     sorted.sort();
-    let bytes = serde_json::to_vec(&sorted).unwrap();
+    let normalized = sorted
+        .into_iter()
+        .map(|(task, comparison)| {
+            (
+                task,
+                comparison
+                    .strip_prefix("sha256:")
+                    .unwrap_or(&comparison)
+                    .to_string(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let bytes = serde_json::to_vec(&normalized).unwrap();
     let mut hasher = sha2::Sha256::new();
     hasher.update(bytes);
     format!("sha256:{:x}", hasher.finalize())
@@ -113,6 +142,8 @@ fn cell_task_root(
     let mut result: Value =
         serde_json::from_str(&fs::read_to_string(&result_path).unwrap()).unwrap();
     result["exchange_id"] = Value::String(format!("exchange-{cell_id}-{task_id}"));
+    let candidate = result["candidate"].clone();
+    let adapter_digest = result["adapter"]["digest"].clone();
     let payload = result["adapter_payload"].as_object_mut().unwrap();
     payload.insert("cell_id".to_string(), Value::String(cell_id.to_string()));
     payload.insert(
@@ -149,6 +180,26 @@ fn cell_task_root(
         Value::String(composition.to_string()),
     );
     payload.insert(
+        "row_id".to_string(),
+        Value::String(identity_digest(&[
+            "harness-census-v0",
+            "openrouter/deepseek/deepseek-v4-flash-0731",
+            "high",
+            "omp",
+            composition,
+        ])),
+    );
+    payload.insert(
+        "cohort_id".to_string(),
+        Value::String(identity_digest(&[
+            "harness-census-v0",
+            "openrouter/deepseek/deepseek-v4-flash-0731",
+            "high",
+            "openrouter/deepseek/deepseek-v4-flash-0731",
+            "high",
+        ])),
+    );
+    payload.insert(
         "composition_digest".to_string(),
         Value::String(digest(if composition.ends_with("enriched") {
             'e'
@@ -158,13 +209,100 @@ fn cell_task_root(
     );
     payload.get_mut("agent_kwargs").unwrap()["composition"] =
         Value::String(composition.to_string());
+    let model = format!(
+        "{}/{}",
+        candidate["model"]["provider"].as_str().unwrap(),
+        candidate["model"]["name"].as_str().unwrap()
+    );
+    let task_specs = if task_id.starts_with("task-") {
+        vec![
+            ("task-a", digest('1'), digest('a')),
+            ("task-b", digest('2'), digest('b')),
+            ("task-c", digest('3'), digest('c')),
+        ]
+    } else if task_id.starts_with("quality-") || task_id == "reliability" {
+        vec![
+            ("quality-a", digest('1'), digest('a')),
+            ("quality-b", digest('2'), digest('b')),
+            ("reliability", digest('3'), digest('c')),
+        ]
+    } else {
+        vec![
+            (
+                task_id,
+                task_digest.to_string(),
+                comparison_task_digest.to_string(),
+            ),
+            ("placeholder-b", digest('b'), digest('b')),
+            ("placeholder-c", digest('c'), digest('c')),
+        ]
+    };
+    let staged_tasks = task_specs
+        .into_iter()
+        .map(|(id, task, comparison)| json!({"task_id": id, "task_digest": task, "comparison_task_digest": comparison, "source_cluster": cluster, "context_digest": payload["context_digest"], "skill_digest": payload["skill_digest"]}))
+        .collect::<Vec<_>>();
+    let stage_summary = |stage_cell_id: &str, stage_composition: &str| {
+        let stage_kwargs = json!({"composition": stage_composition, "thinking": "high"});
+        let stage_composition_digest = digest(if stage_composition.ends_with("enriched") {
+            'e'
+        } else {
+            'd'
+        });
+        json!({
+            "cell_id": stage_cell_id, "cell_run_id": format!("harness-census-v0--{stage_cell_id}"), "cell_kind": "controlled",
+            "harness": "omp", "harness_version": "17.2.11", "composition": stage_composition,
+            "model_requested": model, "effort_requested": candidate["reasoning_effort"],
+            "provider_route_resolved": payload["provider_route_resolved"], "provider_effort_resolved": payload["provider_effort_resolved"],
+            "default_resolution_source": Value::Null, "effort_source": payload["effort_source"],
+            "row_id": identity_digest(&["harness-census-v0", "openrouter/deepseek/deepseek-v4-flash-0731", "high", "omp", stage_composition]),
+            "cohort_id": payload["cohort_id"], "baseline_id": Value::Null,
+            "profile_digest": payload["profile_digest"], "task_set_digest": payload["task_set_digest"], "task_set_size": 3,
+            "retry_policy_digest": payload["retry_policy_digest"], "agent_kwargs_base_digest": json_digest(&json!({})),
+            "agent_kwargs_digest": json_digest(&stage_kwargs), "agent_allowed_hosts_digest": json_digest(&payload["agent_allowed_hosts"]),
+            "composition_digest": stage_composition_digest, "adapter_digest": adapter_digest, "mcp_digest": payload["mcp_digest"], "tool_manifest_digest": payload["tool_manifest_digest"],
+            "network_mode": payload["network_mode"], "transport_network_mode": payload["transport_network_mode"], "network_enforcement": payload["network_enforcement"], "task_network_enforcement": payload["task_network_enforcement"]
+        })
+    };
+    let mut stage_cells = serde_json::Map::new();
+    if matches!(cell_id, "raw" | "enriched") {
+        for (stage_cell_id, stage_composition) in [
+            ("raw", "controlled_raw"),
+            ("enriched", "controlled_enriched"),
+        ] {
+            stage_cells.insert(
+                stage_cell_id.to_string(),
+                json!({"summary": stage_summary(stage_cell_id, stage_composition), "tasks": staged_tasks.clone()}),
+            );
+        }
+    } else {
+        stage_cells.insert(
+            cell_id.to_string(),
+            json!({"summary": stage_summary(cell_id, composition), "tasks": staged_tasks}),
+        );
+    }
+    let stage = json!({"schema_version": "harness_census.stage_manifest.v1", "campaign_id": "harness-census-v0", "cells": stage_cells});
+    let actual_stage_digest = json_digest(&stage);
+    fs::write(
+        root.join("stage-manifest.json"),
+        serde_json::to_vec_pretty(&stage).unwrap(),
+    )
+    .unwrap();
+    let bound_stage_digest = if stage_manifest_digest == digest('a') {
+        stage_manifest_digest.to_string()
+    } else {
+        actual_stage_digest
+    };
+    payload.insert(
+        "stage_manifest_digest".to_string(),
+        Value::String(bound_stage_digest.clone()),
+    );
     fs::write(&result_path, serde_json::to_vec_pretty(&result).unwrap()).unwrap();
 
     let trial_path = root.join("trial.json");
     let mut trial: Value = serde_json::from_str(&fs::read_to_string(&trial_path).unwrap()).unwrap();
     trial["task_name"] = Value::String(task_id.to_string());
     trial["source_cluster"] = Value::String(cluster.to_string());
-    trial["stage_manifest_digest"] = Value::String(stage_manifest_digest.to_string());
+    trial["stage_manifest_digest"] = Value::String(bound_stage_digest);
     trial["cell_id"] = Value::String(cell_id.to_string());
     trial["cell_run_id"] = Value::String(format!("harness-census-v0--{cell_id}"));
     trial["task_set_digest"] = Value::String(set_digest.to_string());
@@ -179,6 +317,43 @@ fn cell_task_root(
     grader["trial_id"] = Value::String(trial_id);
     grader["task_id"] = Value::String(task_id.to_string());
     fs::write(&grader_path, serde_json::to_vec_pretty(&grader).unwrap()).unwrap();
+    root
+}
+fn reliability_cell_task_root(
+    source: &Path,
+    name: &str,
+    cell_id: &str,
+    composition: &str,
+    task_identity: (&str, &str, &str),
+    cell_identity: (&str, &str, &str, &str),
+) -> PathBuf {
+    let (task_id, task_digest, comparison_task_digest) = task_identity;
+    let (set_digest, cluster, _context_digest, _stage_manifest_digest) = cell_identity;
+    let root = cell_task_root(
+        source,
+        name,
+        cell_id,
+        composition,
+        task_identity,
+        cell_identity,
+    );
+    let trial_path = root.join("trial.json");
+    fs::copy(source.join("trial-fallback.json"), &trial_path).unwrap();
+    let mut trial: Value = serde_json::from_str(&fs::read_to_string(&trial_path).unwrap()).unwrap();
+    trial["trial_id"] = Value::String(format!("trial-{cell_id}-{task_id}"));
+    trial["crucible_run_id"] = Value::String(format!("{cell_id}--{task_id}"));
+    trial["task_name"] = Value::String(task_id.to_string());
+    trial["source_cluster"] = Value::String(cluster.to_string());
+    let result: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("result.json")).unwrap()).unwrap();
+    trial["stage_manifest_digest"] = result["adapter_payload"]["stage_manifest_digest"].clone();
+    trial["cell_id"] = Value::String(cell_id.to_string());
+    trial["cell_run_id"] = Value::String(format!("harness-census-v0--{cell_id}"));
+    trial["task_set_digest"] = Value::String(set_digest.to_string());
+    trial["task_set_size"] = Value::Number(3.into());
+    trial["task_digest"] = Value::String(task_digest.to_string());
+    trial["comparison_task_digest"] = Value::String(comparison_task_digest.to_string());
+    fs::write(&trial_path, serde_json::to_vec_pretty(&trial).unwrap()).unwrap();
     root
 }
 #[test]
@@ -476,21 +651,26 @@ fn harbor_ingest_persists_native_provider_auth_failure_without_grader() {
     result["adapter_payload"]["agent_kwargs"] =
         serde_json::json!({"composition": "native_default"});
     result["adapter_payload"]["agent_allowed_hosts"] = serde_json::json!([mint_host]);
-    for field in ["row_id", "cohort_id", "provider_route_resolved"] {
+    for field in [
+        "row_id",
+        "cohort_id",
+        "provider_route_resolved",
+        "provider_effort_resolved",
+        "response_effort_attestation",
+        "effort_source",
+    ] {
         result["adapter_payload"]
             .as_object_mut()
             .unwrap()
             .remove(field);
     }
-    request["adapter_payload"] = result["adapter_payload"].clone();
-    fs::write(&request_path, serde_json::to_vec_pretty(&request).unwrap()).unwrap();
     let trial_path = root.join("trial.json");
     let mut trial: Value = serde_json::from_str(&fs::read_to_string(&trial_path).unwrap()).unwrap();
     trial["network_mode"] = Value::String("no-network".to_string());
     trial["transport_network_mode"] = Value::String("allowlist".to_string());
     trial["network_enforcement"] = Value::String("harbor_agent_allowlist_mint".to_string());
     trial["task_network_enforcement"] = Value::String("docker_no_network".to_string());
-    fs::write(&trial_path, serde_json::to_vec_pretty(&trial).unwrap()).unwrap();
+
     result["status"] = Value::String("execution_error".to_string());
     result["output"] = Value::Null;
     result["provenance"]["response_model"] = Value::Null;
@@ -504,6 +684,46 @@ fn harbor_ingest_persists_native_provider_auth_failure_without_grader() {
     result["adapter_payload"]["failure_stage"] = Value::String("launch".to_string());
     result["adapter_payload"]["failure_code"] =
         Value::String("provider_authentication_failed".to_string());
+    let stage_path = root.join("stage-manifest.json");
+    let mut stage: Value = serde_json::from_str(&fs::read_to_string(&stage_path).unwrap()).unwrap();
+    let payload = result["adapter_payload"].clone();
+    let summary = &mut stage["cells"]["cell-001"]["summary"];
+    summary["cell_kind"] = payload["cell_kind"].clone();
+    summary["composition"] = payload["composition"].clone();
+    summary["model_requested"] = Value::Null;
+    summary["effort_requested"] = Value::Null;
+    summary["provider_route_resolved"] = Value::Null;
+    summary["provider_effort_resolved"] = Value::Null;
+    summary["default_resolution_source"] = Value::Null;
+    summary["effort_source"] = Value::Null;
+    summary["row_id"] = Value::Null;
+    summary["cohort_id"] = Value::Null;
+    summary["baseline_id"] = payload["baseline_id"].clone();
+    summary["agent_kwargs_base_digest"] = Value::String(json_digest(&json!({})));
+    summary["agent_kwargs_digest"] = Value::String(json_digest(&payload["agent_kwargs"]));
+    summary["agent_allowed_hosts_digest"] =
+        Value::String(json_digest(&payload["agent_allowed_hosts"]));
+    for field in [
+        "profile_digest",
+        "task_set_digest",
+        "retry_policy_digest",
+        "composition_digest",
+        "mcp_digest",
+        "tool_manifest_digest",
+        "network_mode",
+        "transport_network_mode",
+        "network_enforcement",
+        "task_network_enforcement",
+    ] {
+        summary[field] = payload[field].clone();
+    }
+    let stage_digest = json_digest(&stage);
+    fs::write(&stage_path, serde_json::to_vec_pretty(&stage).unwrap()).unwrap();
+    result["adapter_payload"]["stage_manifest_digest"] = Value::String(stage_digest.clone());
+    request["adapter_payload"] = result["adapter_payload"].clone();
+    trial["stage_manifest_digest"] = Value::String(stage_digest);
+    fs::write(&request_path, serde_json::to_vec_pretty(&request).unwrap()).unwrap();
+    fs::write(&trial_path, serde_json::to_vec_pretty(&trial).unwrap()).unwrap();
     fs::write(&result_path, serde_json::to_vec_pretty(&result).unwrap()).unwrap();
     let grader_path = root.join("grader.json");
     fs::remove_file(&grader_path).unwrap();
@@ -906,7 +1126,7 @@ fn census_cells_aggregate_three_tasks_and_refuse_mismatched_stage() {
             .map(|(task, comparison, _)| (task.clone(), comparison.clone()))
             .collect::<Vec<_>>(),
     );
-    let stage = digest('f');
+    let stage = "sha256:7f68b245bd52db6b3049118ea67a15664931a4ff67633c635bcf4309c7d2603a";
     for (cell_id, composition) in [
         ("raw", "controlled_raw"),
         ("enriched", "controlled_enriched"),
@@ -918,12 +1138,7 @@ fn census_cells_aggregate_three_tasks_and_refuse_mismatched_stage() {
                 cell_id,
                 composition,
                 (task_id, task_digest, comparison_digest),
-                (
-                    &set_digest,
-                    &format!("cluster-{index}"),
-                    &digest(char::from_digit(4 + index as u32, 16).unwrap()),
-                    &stage,
-                ),
+                (&set_digest, "cluster", &digest('4'), stage),
             );
             let output = run_ingest(
                 &root,
@@ -1051,7 +1266,7 @@ fn census_cells_aggregate_three_tasks_and_refuse_mismatched_stage() {
         "bad",
         "controlled_enriched",
         ("task-a", &tasks[0].2, &tasks[0].1),
-        (&set_digest, "bad-cluster", &digest('7'), &stage),
+        (&set_digest, "bad-cluster", &digest('7'), stage),
     );
     let bad_second = cell_task_root(
         &source,
@@ -1059,7 +1274,7 @@ fn census_cells_aggregate_three_tasks_and_refuse_mismatched_stage() {
         "bad",
         "controlled_enriched",
         ("task-b", &tasks[1].2, &tasks[1].1),
-        (&set_digest, "bad-cluster", &digest('8'), &stage),
+        (&set_digest, "bad-cluster", &digest('7'), stage),
     );
     for root in [&bad_first, &bad_second] {
         let output = run_ingest(
@@ -1081,7 +1296,7 @@ fn census_cells_aggregate_three_tasks_and_refuse_mismatched_stage() {
         "bad",
         "controlled_enriched",
         ("task-c", &tasks[2].2, &tasks[2].1),
-        (&set_digest, "bad-cluster", &digest('9'), &digest('a')),
+        (&set_digest, "bad-cluster", &digest('7'), &digest('a')),
     );
     let refused = run_ingest(
         &bad_third,
@@ -1091,10 +1306,189 @@ fn census_cells_aggregate_three_tasks_and_refuse_mismatched_stage() {
         Some(&bad_third.join("grader.json")),
     );
     assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("identity drift"));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("canonical stage-manifest.json"));
     let _ = fs::remove_dir_all(bad_first);
     let _ = fs::remove_dir_all(bad_second);
     let _ = fs::remove_dir_all(bad_third);
+    let _ = fs::remove_file(db);
+}
+
+#[test]
+fn runs_show_lists_quality_and_reliability_receipts_for_one_cell() {
+    let source = fixture_root();
+    let db = std::env::temp_dir().join(format!(
+        "crucible-harness-census-detail-receipts-{}.sqlite",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&db);
+    let tasks = [
+        ("quality-a", digest('1'), digest('a')),
+        ("quality-b", digest('2'), digest('b')),
+        ("reliability", digest('3'), digest('c')),
+    ];
+    let task_pairs = tasks
+        .iter()
+        .map(|(task_id, _, comparison_digest)| ((*task_id).to_string(), comparison_digest.clone()))
+        .collect::<Vec<_>>();
+    let set_digest = task_set_digest(&task_pairs);
+    let stage = digest('f');
+    for (task_index, (task_id, task_digest, comparison_digest)) in tasks.iter().enumerate() {
+        let root = if *task_id == "reliability" {
+            reliability_cell_task_root(
+                &source,
+                "detail-reliability",
+                "detail",
+                "controlled_raw",
+                (task_id, task_digest, comparison_digest),
+                (&set_digest, "detail-cluster", &digest('4'), &stage),
+            )
+        } else {
+            cell_task_root(
+                &source,
+                &format!("detail-quality-{task_index}"),
+                "detail",
+                "controlled_raw",
+                (task_id, task_digest, comparison_digest),
+                (&set_digest, "detail-cluster", &digest('4'), &stage),
+            )
+        };
+        let output = run_ingest(
+            &root,
+            &db,
+            &root.join("trial.json"),
+            &root.join("result.json"),
+            Some(&root.join("grader.json")),
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    let show = Command::new(env!("CARGO_BIN_EXE_crucible"))
+        .args([
+            "runs",
+            "show",
+            "--db",
+            db.to_str().unwrap(),
+            "harness-census-v0--detail",
+            "--json",
+        ])
+        .output()
+        .expect("show census cell receipts");
+    assert!(
+        show.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+    let detail: Value = serde_json::from_slice(&show.stdout).unwrap();
+    let receipts = detail["census_receipts"].as_array().unwrap();
+    assert_eq!(receipts.len(), 3);
+    let receipt_keys = receipts
+        .iter()
+        .map(|receipt| {
+            (
+                receipt["trial_status"].as_str().unwrap(),
+                receipt["task_id"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        receipt_keys,
+        vec![
+            ("success", "quality-a"),
+            ("success", "quality-b"),
+            ("reliability_failure", "reliability"),
+        ]
+    );
+    assert_eq!(detail["census_receipt"], receipts[0]);
+
+    let human = Command::new(env!("CARGO_BIN_EXE_crucible"))
+        .args([
+            "runs",
+            "show",
+            "--db",
+            db.to_str().unwrap(),
+            "harness-census-v0--detail",
+        ])
+        .output()
+        .expect("show human census cell receipts");
+    assert!(human.status.success());
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(stdout.contains("census receipts 3"));
+    assert!(stdout.contains("status=success  trial=trial-detail-quality-a  task=quality-a"));
+    assert!(stdout.contains("status=success  trial=trial-detail-quality-b  task=quality-b"));
+    assert!(stdout
+        .contains("status=reliability_failure  trial=trial-detail-reliability  task=reliability"));
+    assert!(stdout.contains("    failure class="));
+    let reliability_db = std::env::temp_dir().join(format!(
+        "crucible-harness-census-reliability-only-{}.sqlite",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&reliability_db);
+    let reliability_task_digest = digest('c');
+    let reliability_comparison_digest = digest('3');
+    let reliability_set_digest = task_set_digest(&[(
+        "reliability-only".to_string(),
+        reliability_comparison_digest.clone(),
+    )]);
+    let reliability_root = reliability_cell_task_root(
+        &source,
+        "detail-reliability-only",
+        "reliability-only-cell",
+        "controlled_raw",
+        (
+            "reliability-only",
+            &reliability_task_digest,
+            &reliability_comparison_digest,
+        ),
+        (
+            &reliability_set_digest,
+            "reliability-only-cluster",
+            &digest('5'),
+            &stage,
+        ),
+    );
+    let reliability_output = run_ingest(
+        &reliability_root,
+        &reliability_db,
+        &reliability_root.join("trial.json"),
+        &reliability_root.join("result.json"),
+        Some(&reliability_root.join("grader.json")),
+    );
+    assert!(
+        reliability_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reliability_output.stderr)
+    );
+    let reliability_show = Command::new(env!("CARGO_BIN_EXE_crucible"))
+        .args([
+            "runs",
+            "show",
+            "--db",
+            reliability_db.to_str().unwrap(),
+            "harness-census-v0--reliability-only-cell",
+            "--json",
+        ])
+        .output()
+        .expect("show reliability-only census cell");
+    assert!(reliability_show.status.success());
+    let reliability_detail: Value = serde_json::from_slice(&reliability_show.stdout).unwrap();
+    let reliability_receipts = reliability_detail["census_receipts"].as_array().unwrap();
+    assert_eq!(reliability_receipts.len(), 1);
+    assert_eq!(
+        reliability_receipts[0]["trial_status"],
+        "reliability_failure"
+    );
+    assert_eq!(reliability_receipts[0]["task_id"], "reliability-only");
+    assert_eq!(
+        reliability_detail["census_receipt"],
+        reliability_receipts[0]
+    );
+    let _ = fs::remove_dir_all(reliability_root);
+    let _ = fs::remove_file(reliability_db);
     let _ = fs::remove_file(db);
 }
 

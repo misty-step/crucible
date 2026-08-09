@@ -1378,13 +1378,32 @@ fn print_run_detail(detail: &run_store::RunDetail) {
     if !detail.harbor_tasks.is_empty() {
         println!("  harbor task rows {}", detail.harbor_tasks.len());
     }
-    if let Some(receipt) = &detail.census_receipt {
+    let print_census_receipt = |receipt: &serde_json::Value| {
         println!(
-            "  census receipt {}  status={}  trial={}",
+            "  census receipt {}  status={}  trial={}  task={}",
             receipt["schema_version"].as_str().unwrap_or("?"),
             receipt["trial_status"].as_str().unwrap_or("?"),
-            receipt["trial_id"].as_str().unwrap_or("?")
+            receipt["trial_id"].as_str().unwrap_or("?"),
+            receipt["task_id"].as_str().unwrap_or("?")
         );
+        if let (Some(class), Some(stage), Some(code)) = (
+            receipt["failure_class"].as_str(),
+            receipt["failure_stage"].as_str(),
+            receipt["failure_code"].as_str(),
+        ) {
+            println!("    failure class={class} stage={stage} code={code}");
+        }
+        if let Some(reference) = receipt["failure_detail_ref"].as_str() {
+            println!("    failure ref {reference}");
+        }
+    };
+    if !detail.census_receipts.is_empty() {
+        println!("  census receipts {}", detail.census_receipts.len());
+        for receipt in &detail.census_receipts {
+            print_census_receipt(receipt);
+        }
+    } else if let Some(receipt) = &detail.census_receipt {
+        print_census_receipt(receipt);
     }
     for exchange in &detail.exchange_references {
         println!(
