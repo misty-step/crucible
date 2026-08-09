@@ -60,23 +60,20 @@ harbor run -p <task_dir> --agent-import-path <module:Class> -o <task_jobs_dir> -
 ```
 
 When `agent_import_path` is set, Crucible resolves the EvalSpec's parent directory
-as the custom module import root and supplies it to the Harbor host process through a
-child-process-only `PYTHONPATH`, together with the parent of that directory (the repo
-root) so that repo-level Python modules (e.g., `crucible.harbor_agents`) are importable.
-The `PYTHONPATH` is prepended to any existing `PYTHONPATH`. The
-required `agent` value remains the stable receipt/config identity label. Blank import
-paths are rejected before Harbor starts. When declared, `model` adds `-m <model>`. Crucible applies a wall-clock timeout
+as the custom module import root and supplies a child-process-only `PYTHONPATH`
+with that directory and its parent. Crucible clears unrelated inherited environment
+variables before starting Harbor. The required `agent` value remains the stable
+receipt/config identity label. Blank import paths are rejected before Harbor starts.
+When declared, `model` adds `-m <model>`. Crucible applies a wall-clock timeout
 to the whole subprocess. Each task gets a cleared, disjoint job directory;
 Harbor and Docker own container teardown and the in-container sandbox. The
 mechanical directory guarantees and their limits are in [docs/AGENTS.md](AGENTS.md).
 
-Host preflight and missing/ambiguous trial receipts still refuse the run because
-no task outcome exists. Once Harbor writes a trial `result.json`, a non-null
-`exception_info` is a completed failed attempt: Crucible records zero reward,
-counts the task in the denominator, and retains the typed exception in
-`evidence_json`. This prevents agent timeouts and other incomplete attempts from
-disappearing from capability metrics, even if Harbor also emitted a stale or
-partial verifier reward.
+Host preflight and missing or ambiguous trial receipts refuse the run because no
+task outcome exists. A trial with `exception_info` is a reliability failure, not a
+quality result: Crucible stores no reward, excludes the task from the quality
+denominator, and retains the typed exception in task-level evidence. Any selected
+reliability failure makes the aggregate capability point estimate unresolved.
 
 The `HarborRunConfig` applies `agent`, optional `agent_import_path`, `model`,
 `job_timeout_ms`, validated `agent_kwargs`, and sorted `agent_allowed_hosts`.

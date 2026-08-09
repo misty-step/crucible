@@ -20,15 +20,26 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use crucible_core::{
-    harbor_outcome, harbor_reliability_policy, validate_harbor_trial_identity, EvidenceReference,
-    ExchangeError, ExchangeResultProvenance, ExchangeStatus, ExchangeUsage, HarborOutcome,
-    NetworkAuthority, RunnerExchangeRequest, RunnerExchangeResult, HARBOR_TRIAL_RECEIPT_SCHEMA,
-    RUNNER_EXCHANGE_RESULT_SCHEMA,
+    harbor_outcome, harbor_reliability_policy, is_hex_len, validate_harbor_trial_identity,
+    EvidenceReference, ExchangeError, ExchangeResultProvenance, ExchangeStatus, ExchangeUsage,
+    HarborOutcome, NetworkAuthority, RunnerExchangeRequest, RunnerExchangeResult,
+    HARBOR_TRIAL_RECEIPT_SCHEMA, RUNNER_EXCHANGE_RESULT_SCHEMA,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+
+pub(crate) fn canonical_json_sha256<T: Serialize + ?Sized>(
+    value: &T,
+    label: &str,
+) -> Result<String> {
+    let bytes =
+        serde_json::to_vec(value).with_context(|| format!("serializing canonical {label}"))?;
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    Ok(format!("sha256:{:x}", hasher.finalize()))
+}
 
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DIAGNOSTIC_BYTES: usize = 16 * 1024;

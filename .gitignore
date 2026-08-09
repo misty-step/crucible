@@ -15,3 +15,4 @@ coverage/
 # inputs live under crucible*/tests/fixtures/, not here; if a specific run
 # artifact must be tracked as a fixture, add a scoped `!runs/<path>` exception.
 runs/
+__pycache__/

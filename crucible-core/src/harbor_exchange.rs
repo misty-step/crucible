@@ -32,6 +32,14 @@ pub struct HarborReliability {
     pub detail: Value,
 }
 
+/// Canonical semantics for one Harbor reliability code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HarborReliabilityPolicy {
+    pub code: &'static str,
+    pub class: &'static str,
+    pub stage: &'static str,
+    pub retryable: bool,
+}
 /// The two outcome classes a completed Harbor process can produce.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HarborOutcome {
@@ -39,30 +47,85 @@ pub enum HarborOutcome {
     Reliability(HarborReliability),
 }
 
-/// Return the canonical Harbor reliability code and retryability policy.
+/// Return the canonical Harbor code, class, stage, and retry policy.
 ///
 /// Unknown codes are rejected so callers cannot project arbitrary strings into
 /// the public reliability surface.
-pub fn harbor_reliability_policy(code: &str) -> Option<(&'static str, bool)> {
+pub fn harbor_reliability_policy(code: &str) -> Option<HarborReliabilityPolicy> {
+    let policy = |code, class, stage, retryable| HarborReliabilityPolicy {
+        code,
+        class,
+        stage,
+        retryable,
+    };
     match code {
-        "provider_request_failed" => Some(("provider_request_failed", true)),
-        "provider_rate_limited" => Some(("provider_rate_limited", true)),
-        "adapter_timeout" => Some(("adapter_timeout", true)),
-        "harbor_timeout" => Some(("harbor_timeout", true)),
-        "provider_authentication_failed" => Some(("provider_authentication_failed", false)),
-        "provider_budget_exceeded" => Some(("provider_budget_exceeded", false)),
-        "verifier_reward_missing" => Some(("verifier_reward_missing", false)),
-        "verifier_reward_invalid" => Some(("verifier_reward_invalid", false)),
-        "harbor_execution_failed" => Some(("harbor_execution_failed", false)),
-        "harbor_command_invalid" => Some(("harbor_command_invalid", false)),
-        "harbor_job_setup_failed" => Some(("harbor_job_setup_failed", false)),
-        "harbor_spawn_failed" => Some(("harbor_spawn_failed", false)),
-        "harbor_status_failed" => Some(("harbor_status_failed", false)),
-        "harbor_output_failed" => Some(("harbor_output_failed", false)),
-        "harbor_process_failed" => Some(("harbor_process_failed", false)),
-        "harbor_trial_missing" => Some(("harbor_trial_missing", false)),
-        "harbor_trial_evidence_unreadable" => Some(("harbor_trial_evidence_unreadable", false)),
-        "harbor_trial_malformed" => Some(("harbor_trial_malformed", false)),
+        "provider_request_failed" => {
+            Some(policy("provider_request_failed", "provider", "run", true))
+        }
+        "provider_rate_limited" => Some(policy("provider_rate_limited", "provider", "run", true)),
+        "provider_authentication_failed" => Some(policy(
+            "provider_authentication_failed",
+            "provider",
+            "run",
+            false,
+        )),
+        "provider_budget_exceeded" => {
+            Some(policy("provider_budget_exceeded", "provider", "run", false))
+        }
+        "provider_policy_refused" => {
+            Some(policy("provider_policy_refused", "provider", "run", false))
+        }
+        "adapter_timeout" => Some(policy("adapter_timeout", "timeout", "run", true)),
+        "harbor_timeout" => Some(policy("harbor_timeout", "timeout", "run", true)),
+        "verifier_reward_missing" => {
+            Some(policy("verifier_reward_missing", "harness", "grade", false))
+        }
+        "verifier_reward_invalid" => {
+            Some(policy("verifier_reward_invalid", "harness", "grade", false))
+        }
+        "harbor_execution_failed" => {
+            Some(policy("harbor_execution_failed", "harness", "run", false))
+        }
+        "harbor_command_invalid" => {
+            Some(policy("harbor_command_invalid", "harness", "launch", false))
+        }
+        "harbor_job_setup_failed" => Some(policy(
+            "harbor_job_setup_failed",
+            "harness",
+            "launch",
+            false,
+        )),
+        "harbor_spawn_failed" => Some(policy("harbor_spawn_failed", "harness", "launch", false)),
+        "harbor_status_failed" => Some(policy("harbor_status_failed", "harness", "collect", false)),
+        "harbor_output_failed" => Some(policy("harbor_output_failed", "harness", "collect", false)),
+        "harbor_process_failed" => {
+            Some(policy("harbor_process_failed", "harness", "collect", false))
+        }
+        "harbor_trial_missing" => Some(policy("harbor_trial_missing", "harness", "collect", false)),
+        "harbor_trial_evidence_unreadable" => Some(policy(
+            "harbor_trial_evidence_unreadable",
+            "harness",
+            "collect",
+            false,
+        )),
+        "harbor_trial_malformed" => Some(policy(
+            "harbor_trial_malformed",
+            "harness",
+            "collect",
+            false,
+        )),
+        "fallback_detected" => Some(policy("fallback_detected", "fallback", "collect", false)),
+        "max_turns_exceeded" => Some(policy("max_turns_exceeded", "timeout", "collect", false)),
+        "confinement_violation" => Some(policy("confinement_violation", "scope", "collect", false)),
+        "response_identity_unverified" => Some(policy(
+            "response_identity_unverified",
+            "receipt",
+            "collect",
+            false,
+        )),
+        "exchange_non_success" => {
+            Some(policy("exchange_non_success", "provider", "collect", false))
+        }
         _ => None,
     }
 }
@@ -97,14 +160,14 @@ pub fn harbor_reward(trial: &Value) -> Result<HarborReward, String> {
 /// Separate Harbor reliability from verifier-scored quality.
 pub fn harbor_outcome(trial: &Value) -> HarborOutcome {
     if let Some(exception) = trial.get("exception_info").filter(|value| !value.is_null()) {
-        if let Some((code, retryable)) = exception
+        if let Some(policy) = exception
             .get("reliability_code")
             .and_then(Value::as_str)
             .and_then(harbor_reliability_policy)
         {
             return HarborOutcome::Reliability(HarborReliability {
-                code,
-                retryable,
+                code: policy.code,
+                retryable: policy.retryable,
                 detail: exception.clone(),
             });
         }
@@ -131,11 +194,11 @@ pub fn harbor_outcome(trial: &Value) -> HarborOutcome {
         } else {
             "harbor_execution_failed"
         };
-        let (code, retryable) = harbor_reliability_policy(inferred_code)
+        let policy = harbor_reliability_policy(inferred_code)
             .expect("Harbor exception classification must use a supported code");
         return HarborOutcome::Reliability(HarborReliability {
-            code,
-            retryable,
+            code: policy.code,
+            retryable: policy.retryable,
             detail: exception.clone(),
         });
     }
@@ -148,11 +211,11 @@ pub fn harbor_outcome(trial: &Value) -> HarborOutcome {
                 } else {
                     "verifier_reward_invalid"
                 };
-            let (code, retryable) = harbor_reliability_policy(inferred_code)
+            let policy = harbor_reliability_policy(inferred_code)
                 .expect("Harbor reward classification must use a supported code");
             HarborOutcome::Reliability(HarborReliability {
-                code,
-                retryable,
+                code: policy.code,
+                retryable: policy.retryable,
                 detail: serde_json::json!({
                     "message": message,
                     "verifier_result": trial.get("verifier_result"),

@@ -19,12 +19,6 @@ pub(super) fn is_lower_snake_token(value: &str) -> bool {
     }
     !previous_underscore
 }
-fn is_hex_len(value: &str, len: usize) -> bool {
-    value.len() == len
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
 
 pub(super) fn normalized_failure_fields(
     payload: Option<&serde_json::Map<String, Value>>,
@@ -415,10 +409,7 @@ fn validate_sha256_digest(field: &str, value: &str) -> Result<()> {
     Ok(())
 }
 fn canonical_array_digest(value: &[Value]) -> Result<String> {
-    let bytes = serde_json::to_vec(value).context("serializing census identity array")?;
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    Ok(format!("sha256:{:x}", hasher.finalize()))
+    canonical_json_sha256(value, "census identity array")
 }
 
 fn validate_controlled_identities(receipt: &CanonicalTaskReceipt) -> Result<()> {
@@ -485,28 +476,15 @@ pub(super) fn validate_content_ref(field: &str, value: &str) -> Result<()> {
 }
 
 impl CanonicalTaskReceipt {
-    pub(crate) fn success(mut receipt: Self, grader: &GraderReceipt) -> Result<Self> {
+    pub(crate) fn from_grader(mut receipt: Self, grader: &GraderReceipt) -> Result<Self> {
         grader.validate()?;
-        if !grader.hard_pass {
-            bail!("success constructor requires a passing grader result");
+        receipt.trial_status = if grader.hard_pass {
+            TrialStatus::Success.as_str()
+        } else {
+            TrialStatus::QualityFailure.as_str()
         }
-        receipt.trial_status = TrialStatus::Success.as_str().to_string();
-        receipt.hard_pass = Some(true);
-        receipt.task_points = Some(grader.task_points);
-        receipt.failure_class = None;
-        receipt.failure_stage = None;
-        receipt.failure_code = None;
-        receipt.validate()?;
-        Ok(receipt)
-    }
-
-    pub(crate) fn quality_failure(mut receipt: Self, grader: &GraderReceipt) -> Result<Self> {
-        grader.validate()?;
-        if grader.hard_pass {
-            bail!("quality_failure constructor requires a failing grader result");
-        }
-        receipt.trial_status = TrialStatus::QualityFailure.as_str().to_string();
-        receipt.hard_pass = Some(false);
+        .to_string();
+        receipt.hard_pass = Some(grader.hard_pass);
         receipt.task_points = Some(grader.task_points);
         receipt.failure_class = None;
         receipt.failure_stage = None;

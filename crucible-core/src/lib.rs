@@ -145,8 +145,8 @@ pub use grade::{
 };
 pub use harbor_exchange::{
     harbor_outcome, harbor_reliability_policy, harbor_reward, harbor_task_result_to_exchange,
-    validate_harbor_trial_identity, HarborOutcome, HarborReliability, HarborReward,
-    HARBOR_TRIAL_RECEIPT_SCHEMA,
+    validate_harbor_trial_identity, HarborOutcome, HarborReliability, HarborReliabilityPolicy,
+    HarborReward, HARBOR_TRIAL_RECEIPT_SCHEMA,
 };
 pub use import::{
     parse_promptfoo_config, project_promptfoo, PromptfooAssertion, PromptfooConfig,
@@ -168,11 +168,12 @@ pub use provenance::{
     EvaluationCard, Provenance, RunRecord, RunScore, EVALUATION_CARD_SCHEMA, RUN_RECORD_SCHEMA,
 };
 pub use runner_exchange::{
-    AdapterIdentity, CandidateIdentity, CandidateKind, EvidenceReference, ExchangeAuthority,
-    ExchangeError, ExchangeInput, ExchangeLimits, ExchangeModelIdentity, ExchangeOutput,
-    ExchangeRequestProvenance, ExchangeResultProvenance, ExchangeStatus, ExchangeTrustRequirements,
-    ExchangeUsage, ExchangeValidationError, NetworkAuthority, RunnerExchangeRequest,
-    RunnerExchangeResult, RUNNER_EXCHANGE_REQUEST_SCHEMA, RUNNER_EXCHANGE_RESULT_SCHEMA,
+    is_hex_len, AdapterIdentity, CandidateIdentity, CandidateKind, EvidenceReference,
+    ExchangeAuthority, ExchangeError, ExchangeInput, ExchangeLimits, ExchangeModelIdentity,
+    ExchangeOutput, ExchangeRequestProvenance, ExchangeResultProvenance, ExchangeStatus,
+    ExchangeTrustRequirements, ExchangeUsage, ExchangeValidationError, NetworkAuthority,
+    RunnerExchangeRequest, RunnerExchangeResult, RUNNER_EXCHANGE_REQUEST_SCHEMA,
+    RUNNER_EXCHANGE_RESULT_SCHEMA,
 };
 pub use spec::{
     AgenticJudgeConfig, AgenticJudgeTask, Aggregate, AggregationMethod, CerberusReceiptTask,

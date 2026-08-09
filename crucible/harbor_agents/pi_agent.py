@@ -24,7 +24,7 @@ class PiAgent(AdapterBase, BaseInstalledAgent):
     _MODEL_ERROR_LABEL = "Pi"
     _THINKING_LEVELS = {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
     _SETTINGS_ENV = "PI_CODING_AGENT_DIR"
-    _PATH_EXPORT = 'export PATH="$HOME/.bun/bin:$PATH"; '
+    _PATH_EXPORT = _VERSION_PATH
     _USAGE_EVENT_TYPES = {"message_end"}
     _USAGE_NESTED_MESSAGE = True
     _USAGE_ASSISTANT_ONLY = True

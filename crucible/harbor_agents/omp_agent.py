@@ -27,7 +27,7 @@ class OmpAgent(AdapterBase, BaseInstalledAgent):
     _THINKING_LEVELS = {"off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"}
     _SETTINGS_FILENAME = "config.yml"
     _PROFILE_SETTINGS = True
-    _PATH_EXPORT = 'export PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH"; '
+    _PATH_EXPORT = _VERSION_PATH
     _USAGE_EVENT_TYPES = {"message_end"}
     _USAGE_NESTED_MESSAGE = True
     _USAGE_ASSISTANT_ONLY = True

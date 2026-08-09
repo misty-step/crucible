@@ -802,7 +802,7 @@ fn validate_prefixed_digest(errors: &mut Vec<ExchangeValidationError>, field: &s
     }
 }
 
-fn is_hex_len(value: &str, len: usize) -> bool {
+pub fn is_hex_len(value: &str, len: usize) -> bool {
     value.len() == len
         && value
             .bytes()

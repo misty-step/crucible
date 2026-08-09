@@ -1,7 +1,7 @@
 use crucible_core::{
-    harbor_outcome, harbor_reward, harbor_task_result_to_exchange, validate_harbor_trial_identity,
-    EvidenceReference, ExchangeResultProvenance, ExchangeStatus, ExchangeUsage, HarborOutcome,
-    RunnerExchangeRequest,
+    harbor_outcome, harbor_reliability_policy, harbor_reward, harbor_task_result_to_exchange,
+    validate_harbor_trial_identity, EvidenceReference, ExchangeResultProvenance, ExchangeStatus,
+    ExchangeUsage, HarborOutcome, RunnerExchangeRequest,
 };
 
 fn harbor_request() -> RunnerExchangeRequest {
@@ -224,4 +224,15 @@ fn harbor_exchange_exposes_reliability_without_a_quality_reward() {
     assert_eq!(error.code, "provider_rate_limited");
     assert!(error.retryable);
     assert!(result.adapter_payload.get("reward").is_none());
+}
+
+#[test]
+fn provider_policy_refusal_is_provider_run_and_non_retryable() {
+    let policy = harbor_reliability_policy("provider_policy_refused")
+        .expect("canonical provider policy refusal");
+    assert_eq!(policy.code, "provider_policy_refused");
+    assert_eq!(
+        (policy.class, policy.stage, policy.retryable),
+        ("provider", "run", false)
+    );
 }

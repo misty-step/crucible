@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rusqlite::Connection;
+use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::Digest;
 
@@ -104,19 +105,12 @@ fn variant_root(
 fn digest(ch: char) -> String {
     format!("sha256:{}", std::iter::repeat_n(ch, 64).collect::<String>())
 }
-fn identity_digest(values: &[&str]) -> String {
-    let bytes = serde_json::to_vec(values).unwrap();
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(bytes);
-    format!("sha256:{:x}", hasher.finalize())
-}
-fn json_digest(value: &Value) -> String {
+fn json_digest<T: Serialize>(value: &T) -> String {
     let bytes = serde_json::to_vec(value).unwrap();
     let mut hasher = sha2::Sha256::new();
     hasher.update(bytes);
     format!("sha256:{:x}", hasher.finalize())
 }
-
 fn task_set_digest(tasks: &[(String, String)]) -> String {
     let mut sorted = tasks.to_vec();
     sorted.sort();
@@ -132,10 +126,7 @@ fn task_set_digest(tasks: &[(String, String)]) -> String {
             )
         })
         .collect::<Vec<_>>();
-    let bytes = serde_json::to_vec(&normalized).unwrap();
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(bytes);
-    format!("sha256:{:x}", hasher.finalize())
+    json_digest(&normalized)
 }
 
 fn cell_task_root(
@@ -218,7 +209,7 @@ fn cell_task_root(
     );
     payload.insert(
         "row_id".to_string(),
-        Value::String(identity_digest(&[
+        Value::String(json_digest(&[
             "harness-census-v0",
             "openrouter/deepseek/deepseek-v4-flash-0731",
             "high",
@@ -228,7 +219,7 @@ fn cell_task_root(
     );
     payload.insert(
         "cohort_id".to_string(),
-        Value::String(identity_digest(&[
+        Value::String(json_digest(&[
             "harness-census-v0",
             "openrouter/deepseek/deepseek-v4-flash-0731",
             "high",
@@ -298,7 +289,7 @@ fn cell_task_root(
             "model_requested": model, "effort_requested": candidate["reasoning_effort"],
             "provider_route_resolved": payload["provider_route_resolved"], "provider_effort_resolved": payload["provider_effort_resolved"],
             "default_resolution_source": Value::Null, "effort_source": payload["effort_source"],
-            "row_id": identity_digest(&["harness-census-v0", "openrouter/deepseek/deepseek-v4-flash-0731", "high", "omp", stage_composition]),
+            "row_id": json_digest(&["harness-census-v0", "openrouter/deepseek/deepseek-v4-flash-0731", "high", "omp", stage_composition]),
             "cohort_id": payload["cohort_id"], "baseline_id": Value::Null,
             "profile_digest": payload["profile_digest"], "task_set_digest": payload["task_set_digest"], "task_set_size": 3,
             "retry_policy_digest": payload["retry_policy_digest"], "agent_kwargs_base_digest": json_digest(&json!({})),
@@ -517,20 +508,23 @@ fn harbor_ingest_exposes_one_normal_row_and_rejects_duplicate_trial() {
         .starts_with("sha256:"));
     assert_eq!(detail["exchange_references"].as_array().unwrap().len(), 1);
     let conn = Connection::open(&db).unwrap();
-    let fields: (Option<String>, Option<String>, Option<String>, Option<String>) = conn
+    let fields: (Option<String>, Option<i64>, Option<String>, Option<i64>) = conn
         .query_row(
-            "SELECT composition_requested, effort_requested, agent_kwargs_digest, agent_allowed_hosts_digest FROM runner_exchange_records",
+            "SELECT e.comparison_task_digest, e.task_set_size,
+                    c.comparison_task_digest, c.task_set_size
+             FROM runner_exchange_records e
+             JOIN harness_census_receipts c ON c.exchange_record_id = e.record_id",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .unwrap();
-    assert_eq!(fields.0.as_deref(), Some("controlled_raw"));
-    assert_eq!(fields.1.as_deref(), Some("high"));
-    assert_eq!(fields.2.as_deref(), receipt["agent_kwargs_digest"].as_str());
+    assert_eq!(fields.0, fields.2);
+    assert_eq!(fields.1, fields.3);
     assert_eq!(
-        fields.3.as_deref(),
-        receipt["agent_allowed_hosts_digest"].as_str()
+        fields.0.as_deref(),
+        receipt["comparison_task_digest"].as_str()
     );
+    assert_eq!(fields.1, receipt["task_set_size"].as_i64());
 
     let duplicate = run_ingest(
         &source,
