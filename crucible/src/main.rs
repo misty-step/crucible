@@ -1402,8 +1402,6 @@ fn print_run_detail(detail: &run_store::RunDetail) {
         for receipt in &detail.census_receipts {
             print_census_receipt(receipt);
         }
-    } else if let Some(receipt) = &detail.census_receipt {
-        print_census_receipt(receipt);
     }
     for exchange in &detail.exchange_references {
         println!(

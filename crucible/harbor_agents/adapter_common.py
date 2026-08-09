@@ -14,7 +14,10 @@ from . import AdapterSetupError
 MINT_OPENROUTER_BASE_URL = (
     "http://mint.tail5f5eb4.ts.net:4949/proxy/https/openrouter.ai/api/v1"
 )
+MINT_GATEWAY_BASE_URL = "http://mint-gateway:4949/proxy/https/openrouter.ai/api/v1"
+MINT_BASE_URLS = (MINT_OPENROUTER_BASE_URL, MINT_GATEWAY_BASE_URL)
 MINT_OPENROUTER_MARKER = "__mint.openrouter.default__"
+
 PROCESS_GUARD = "/usr/local/bin/crucible-process-guard"
 PRIME_KERNEL_WRAPPER = "/usr/local/bin/crucible-prime-kernel-wrapper"
 MAX_TURNS = 12
@@ -42,10 +45,19 @@ def parse_openrouter_model(model_name: str | None) -> tuple[str, str]:
     return provider, model
 
 
-def mint_environment() -> dict[str, str]:
+def validate_mint_base_url(value: str | None) -> str:
+    if value is None:
+        return MINT_OPENROUTER_BASE_URL
+    if value not in MINT_BASE_URLS:
+        choices = ", ".join(MINT_BASE_URLS)
+        raise ValueError(f"mint_base_url must be one of: {choices}")
+    return value
+
+
+def mint_environment(*, mint_base_url: str | None = None) -> dict[str, str]:
     return {
         "OPENROUTER_API_KEY": MINT_OPENROUTER_MARKER,
-        "OPENROUTER_BASE_URL": MINT_OPENROUTER_BASE_URL,
+        "OPENROUTER_BASE_URL": validate_mint_base_url(mint_base_url),
     }
 
 
@@ -73,7 +85,13 @@ def settings_json(adapter: str, *, composition: str | None = None) -> str:
     return json.dumps({"retry": retry}, sort_keys=True, separators=(",", ":"))
 
 
-def models_json(adapter: str, model_name: str, reasoning_level: str) -> str:
+def models_json(
+    adapter: str,
+    model_name: str,
+    reasoning_level: str,
+    *,
+    mint_base_url: str | None = None,
+) -> str:
     """Render the private, exact-model catalog used by controlled runs."""
     _, model = parse_openrouter_model(model_name)
     if adapter not in {"prime", "pi", "omp"}:
@@ -86,7 +104,7 @@ def models_json(adapter: str, model_name: str, reasoning_level: str) -> str:
                     "api": "openai-completions",
                     "apiKey": credential_reference,
                     "authHeader": True,
-                    "baseUrl": MINT_OPENROUTER_BASE_URL,
+                    "baseUrl": validate_mint_base_url(mint_base_url),
                     "models": [
                         {
                             "id": model,
@@ -103,8 +121,9 @@ def models_json(adapter: str, model_name: str, reasoning_level: str) -> str:
     ) + "\n"
 
 
-def config_digest(settings: str, catalog: str = "") -> str:
-    return sha256_text(settings + catalog)
+def config_digest(settings: str, catalog: str = "", *, mint_base_url: str | None = None) -> str:
+    identity = {"settings": settings, "catalog": catalog, "mint_base_url": validate_mint_base_url(mint_base_url)}
+    return sha256_text(json.dumps(identity, sort_keys=True, separators=(",", ":")))
 
 
 def sha256_text(value: str) -> str:
@@ -314,8 +333,16 @@ class AdapterBase:
     _TRANSCRIPT_EVENT_TYPES: set[str] = {"message_end"}
     _TRANSCRIPT_NESTED_MESSAGE = True
 
-    def __init__(self, *args, composition: str | None = None, thinking: str | None = None, **kwargs):
+    def __init__(
+        self,
+        *args,
+        composition: str | None = None,
+        thinking: str | None = None,
+        mint_base_url: str | None = None,
+        **kwargs,
+    ):
         self._composition = validate_composition(composition)
+        self._mint_base_url = validate_mint_base_url(mint_base_url)
         model_override = next(
             (kwargs[name] for name in ("model_name", "model") if name in kwargs and kwargs[name] is not None),
             None,
@@ -401,12 +428,17 @@ class AdapterBase:
         if controlled:
             provider_route = self.model_name if self.model_name and "/" in self.model_name else None
             provider, model = parse_openrouter_model(self.model_name)
-            catalog = models_json(self.ADAPTER_NAME, self.model_name, self._thinking)
+            catalog = models_json(
+                self.ADAPTER_NAME,
+                self.model_name,
+                self._thinking,
+                mint_base_url=self._mint_base_url,
+            )
         else:
             provider_route = provider = model = None
             catalog = ""
         config = settings_json(self.ADAPTER_NAME, composition=self._composition)
-        digest = config_digest(config, catalog)
+        digest = config_digest(config, catalog, mint_base_url=self._mint_base_url)
         command = build_argv(
             self.ADAPTER_NAME,
             composition=self._composition,
@@ -433,7 +465,7 @@ class AdapterBase:
         await self.exec_as_agent(
             environment,
             command=self._settings_shell(config, catalog, guard, profile),
-            env={**mint_environment(), **self._extra_environment()},
+            env={**mint_environment(mint_base_url=self._mint_base_url), **self._extra_environment()},
         )
         self._raise_on_model_error()
 

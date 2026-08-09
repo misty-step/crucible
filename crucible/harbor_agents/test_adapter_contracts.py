@@ -14,6 +14,7 @@ import unittest
 
 from .adapter_common import (
     MAX_TURNS,
+    MINT_GATEWAY_BASE_URL,
     MINT_OPENROUTER_BASE_URL,
     PRIME_KERNEL_WRAPPER,
     TIMEOUT_SECONDS,
@@ -26,6 +27,7 @@ from .adapter_common import (
     settings_json,
     shell_exec,
     tool_manifest_for,
+    validate_mint_base_url,
 )
 
 
@@ -114,6 +116,7 @@ def adapter_classes():
             self.model_name = model_name
             self._version = version
             self._extra_env = extra_env or {}
+            self._constructor_kwargs = kwargs
 
         def _get_env(self, name):
             return self._extra_env.get(name)
@@ -347,26 +350,71 @@ class AdapterContractTests(unittest.TestCase):
             self.assertFalse(settings["retry"]["enabled"])
             self.assertEqual(settings["retry"]["maxRetries"], 0)
 
+    def test_base_url_policy(self):
+        self.assertEqual(validate_mint_base_url(None), MINT_OPENROUTER_BASE_URL)
+        self.assertEqual(validate_mint_base_url(MINT_GATEWAY_BASE_URL), MINT_GATEWAY_BASE_URL)
+        for value in (
+            "",
+            MINT_GATEWAY_BASE_URL.replace("mint-gateway", "localhost"),
+            MINT_GATEWAY_BASE_URL.replace("openrouter.ai", "example.com"),
+            MINT_OPENROUTER_BASE_URL + "/",
+        ):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                validate_mint_base_url(value)
+
+    def test_mint_environment_uses_selected_url(self):
+        self.assertEqual(
+            mint_environment()["OPENROUTER_BASE_URL"],
+            MINT_OPENROUTER_BASE_URL,
+        )
+        self.assertEqual(
+            mint_environment(mint_base_url=MINT_GATEWAY_BASE_URL)["OPENROUTER_BASE_URL"],
+            MINT_GATEWAY_BASE_URL,
+        )
+
+    def test_config_digest_binds_mint_url_for_native_and_controlled(self):
+        for composition in ("native_default", "controlled_raw"):
+            with self.subTest(composition=composition):
+                settings = settings_json("omp", composition=composition)
+                catalog = "" if composition == "native_default" else models_json(
+                    "omp",
+                    "openrouter/deepseek/deepseek-v4-flash",
+                    "high",
+                )
+                self.assertEqual(
+                    config_digest(settings, catalog),
+                    config_digest(settings, catalog, mint_base_url=MINT_OPENROUTER_BASE_URL),
+                )
+                self.assertNotEqual(
+                    config_digest(settings, catalog, mint_base_url=MINT_OPENROUTER_BASE_URL),
+                    config_digest(settings, catalog, mint_base_url=MINT_GATEWAY_BASE_URL),
+                )
+
     def test_controlled_catalog_is_mint_routed_and_exact(self):
         model_name = "openrouter/deepseek/deepseek-v4-flash"
         for adapter in ("prime", "pi", "omp"):
-            with self.subTest(adapter=adapter):
-                catalog = json.loads(models_json(adapter, model_name, "high"))
-                provider = catalog["providers"]["openrouter"]
-                self.assertEqual(provider["baseUrl"], MINT_OPENROUTER_BASE_URL)
-                self.assertEqual(provider["api"], "openai-completions")
-                self.assertEqual(
-                    provider["apiKey"], "OPENROUTER_API_KEY" if adapter == "prime" else "$OPENROUTER_API_KEY"
-                )
-                self.assertNotIn("sk-", json.dumps(catalog))
-                model = provider["models"]
-                self.assertEqual([entry["id"] for entry in model], ["deepseek/deepseek-v4-flash"])
-                self.assertTrue(model[0]["reasoning"])
-                self.assertEqual(model[0]["thinkingLevelMap"], {"high": "high"})
-                self.assertFalse(model[0]["compat"]["openRouterRouting"]["allow_fallbacks"])
+            for mint_base_url in (None, MINT_GATEWAY_BASE_URL):
+                with self.subTest(adapter=adapter, mint_base_url=mint_base_url):
+                    catalog = json.loads(models_json(adapter, model_name, "high", mint_base_url=mint_base_url))
+                    provider = catalog["providers"]["openrouter"]
+                    expected_url = mint_base_url or MINT_OPENROUTER_BASE_URL
+                    self.assertEqual(provider["baseUrl"], expected_url)
+                    self.assertEqual(provider["api"], "openai-completions")
+                    self.assertEqual(
+                        provider["apiKey"], "OPENROUTER_API_KEY" if adapter == "prime" else "$OPENROUTER_API_KEY"
+                    )
+                    self.assertNotIn("sk-", json.dumps(catalog))
+                    model = provider["models"]
+                    self.assertEqual([entry["id"] for entry in model], ["deepseek/deepseek-v4-flash"])
+                    self.assertTrue(model[0]["reasoning"])
+                    self.assertEqual(model[0]["thinkingLevelMap"], {"high": "high"})
+                    self.assertFalse(model[0]["compat"]["openRouterRouting"]["allow_fallbacks"])
 
-                settings = settings_json(adapter, composition="controlled_raw")
-                self.assertNotEqual(config_digest(settings), config_digest(settings, json.dumps(catalog)))
+                    settings = settings_json(adapter, composition="controlled_raw")
+                    self.assertNotEqual(
+                        config_digest(settings, mint_base_url=mint_base_url),
+                        config_digest(settings, json.dumps(catalog), mint_base_url=mint_base_url),
+                    )
 
     def test_controlled_adapters_write_catalog_beside_settings(self):
         model_name = "openrouter/deepseek/deepseek-v4-flash"
@@ -379,6 +427,7 @@ class AdapterContractTests(unittest.TestCase):
                     model_name=model_name,
                     composition="controlled_raw",
                     thinking="high",
+                    mint_base_url=MINT_GATEWAY_BASE_URL,
                 )
                 captured = {}
 
@@ -397,7 +446,8 @@ class AdapterContractTests(unittest.TestCase):
                 else:
                     self.assertIn("settings.json", captured["command"])
                 self.assertIn("models.json", captured["command"])
-                self.assertIn(MINT_OPENROUTER_BASE_URL, captured["command"])
+                self.assertIn(MINT_GATEWAY_BASE_URL, captured["command"])
+                self.assertEqual(captured["env"]["OPENROUTER_BASE_URL"], MINT_GATEWAY_BASE_URL)
                 self.assertIn("deepseek/deepseek-v4-flash", captured["command"])
                 self.assertNotIn("sk-", captured["command"])
 
@@ -406,12 +456,14 @@ class AdapterContractTests(unittest.TestCase):
         for adapter_class in adapter_classes():
             with self.subTest(adapter=adapter_class.name()):
                 common = {"logs_dir": Path(tempfile.gettempdir()), "model_name": None}
-                adapter_class(**common, composition="native_default")
+                agent = adapter_class(**common, composition="native_default")
+                self.assertNotIn("mint_base_url", getattr(agent, "_constructor_kwargs", {}))
                 for kwargs in (
                     {"model_name": "openrouter/openai/override"},
                     {"thinking": "high"},
                     {"default_model": "openrouter/openai/ok"},
                     {"default_effort": "high"},
+                    {"mint_base_url": "http://localhost:4949/proxy/https/openrouter.ai/api/v1"},
                 ):
                     with self.assertRaises(ValueError):
                         adapter_class(
@@ -448,7 +500,11 @@ class AdapterContractTests(unittest.TestCase):
             with self.subTest(adapter=adapter_class.name()):
                 with tempfile.TemporaryDirectory() as directory:
                     logs_dir = Path(directory)
-                    agent = adapter_class(logs_dir=logs_dir, composition="native_default")
+                    agent = adapter_class(
+                        logs_dir=logs_dir,
+                        composition="native_default",
+                        mint_base_url=MINT_GATEWAY_BASE_URL,
+                    )
                     captured = {}
 
                     async def fake_exec(environment, *, command, env=None):
@@ -461,7 +517,7 @@ class AdapterContractTests(unittest.TestCase):
                     agent.exec_as_agent = fake_exec
                     asyncio.run(agent.run("task", object(), object()))
                     self.assertFalse(any(marker in captured["command"] for marker in forbidden), captured["command"])
-                    expected_env = mint_environment()
+                    expected_env = mint_environment(mint_base_url=MINT_GATEWAY_BASE_URL)
                     if adapter_class.name() == "prime":
                         expected_env["PRIME_AGENT_KERNEL_PYTHON"] = "/usr/local/bin/crucible-prime-kernel-wrapper"
                     self.assertEqual(captured["env"], expected_env)
@@ -473,7 +529,7 @@ class AdapterContractTests(unittest.TestCase):
             "pi": "read,edit,write",
             "omp": "read,edit,write",
         }
-        stream = (ROOT / "fixtures" / "streams" / "native-success.jsonl").read_text()
+        stream = (ROOT / "fixtures" / "streams" / "native-effort.jsonl").read_text()
         producer = f"import sys; sys.stdout.write({stream!r}); sys.stdout.flush()"
         for adapter, version in versions.items():
             with self.subTest(adapter=adapter), tempfile.TemporaryDirectory() as directory:

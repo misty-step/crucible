@@ -295,9 +295,6 @@ pub struct RunDetail {
     pub harbor_tasks: Vec<StoredHarborTask>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub census_receipts: Vec<Value>,
-    /// Compatibility alias for callers that consumed the first census receipt.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub census_receipt: Option<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exchange_references: Vec<StoredExchangeReference>,
     pub run_record: Option<Value>,
@@ -2260,7 +2257,6 @@ pub fn show_run(db_path: &Path, run_id: &str) -> Result<RunDetail> {
     let prompt_tasks = query_prompt_tasks(&conn, run_id)?;
     let harbor_tasks = query_harbor_tasks(&conn, run_id)?;
     let census_receipts = query_census_receipts(&conn, run_id)?;
-    let census_receipt = census_receipts.first().cloned();
     let exchange_references = query_exchange_references(&conn, run_id)?;
     let materialization = query_materialization(&conn, run_id)?;
     Ok(RunDetail {
@@ -2271,7 +2267,6 @@ pub fn show_run(db_path: &Path, run_id: &str) -> Result<RunDetail> {
         prompt_tasks,
         harbor_tasks,
         census_receipts,
-        census_receipt,
         exchange_references,
         run_record: materialization
             .as_ref()
@@ -2428,7 +2423,6 @@ fn show_receipt_only(conn: &Connection, db_path: &Path, run_id: &str) -> Result<
         prompt_tasks: Vec::new(),
         harbor_tasks: Vec::new(),
         census_receipts,
-        census_receipt: Some(census_receipt.clone()),
         exchange_references,
         run_record: None,
         evaluation_card: None,
@@ -5913,7 +5907,7 @@ mod tests {
         let detail = show_run(&db, "reliability-run").expect("show receipt-only reliability run");
         assert_eq!(detail.run.score_metric, "reliability_failure");
         assert!(detail.run_record.is_none());
-        assert!(detail.census_receipt.is_some());
+        assert_eq!(detail.census_receipts.len(), 1);
         assert!(detail.harbor_tasks.is_empty());
     }
 

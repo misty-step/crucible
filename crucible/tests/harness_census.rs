@@ -403,17 +403,15 @@ fn harbor_ingest_exposes_one_normal_row_and_rejects_duplicate_trial() {
     let detail: Value = serde_json::from_slice(&show.stdout).unwrap();
     assert_eq!(detail["run"]["runner_kind"], "harbor_task");
     assert_eq!(detail["harbor_tasks"].as_array().unwrap().len(), 1);
-    assert_eq!(detail["census_receipt"]["trial_id"], "census-trial-001");
-    assert_eq!(
-        detail["census_receipt"]["composition_requested"],
-        "controlled_raw"
-    );
-    assert_eq!(detail["census_receipt"]["effort_requested"], "high");
-    assert!(detail["census_receipt"]["agent_kwargs_digest"]
+    let receipt = &detail["census_receipts"][0];
+    assert_eq!(receipt["trial_id"], "census-trial-001");
+    assert_eq!(receipt["composition_requested"], "controlled_raw");
+    assert_eq!(receipt["effort_requested"], "high");
+    assert!(receipt["agent_kwargs_digest"]
         .as_str()
         .unwrap()
         .starts_with("sha256:"));
-    assert!(detail["census_receipt"]["agent_allowed_hosts_digest"]
+    assert!(receipt["agent_allowed_hosts_digest"]
         .as_str()
         .unwrap()
         .starts_with("sha256:"));
@@ -428,13 +426,10 @@ fn harbor_ingest_exposes_one_normal_row_and_rejects_duplicate_trial() {
         .unwrap();
     assert_eq!(fields.0.as_deref(), Some("controlled_raw"));
     assert_eq!(fields.1.as_deref(), Some("high"));
-    assert_eq!(
-        fields.2.as_deref(),
-        detail["census_receipt"]["agent_kwargs_digest"].as_str()
-    );
+    assert_eq!(fields.2.as_deref(), receipt["agent_kwargs_digest"].as_str());
     assert_eq!(
         fields.3.as_deref(),
-        detail["census_receipt"]["agent_allowed_hosts_digest"].as_str()
+        receipt["agent_allowed_hosts_digest"].as_str()
     );
 
     let duplicate = run_ingest(
@@ -499,6 +494,7 @@ fn harbor_ingest_persists_canonical_kwargs_and_allowed_host_digests() {
         String::from_utf8_lossy(&show.stderr)
     );
     let detail: Value = serde_json::from_slice(&show.stdout).unwrap();
+    let receipt = &detail["census_receipts"][0];
     let kwargs = BTreeMap::from([
         ("composition".to_string(), "controlled_raw".to_string()),
         ("thinking".to_string(), "high".to_string()),
@@ -506,11 +502,8 @@ fn harbor_ingest_persists_canonical_kwargs_and_allowed_host_digests() {
     let mut hasher = sha2::Sha256::new();
     hasher.update(serde_json::to_vec(&kwargs).unwrap());
     let expected_kwargs = format!("sha256:{:x}", hasher.finalize());
-    assert_eq!(
-        detail["census_receipt"]["agent_kwargs_digest"],
-        expected_kwargs
-    );
-    assert!(detail["census_receipt"]["agent_allowed_hosts_digest"]
+    assert_eq!(receipt["agent_kwargs_digest"], expected_kwargs);
+    assert!(receipt["agent_allowed_hosts_digest"]
         .as_str()
         .unwrap()
         .starts_with("sha256:"));
@@ -796,7 +789,7 @@ fn harbor_ingest_persists_native_provider_auth_failure_without_grader() {
         .map(|tasks| tasks.as_array().is_some_and(Vec::is_empty))
         .unwrap_or(true));
     assert_eq!(
-        show["census_receipt"]["failure_code"],
+        show["census_receipts"][0]["failure_code"],
         "provider_authentication_failed"
     );
 
@@ -1403,7 +1396,7 @@ fn runs_show_lists_quality_and_reliability_receipts_for_one_cell() {
             ("reliability_failure", "reliability"),
         ]
     );
-    assert_eq!(detail["census_receipt"], receipts[0]);
+    assert!(detail.get("census_receipt").is_none());
 
     let human = Command::new(env!("CARGO_BIN_EXE_crucible"))
         .args([
@@ -1483,10 +1476,7 @@ fn runs_show_lists_quality_and_reliability_receipts_for_one_cell() {
         "reliability_failure"
     );
     assert_eq!(reliability_receipts[0]["task_id"], "reliability-only");
-    assert_eq!(
-        reliability_detail["census_receipt"],
-        reliability_receipts[0]
-    );
+    assert!(reliability_detail.get("census_receipt").is_none());
     let _ = fs::remove_dir_all(reliability_root);
     let _ = fs::remove_file(reliability_db);
     let _ = fs::remove_file(db);
