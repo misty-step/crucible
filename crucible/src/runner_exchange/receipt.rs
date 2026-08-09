@@ -2,21 +2,6 @@ use super::*;
 /// Canonical normal receipt for one model-harness census task.
 pub(crate) const CENSUS_TRIAL_RECEIPT_SCHEMA: &str = "harness_census.trial_receipt.v1";
 
-const FAILURE_CLASSES: &[&str] = &[
-    "route",
-    "effort",
-    "provider",
-    "harness",
-    "composition",
-    "transport",
-    "timeout",
-    "fallback",
-    "transcript",
-    "scope",
-    "receipt",
-];
-const FAILURE_STAGES: &[&str] = &["launch", "run", "collect", "grade", "persist"];
-
 pub(super) fn is_lower_snake_token(value: &str) -> bool {
     let mut bytes = value.bytes();
     let Some(first) = bytes.next() else {
@@ -64,12 +49,8 @@ pub(super) fn normalized_failure_fields(
     let code = values[2]
         .and_then(Value::as_str)
         .context("Harbor exchange failure_code must be a string")?;
-    if !FAILURE_CLASSES.contains(&class) {
-        bail!("unsupported Harbor exchange failure_class {:?}", class);
-    }
-    if !FAILURE_STAGES.contains(&stage) {
-        bail!("unsupported Harbor exchange failure_stage {:?}", stage);
-    }
+    FailureClass::parse(class)?;
+    FailureStage::parse(stage)?;
     if !is_lower_snake_token(code) {
         bail!("Harbor exchange failure_code must be a lower_snake_case token");
     }

@@ -204,31 +204,18 @@ def _preflight(args: argparse.Namespace) -> tuple[str | None, bool, bool]:
     return None, True, True
 
 
-def _write_preflight_failure(
+def _attestation_record(
     args: argparse.Namespace,
     transcript: Path,
     attestation: Path,
-    reason: str,
-    endpoint_verified: bool,
-    marker_verified: bool,
-) -> None:
-    transcript.write_bytes(b"")
-    record = {
+    values: dict[str, Any],
+) -> dict[str, Any]:
+    return {
         "schema_version": "crucible.adapter_attestation.v1",
         "adapter": args.adapter,
         "composition": args.composition,
-        "provider_endpoint": EXPECTED_PROVIDER_ENDPOINT if endpoint_verified else None,
-        "credential_marker_verified": marker_verified,
-        "provider_route": None,
         "expected_identity": _safe_identity(args.expected_identity) or None,
-        "observed_identities": [],
-        "observed_efforts": [],
-        "effort": None,
-        "effort_source": None,
         "version": args.version,
-        "turn_count": 0,
-        "timeout_seconds": args.timeout_seconds,
-        "fallback_count": 0,
         "tool_manifest_digest": args.tool_manifest_digest,
         "tool_manifest_source": (
             "versioned_native_default"
@@ -236,20 +223,12 @@ def _write_preflight_failure(
             else "requested_allowlist"
         ),
         "config_digest": args.config_digest,
-        "status": "failed",
-        "reason": reason,
-        "failure_code": reason,
-        "exit_code": 125,
         "capture_limit_bytes": args.max_capture_bytes,
-        "captured_stream_bytes": 0,
-        "transcript_bytes": 0,
-        "capture_overflow": False,
         "transcript_path": str(transcript),
         "attestation_path": str(attestation),
-        "diagnostic": None,
-        "elapsed_seconds": 0.0,
+        "failure_code": values["reason"],
+        **values,
     }
-    attestation.write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def run(args: argparse.Namespace, command: list[str]) -> int:
@@ -261,14 +240,33 @@ def run(args: argparse.Namespace, command: list[str]) -> int:
     max_capture_bytes = args.max_capture_bytes
     preflight_reason, endpoint_verified, marker_verified = _preflight(args)
     if preflight_reason:
-        _write_preflight_failure(
+        transcript.write_bytes(b"")
+        record = _attestation_record(
             args,
             transcript,
             attestation,
-            preflight_reason,
-            endpoint_verified,
-            marker_verified,
+            {
+                "provider_endpoint": EXPECTED_PROVIDER_ENDPOINT if endpoint_verified else None,
+                "credential_marker_verified": marker_verified,
+                "provider_route": None,
+                "observed_identities": [],
+                "observed_efforts": [],
+                "effort": None,
+                "effort_source": None,
+                "turn_count": 0,
+                "timeout_seconds": args.timeout_seconds,
+                "fallback_count": 0,
+                "status": "failed",
+                "reason": preflight_reason,
+                "exit_code": 125,
+                "captured_stream_bytes": 0,
+                "transcript_bytes": 0,
+                "capture_overflow": False,
+                "diagnostic": None,
+                "elapsed_seconds": 0.0,
+            },
         )
+        attestation.write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8")
         return 125
     turn_count = 0
     fallback_count = 0
@@ -421,42 +419,35 @@ def run(args: argparse.Namespace, command: list[str]) -> int:
     resolved_identity = next(iter(observed_identities)) if len(observed_identities) == 1 else None
     resolved_observed_effort = next(iter(observed_efforts)) if len(observed_efforts) == 1 else None
     resolved_effort = resolved_observed_effort
-    record = {
-        "schema_version": "crucible.adapter_attestation.v1",
-        "adapter": args.adapter,
-        "composition": args.composition,
-        "provider_endpoint": EXPECTED_PROVIDER_ENDPOINT,
-        "credential_marker_verified": True,
-        "provider_route": _safe_identity(resolved_identity if native else args.provider_route) or None,
-        "expected_identity": _safe_identity(args.expected_identity) or None,
-        "observed_identities": sorted(identity for identity in observed_identities if _safe_identity(identity)),
-        "observed_efforts": sorted(observed_efforts),
-        "effort": resolved_effort,
-        "effort_source": "observed_jsonl" if resolved_observed_effort else None,
-        "version": args.version,
-        "turn_count": turn_count,
-        "timeout_seconds": timeout_value,
-        "fallback_count": fallback_count,
-        "tool_manifest_digest": args.tool_manifest_digest,
-        "tool_manifest_source": "versioned_native_default" if native else "requested_allowlist",
-        "config_digest": args.config_digest,
-        "status": "passed" if reason is None and return_code == 0 else "failed",
-        "reason": reason,
-        "failure_code": reason,
-        "exit_code": exit_code,
-        "capture_limit_bytes": max_capture_bytes,
-        "captured_stream_bytes": stream_bytes,
-        "transcript_bytes": transcript_bytes,
-        "capture_overflow": capture_overflow,
-        "transcript_path": str(transcript),
-        "attestation_path": str(attestation),
-        "diagnostic": (
-            f"{CAPTURE_FAILURE_CODE}: bounded stdout/stderr prefix is in {transcript}"
-            if capture_overflow
-            else None
-        ),
-        "elapsed_seconds": round(time.monotonic() - started, 3),
-    }
+    record = _attestation_record(
+        args,
+        transcript,
+        attestation,
+        {
+            "provider_endpoint": EXPECTED_PROVIDER_ENDPOINT,
+            "credential_marker_verified": True,
+            "provider_route": _safe_identity(resolved_identity if native else args.provider_route) or None,
+            "observed_identities": sorted(identity for identity in observed_identities if _safe_identity(identity)),
+            "observed_efforts": sorted(observed_efforts),
+            "effort": resolved_effort,
+            "effort_source": "observed_jsonl" if resolved_observed_effort else None,
+            "turn_count": turn_count,
+            "timeout_seconds": timeout_value,
+            "fallback_count": fallback_count,
+            "status": "passed" if reason is None and return_code == 0 else "failed",
+            "reason": reason,
+            "exit_code": exit_code,
+            "captured_stream_bytes": stream_bytes,
+            "transcript_bytes": transcript_bytes,
+            "capture_overflow": capture_overflow,
+            "diagnostic": (
+                f"{CAPTURE_FAILURE_CODE}: bounded stdout/stderr prefix is in {transcript}"
+                if capture_overflow
+                else None
+            ),
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+        },
+    )
     attestation.write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8")
     return exit_code
 

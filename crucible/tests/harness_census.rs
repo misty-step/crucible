@@ -1858,3 +1858,50 @@ fn harbor_ingest_migrates_legacy_response_model_without_losing_rows_or_indexes()
     assert_eq!(index_count, 1);
     let _ = fs::remove_file(db);
 }
+
+#[test]
+fn compare_census_cli_renders_declared_target_and_pair_status() {
+    let db = std::env::temp_dir().join(format!(
+        "crucible-harness-census-cli-target-{}.sqlite",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&db);
+    let json = Command::new(env!("CARGO_BIN_EXE_crucible"))
+        .args([
+            "runs",
+            "compare-census",
+            "--db",
+            db.to_str().unwrap(),
+            "--campaign-id",
+            "missing-campaign",
+            "--json",
+        ])
+        .output()
+        .expect("render census comparison JSON");
+    assert!(
+        json.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json.stderr)
+    );
+    let value: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(value["target_delta"], 1.0);
+    assert!(value.get("meets_target").is_none());
+    assert!(value.get("resolvable_delta").is_none());
+
+    let human = Command::new(env!("CARGO_BIN_EXE_crucible"))
+        .args([
+            "runs",
+            "compare-census",
+            "--db",
+            db.to_str().unwrap(),
+            "--campaign-id",
+            "missing-campaign",
+        ])
+        .output()
+        .expect("render census comparison report");
+    assert!(human.status.success());
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(stdout.contains("target    1.0000"));
+    assert!(!stdout.contains("meets_target"));
+    let _ = fs::remove_file(db);
+}

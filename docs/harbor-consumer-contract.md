@@ -115,6 +115,10 @@ trust only says the existing deterministic Harbor reward path was measured; it
 does not license an architectural model judge, held-out-generalization claim,
 clustered population claim, or public disclosure.
 
+## Controlled harness census
+
+The six-cell census comparison admits trusted complete cells with three terminal quality outcomes, including `quality_failure`; it excludes `reliability_failure`, malformed receipts, and incomplete cells. Raw and enriched arms pair by the same three task IDs. It reports exact descriptive point deltas, a declared `target_delta` of `1.0`, and `meets_target` for each pair from that pair's absolute delta. Its underpowered resolution and noise-floor labels are descriptive only, and it never names a winner.
+
 ## Operator surfaces
 
 `crucible serve --specs <consumer-spec-dir> --db <ledger>` lists and validates

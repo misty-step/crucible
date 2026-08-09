@@ -476,8 +476,7 @@ pub struct CensusComparison {
     pub interval: &'static str,
     pub resolution: &'static str,
     pub noise_floor_verdict: &'static str,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resolvable_delta: Option<f64>,
+    pub target_delta: f64,
     pub campaign_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cohort_id: Option<String>,
@@ -604,6 +603,7 @@ pub struct CensusHarnessComparison {
     pub shared_task_count: usize,
     pub task_deltas: Vec<CensusTaskPointDelta>,
     pub point_delta: f64,
+    pub meets_target: bool,
     pub interval: CensusDeltaInterval,
     pub noise_floor_verdict: &'static str,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2251,83 +2251,21 @@ fn receipt_only_runs(conn: &Connection, filter: RunListFilter<'_>) -> Result<Vec
         if receipt.get("trial_status").and_then(Value::as_str) != Some("reliability_failure") {
             continue;
         }
-        let run = StoredRun {
-            run_id: run_id.clone(),
-            invocation_id,
-            benchmark_id,
-            title: trial_id.clone(),
-            runner_kind: "harbor_task".to_string(),
-            config_id: format!("reliability:{trial_id}"),
-            provider,
-            model,
-            created_at_unix_ms,
-            output_dir: "sqlite:harness_census_receipts".to_string(),
-            run_report: format!("sqlite:harness_census_receipts/{run_id}"),
-            evidence_path: None,
-            spec_path: None,
-            score_metric: "reliability_failure".to_string(),
-            successes: 0,
-            n: 0,
-            point: None,
-            lower: 0.0,
-            upper: 0.0,
-            confidence: 0.0,
-            method: "none".to_string(),
-            harness: Some(harness),
-            tool_allowlist: Vec::new(),
-            trace_path: None,
-            trusted: false,
-            response_model: receipt
-                .get("response_model_attestation")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            scoring_id: String::new(),
-            resource_envelope: None,
-            git_sha: (!git_sha.is_empty()).then_some(git_sha),
-            repo: (!repo.is_empty()).then_some(repo),
-            failure_class: receipt
-                .get("failure_class")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            failure_stage: receipt
-                .get("failure_stage")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            failure_code: receipt
-                .get("failure_code")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            cell_id: receipt
-                .get("cell_id")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            cell_run_id: receipt
-                .get("cell_run_id")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            stage_manifest_digest: receipt
-                .get("stage_manifest_digest")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            task_set_digest: receipt
-                .get("task_set_digest")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            comparison_task_digest: receipt
-                .get("comparison_task_digest")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            task_set_size: receipt.get("task_set_size").and_then(Value::as_u64),
-            retry_policy_digest: receipt
-                .get("retry_policy_digest")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            agent_kwargs_base_digest: receipt
-                .get("agent_kwargs_base_digest")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            cell_status: Some("invalid".to_string()),
-        };
+        let run = receipt_only_stored_run(
+            &run_id,
+            ReceiptOnlyIdentity {
+                invocation_id,
+                campaign_id: benchmark_id,
+                trial_id,
+                created_at_unix_ms,
+                harness,
+                provider,
+                model,
+                git_sha,
+                repo,
+            },
+            &receipt,
+        );
         if filter
             .benchmark
             .is_some_and(|value| value != run.benchmark_id)
@@ -2492,6 +2430,100 @@ struct ReceiptOnlyIdentity {
     repo: String,
 }
 
+fn receipt_only_stored_run(
+    run_id: &str,
+    ReceiptOnlyIdentity {
+        invocation_id,
+        campaign_id,
+        trial_id,
+        created_at_unix_ms,
+        harness,
+        provider,
+        model,
+        git_sha,
+        repo,
+    }: ReceiptOnlyIdentity,
+    receipt: &Value,
+) -> StoredRun {
+    StoredRun {
+        run_id: run_id.to_string(),
+        invocation_id,
+        benchmark_id: campaign_id,
+        title: trial_id.clone(),
+        runner_kind: "harbor_task".to_string(),
+        config_id: format!("reliability:{trial_id}"),
+        provider,
+        model,
+        created_at_unix_ms,
+        output_dir: "sqlite:harness_census_receipts".to_string(),
+        run_report: format!("sqlite:harness_census_receipts/{run_id}"),
+        evidence_path: None,
+        spec_path: None,
+        score_metric: "reliability_failure".to_string(),
+        successes: 0,
+        n: 0,
+        point: None,
+        lower: 0.0,
+        upper: 0.0,
+        confidence: 0.0,
+        method: "none".to_string(),
+        harness: Some(harness),
+        tool_allowlist: Vec::new(),
+        trace_path: None,
+        trusted: false,
+        response_model: receipt
+            .get("response_model_attestation")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        scoring_id: String::new(),
+        resource_envelope: None,
+        git_sha: (!git_sha.is_empty()).then_some(git_sha),
+        failure_class: receipt
+            .get("failure_class")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        failure_stage: receipt
+            .get("failure_stage")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        failure_code: receipt
+            .get("failure_code")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        repo: (!repo.is_empty()).then_some(repo),
+        cell_id: receipt
+            .get("cell_id")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        cell_run_id: receipt
+            .get("cell_run_id")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        stage_manifest_digest: receipt
+            .get("stage_manifest_digest")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        task_set_digest: receipt
+            .get("task_set_digest")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        comparison_task_digest: receipt
+            .get("comparison_task_digest")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        task_set_size: receipt.get("task_set_size").and_then(Value::as_u64),
+        retry_policy_digest: receipt
+            .get("retry_policy_digest")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        agent_kwargs_base_digest: receipt
+            .get("agent_kwargs_base_digest")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        cell_status: Some("invalid".to_string()),
+    }
+}
+
 fn show_receipt_only(conn: &Connection, db_path: &Path, run_id: &str) -> Result<Option<RunDetail>> {
     let identity: Option<ReceiptOnlyIdentity> = conn
         .query_row(
@@ -2520,106 +2552,15 @@ fn show_receipt_only(conn: &Connection, db_path: &Path, run_id: &str) -> Result<
         )
         .optional()
         .context("querying receipt-only run identity")?;
-    let Some(ReceiptOnlyIdentity {
-        invocation_id,
-        campaign_id,
-        trial_id,
-        created_at_unix_ms,
-        harness,
-        provider,
-        model,
-        git_sha,
-        repo,
-    }) = identity
-    else {
+    let Some(identity) = identity else {
         return Ok(None);
     };
     let census_receipts = query_census_receipts(conn, run_id)?;
     let Some(census_receipt) = census_receipts.first().cloned() else {
         return Ok(None);
     };
-    let response_model = census_receipt
-        .get("response_model_attestation")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let failure_class = census_receipt
-        .get("failure_class")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let failure_stage = census_receipt
-        .get("failure_stage")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let failure_code = census_receipt
-        .get("failure_code")
-        .and_then(Value::as_str)
-        .map(str::to_string);
     let exchange_references = query_exchange_references(conn, run_id)?;
-    let run = StoredRun {
-        run_id: run_id.to_string(),
-        invocation_id,
-        benchmark_id: campaign_id,
-        title: trial_id.clone(),
-        runner_kind: "harbor_task".to_string(),
-        config_id: format!("reliability:{trial_id}"),
-        provider,
-        model,
-        created_at_unix_ms,
-        output_dir: "sqlite:harness_census_receipts".to_string(),
-        run_report: format!("sqlite:harness_census_receipts/{run_id}"),
-        evidence_path: None,
-        spec_path: None,
-        score_metric: "reliability_failure".to_string(),
-        successes: 0,
-        n: 0,
-        point: None,
-        lower: 0.0,
-        upper: 0.0,
-        confidence: 0.0,
-        method: "none".to_string(),
-        harness: Some(harness),
-        tool_allowlist: Vec::new(),
-        trace_path: None,
-        trusted: false,
-        response_model,
-        scoring_id: String::new(),
-        resource_envelope: None,
-        git_sha: (!git_sha.is_empty()).then_some(git_sha),
-        failure_class,
-        failure_stage,
-        failure_code,
-        repo: (!repo.is_empty()).then_some(repo),
-        cell_id: census_receipt
-            .get("cell_id")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        cell_run_id: census_receipt
-            .get("cell_run_id")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        stage_manifest_digest: census_receipt
-            .get("stage_manifest_digest")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        task_set_digest: census_receipt
-            .get("task_set_digest")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        comparison_task_digest: census_receipt
-            .get("comparison_task_digest")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        task_set_size: census_receipt.get("task_set_size").and_then(Value::as_u64),
-        retry_policy_digest: census_receipt
-            .get("retry_policy_digest")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        agent_kwargs_base_digest: census_receipt
-            .get("agent_kwargs_base_digest")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        cell_status: Some("invalid".to_string()),
-    };
+    let run = receipt_only_stored_run(run_id, identity, &census_receipt);
     Ok(Some(RunDetail {
         schema_version: RUN_STORE_SCHEMA,
         db: db_path.display().to_string(),
@@ -3239,9 +3180,10 @@ pub fn compare_census(db_path: &Path, campaign_id: &str) -> Result<CensusCompari
         0
     };
     let harness_comparisons = census_harness_comparisons(&cells, eligible);
+    let target_delta = 1.0;
     let comparison_id = census_comparison_id(campaign_id, &cells)?;
     let note = if eligible {
-        "Eligible six-cell controlled cohort; paired raw-vs-enriched task deltas carry deterministic intervals, but n=3 is underpowered and no winner claim is made.".to_string()
+        "Eligible six-cell controlled cohort; raw-vs-enriched task deltas are exact descriptive points with deterministic intervals, but n=3 is underpowered and no winner claim is made.".to_string()
     } else {
         "Product-local census view only: the exact six-cell controlled cohort is incomplete or identity-mismatched; no six-arm claim is made.".to_string()
     };
@@ -3269,7 +3211,7 @@ pub fn compare_census(db_path: &Path, campaign_id: &str) -> Result<CensusCompari
         } else {
             "not_computed"
         },
-        resolvable_delta: eligible.then_some(1.0),
+        target_delta,
         campaign_id: campaign_id.to_string(),
         cohort_id,
         model_requested,
@@ -3362,11 +3304,16 @@ fn census_cell_from_input(cell_run_id: String, input: CensusCellInput) -> Census
         if !task_ids.insert(score.task_id.as_str()) {
             reasons.push("duplicate_task_id".to_string());
         }
-        if score.trial_status != "success" {
-            reasons.push(format!("task_{}_not_success", score.task_id));
-        }
-        if score.hard_pass != Some(true) {
-            reasons.push(format!("task_{}_not_hard_passing", score.task_id));
+        let terminal_quality = match score.trial_status.as_str() {
+            "success" => score.hard_pass == Some(true),
+            "quality_failure" => score.hard_pass == Some(false),
+            _ => false,
+        };
+        if !terminal_quality {
+            reasons.push(format!(
+                "task_{}_not_terminal_quality_outcome",
+                score.task_id
+            ));
         }
         if score
             .task_points
@@ -3728,12 +3675,14 @@ fn census_harness_comparisons(
                 seed,
                 32,
             )?;
+            let point_delta = interval.point;
             Some(CensusHarnessComparison {
                 harness: harness.to_string(),
                 raw_cell_run_id: raw.cell_run_id.clone(),
                 enriched_cell_run_id: enriched.cell_run_id.clone(),
                 shared_task_count: task_deltas.len(),
-                point_delta: interval.point,
+                point_delta,
+                meets_target: point_delta.abs() >= 1.0,
                 task_deltas,
                 interval: CensusDeltaInterval {
                     point: interval.point,
@@ -9709,8 +9658,8 @@ mod tests {
         assert_eq!(pivot.rows[0].latest_run.harness.as_deref(), Some("codex"));
     }
     #[test]
-    fn census_cell_requires_all_three_hard_passing_task_receipts() {
-        let receipt = |index: usize, hard_pass: bool| {
+    fn census_cell_accepts_three_terminal_quality_outcomes() {
+        let receipt = |index: usize, quality_failure: bool| {
             let mut receipt = serde_json::json!({
                 "campaign_id": "campaign",
                 "cell_id": "harness-raw",
@@ -9743,13 +9692,17 @@ mod tests {
                 "agent_kwargs_digest": "kwargs",
                 "composition_digest": "composition",
                 "agent_allowed_hosts_digest": "hosts",
-                "task_id": format!("task-{index}"),
+                "task_id": format!("fixture-{index}"),
                 "trial_id": format!("trial-{index}"),
                 "task_digest": format!("task-digest-{index}"),
                 "comparison_task_digest": format!("comparison-{index}"),
-                "trial_status": "success",
-                "hard_pass": hard_pass,
-                "task_points": if hard_pass { 1.0 } else { 0.5 },
+                "trial_status": if quality_failure {
+                    "quality_failure"
+                } else {
+                    "success"
+                },
+                "hard_pass": !quality_failure,
+                "task_points": if quality_failure { 0.0 } else { 1.0 },
             });
             let object = receipt.as_object_mut().expect("receipt object");
             for (field, value) in [
@@ -9763,7 +9716,7 @@ mod tests {
             receipt
         };
         let input = CensusCellInput {
-            receipts: (0..3).map(|index| receipt(index, true)).collect(),
+            receipts: (0..3).map(|index| receipt(index, false)).collect(),
             trusted: Some(true),
             cell_status: Some("complete".to_string()),
             successes: Some(3),
@@ -9793,6 +9746,13 @@ mod tests {
                 candidate.harness_version = format!("{harness}-v1");
                 candidate.cell_run_id = format!("run-{harness}-{composition}");
                 candidate.row_id = Some(format!("row-{harness}-{composition}"));
+                if composition == "controlled_enriched" {
+                    candidate.task_scores[2].trial_status = "quality_failure".to_string();
+                    candidate.task_scores[2].hard_pass = Some(false);
+                    candidate.task_scores[2].task_points = Some(0.0);
+                    candidate.successes = 2;
+                    candidate.point = Some(2.0 / 3.0);
+                }
                 cells.push(candidate);
             }
         }
@@ -9803,10 +9763,15 @@ mod tests {
         assert!(comparisons.iter().all(|comparison| {
             comparison.interval.interpretation == "descriptive_non_inferential"
                 && comparison.winner.is_none()
+                && comparison.shared_task_count == 3
+                && comparison.point_delta.abs() > 0.0
+                && !comparison.meets_target
         }));
+        let pair_json = serde_json::to_value(&comparisons[0]).expect("serialize census pair");
+        assert_eq!(pair_json["meets_target"], false);
 
         let input = CensusCellInput {
-            receipts: (0..3).map(|index| receipt(index, index != 2)).collect(),
+            receipts: (0..3).map(|index| receipt(index, index == 2)).collect(),
             trusted: Some(true),
             cell_status: Some("complete".to_string()),
             successes: Some(2),
@@ -9818,11 +9783,78 @@ mod tests {
             method: Some("wilson".to_string()),
         };
         let cell = census_cell_from_input("run-harness-raw".to_string(), input);
+        assert!(cell.eligible);
+        assert_eq!(cell.task_scores[2].trial_status, "quality_failure");
+        assert_eq!(cell.task_scores[2].hard_pass, Some(false));
+        let mut reliability = receipt(0, false);
+        reliability["trial_status"] = Value::String("reliability_failure".to_string());
+        reliability["hard_pass"] = Value::Null;
+        reliability["task_points"] = Value::Null;
+        let mut receipts = (0..3)
+            .map(|index| receipt(index, index == 2))
+            .collect::<Vec<_>>();
+        receipts[0] = reliability;
+        let cell = census_cell_from_input(
+            "run-harness-raw".to_string(),
+            CensusCellInput {
+                receipts,
+                trusted: Some(true),
+                cell_status: Some("complete".to_string()),
+                successes: Some(2),
+                n: Some(3),
+                point: Some(2.0 / 3.0),
+                lower: Some(0.208),
+                upper: Some(0.939),
+                confidence: Some(0.95),
+                method: Some("wilson".to_string()),
+            },
+        );
         assert!(!cell.eligible);
+        assert_eq!(cell.task_scores[0].trial_status, "reliability_failure");
         assert!(cell
             .eligibility_reasons
             .iter()
-            .any(|reason| reason == "task_task-2_not_hard_passing"));
+            .any(|reason| reason == "task_fixture-0_not_terminal_quality_outcome"));
+    }
+    #[test]
+    fn census_comparison_serializes_target_fields_without_legacy_field() {
+        let comparison = CensusComparison {
+            schema_version: CENSUS_COMPARISON_SCHEMA,
+            comparison_id: "comparison".to_string(),
+            db: "db".to_string(),
+            comparison_kind: "census_comparison",
+            attribution: "config_delta",
+            scope: "cross_harness",
+            strictness: "exact_six_cell_controlled",
+            shared_task_count: 3,
+            interval: "descriptive",
+            resolution: "underpowered",
+            noise_floor_verdict: "underpowered",
+            target_delta: 1.0,
+            campaign_id: "campaign".to_string(),
+            cohort_id: None,
+            model_requested: None,
+            effort_requested: None,
+            provider_route_resolved: None,
+            provider_effort_resolved: None,
+            task_set_digest: None,
+            task_set_size: None,
+            stage_manifest_digest: None,
+            cell_run_ids: Vec::new(),
+            harness_comparisons: Vec::new(),
+            expected_cell_count: 6,
+            present_cell_count: 6,
+            eligible_cell_count: 6,
+            execution_complete: true,
+            eligible: true,
+            claim: None,
+            note: "descriptive".to_string(),
+            cells: Vec::new(),
+        };
+        let json = serde_json::to_value(comparison).expect("serialize census comparison");
+        assert_eq!(json["target_delta"], 1.0);
+        assert!(json.get("meets_target").is_none());
+        assert!(json.get("resolvable_delta").is_none());
     }
     #[test]
     fn census_bootstrap_interval_is_seed_robust_and_non_inferential() {

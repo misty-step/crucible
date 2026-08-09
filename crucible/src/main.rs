@@ -78,9 +78,9 @@
 //!   printed report as skipped, with why (an unsupported assertion type, more
 //!   than one assertion, an unresolved `$ref`/`{{var}}`, ...) — never
 //!   silently dropped. See [`crucible_core::import`] for the projection.
-//! - `crucible runner-exchange execute --root <DIR> --json` reads one
+//! - `crucible runner-exchange execute --root <DIR>` reads one
 //!   `crucible.runner_exchange_request.v1` from stdin, runs the declared
-//!   executable under its isolated workspace policy, and emits one result.
+//!   executable under its isolated workspace policy, and emits one JSON result.
 //! - `crucible doctor [--json]` (crucible-911) is the push-button,
 //!   verified-live onboarding check: it proves the CLI runs, the MCP server
 //!   initializes and lists tools, `crucible serve` binds a port and answers
@@ -475,9 +475,6 @@ enum RunnerExchangeCommand {
         /// Optional executable override. Normally adapter_payload owns executable+args.
         #[arg(long, value_name = "PATH")]
         executable: Option<PathBuf>,
-        /// Keep stdout as the JSON result protocol. This flag is explicit for scripts.
-        #[arg(long)]
-        json: bool,
         /// SQLite run ledger path. Defaults to CRUCIBLE_DB when set or the local run store.
         #[arg(long, value_name = "PATH")]
         db: Option<PathBuf>,
@@ -1550,13 +1547,7 @@ fn print_census_comparison(comparison: &run_store::CensusComparison) {
         "  verdict    resolution={} noise_floor={}",
         comparison.resolution, comparison.noise_floor_verdict
     );
-    println!(
-        "  resolvable {}",
-        comparison
-            .resolvable_delta
-            .map(|value| format!("{value:.4}"))
-            .unwrap_or_else(|| "n/a".to_string())
-    );
+    println!("  target    {:.4}", comparison.target_delta);
     println!(
         "  eligible   {}  cells={}/{}",
         comparison.eligible, comparison.present_cell_count, comparison.expected_cell_count
@@ -1582,7 +1573,7 @@ fn print_census_comparison(comparison: &run_store::CensusComparison) {
     }
     for pair in &comparison.harness_comparisons {
         println!(
-            "  pair        {} raw={} enriched={} delta={:+.4} CI=[{:+.4}, {:+.4}] n={} {}",
+            "  pair        {} raw={} enriched={} delta={:+.4} CI=[{:+.4}, {:+.4}] n={} meets_target={} {}",
             pair.harness,
             pair.raw_cell_run_id,
             pair.enriched_cell_run_id,
@@ -1590,6 +1581,7 @@ fn print_census_comparison(comparison: &run_store::CensusComparison) {
             pair.interval.lower,
             pair.interval.upper,
             pair.shared_task_count,
+            pair.meets_target,
             pair.noise_floor_verdict,
         );
     }

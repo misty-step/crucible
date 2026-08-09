@@ -222,25 +222,36 @@ fn evidence_digest_mismatch_is_rejected() {
     let _guard = ENV_LOCK.lock().unwrap();
     clean_environment();
     let root = temp_root("digest");
+    let content = b"done\n";
     make_executable(
-            &root,
-            "runner.sh",
-            "printf 'done\\n' > final.txt\nwhile IFS= read -r line || [ -n \"$line\" ]; do printf '%s\\n' \"$line\"; done < result.json",
-        );
-    let mut child: Value = serde_json::from_str(include_str!(
-        "../../../crucible-core/tests/fixtures/runner-exchange/generic-result.json"
-    ))
-    .unwrap();
-    child["output"]["primary_artifact"] = json!("workspace/final.txt");
-    child["evidence"] = json!([{"kind":"final_state","path":"workspace/final.txt","sha256":"0000000000000000000000000000000000000000000000000000000000000000","media_type":"text/plain"}]);
+        &root,
+        "runner.sh",
+        "printf 'done\\n' > final.txt\nwhile IFS= read -r line || [ -n \"$line\" ]; do printf '%s\\n' \"$line\"; done < result.json",
+    );
+    let mut request = request(&root, "runner.sh");
+    let mut child: Value =
+        serde_json::from_str(&valid_child_result("workspace/final.txt", content)).unwrap();
+    child["adapter"]["digest"] = json!(request.adapter.digest);
+    child["evidence"][0]["sha256"] = json!("0".repeat(64));
     std::fs::write(
         root.join("workspace/result.json"),
         serde_json::to_vec(&child).unwrap(),
     )
     .unwrap();
-    let result = execute_request(&root, None, &request(&root, "runner.sh")).unwrap();
+    request.input.digest = format!(
+        "sha256:{}",
+        input_snapshot_digest(&root.join("workspace")).unwrap()
+    );
+    let result = execute_request(&root, None, &request).unwrap();
     assert_eq!(result.status, ExchangeStatus::MalformedOutput);
-    assert_eq!(result.error.unwrap().code, "invalid_result");
+    let error = result.error.expect("evidence digest error");
+    assert_eq!(error.code, "invalid_evidence");
+    let validation = error
+        .detail
+        .get("validation")
+        .and_then(Value::as_str)
+        .expect("evidence validation detail");
+    assert!(validation.contains("evidence workspace/final.txt digest mismatch"));
 }
 #[test]
 fn output_limit_is_enforced_while_process_runs() {

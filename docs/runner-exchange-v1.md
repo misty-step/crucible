@@ -62,7 +62,7 @@ The same rule applies to actual response-model identity.
 
 The production process boundary is:
 
-    crucible runner-exchange execute --root <exchange-root> --db <ledger.sqlite> --json < request.json
+    crucible runner-exchange execute --root <exchange-root> --db <ledger.sqlite> < request.json
 
 The request is the only stdin message. The executable and argument vector stay
 inside `adapter_payload` (`executable` plus `args`, or a `command` string/array)
@@ -98,7 +98,7 @@ rate. A kernel CPU-time ceiling backs a process monitor, and final `wait4`
 resource usage prevents a short-lived process from escaping the CPU or peak-RSS
 check. Wall time, output size, process RSS, and aggregate workspace storage have
 bounded monitors; per-file output has a kernel size limit. The driver uses
-deadline-bounded pipe collection. It emits one result envelope for an invalid
+deadline-bounded pipe collection. It emits one JSON result envelope for an invalid
 request or malformed stdin. Child JSON is validated against the request before
 success. A non-zero exit, timeout, missing evidence, or digest mismatch becomes
 an explicit failure status.
@@ -125,6 +125,10 @@ envelope, so an unrecorded execution cannot masquerade as a durable receipt.
 It projects a completed Harbor receipt only when `trial.task_name` equals the
 request `task_id`. It does not add a `RunnerKind` or claim that the live
 `harbor_task` runner emits exchange results.
+
+## Controlled census comparison
+
+The controlled census accepts a trusted, complete cell with exactly three terminal quality receipts. Both `success` and `quality_failure` are valid quality outcomes; `reliability_failure`, malformed receipts, and incomplete cells remain ineligible. Raw and enriched cells pair only when they contain the same three task IDs. The comparison reports exact descriptive raw-versus-enriched point deltas, declares `target_delta: 1.0`, and sets each pair's `meets_target` when its absolute delta reaches that target. Resolution and noise-floor labels remain descriptive and underpowered; the output never declares a winner.
 
 ## Compatibility and validation
 
