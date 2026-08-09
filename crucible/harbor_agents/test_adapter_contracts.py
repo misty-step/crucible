@@ -174,6 +174,15 @@ class AdapterContractTests(unittest.TestCase):
                 pattern = rf"(?<![A-Za-z0-9_-]){re.escape(removed)}(?![A-Za-z0-9_-])"
                 self.assertIsNone(re.search(pattern, help_text), f"{command} help accepts removed {removed}")
 
+    def test_parse_version_normalizes_declared_version_token(self):
+        for adapter_class in adapter_classes():
+            with self.subTest(adapter=adapter_class.name()):
+                agent = object.__new__(adapter_class)
+                self.assertEqual(
+                    agent.parse_version(f"{agent.BINARY_NAME}/{agent.DEFAULT_VERSION}\n"),
+                    agent.DEFAULT_VERSION,
+                )
+
     def test_version_check_requires_an_exact_output_token(self):
         prime_class = next(agent for agent in adapter_classes() if agent.name() == "prime")
         agent = object.__new__(prime_class)
@@ -418,7 +427,7 @@ class AdapterContractTests(unittest.TestCase):
                 self.assertEqual(provider["api"], "openai-completions")
                 self.assertEqual(
                     provider["apiKey"],
-                    "OPENROUTER_API_KEY" if adapter == "prime" else "$OPENROUTER_API_KEY",
+                    "OPENROUTER_API_KEY" if adapter == "prime" else MINT_OPENROUTER_MARKER,
                 )
                 self.assertNotIn("sk-", json.dumps(catalog))
                 model = provider["models"]

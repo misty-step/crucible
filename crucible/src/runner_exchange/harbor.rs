@@ -129,8 +129,13 @@ fn classify_canonical_reliability(code: &str) -> Option<(&'static str, &'static 
         Some(("timeout", "run"))
     } else if code.starts_with("verifier_") {
         Some(("harness", "grade"))
-    } else if matches!(code, "harbor_job_setup_failed" | "harbor_spawn_failed") {
+    } else if matches!(
+        code,
+        "harbor_job_setup_failed" | "harbor_spawn_failed" | "harbor_command_invalid"
+    ) {
         Some(("harness", "launch"))
+    } else if code == "harbor_execution_failed" {
+        Some(("harness", "run"))
     } else if code.starts_with("harbor_") {
         Some(("harness", "collect"))
     } else {

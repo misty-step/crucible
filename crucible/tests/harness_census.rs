@@ -1102,6 +1102,20 @@ fn harbor_ingest_maps_infrastructure_and_canonical_errors() {
             "launch",
             false,
         ),
+        (
+            "harbor_command_invalid",
+            "execution_error",
+            "harness",
+            "launch",
+            false,
+        ),
+        (
+            "harbor_execution_failed",
+            "execution_error",
+            "harness",
+            "run",
+            false,
+        ),
     ] {
         let root = variant_root(
             &source,

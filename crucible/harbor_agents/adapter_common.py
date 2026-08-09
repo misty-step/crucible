@@ -91,7 +91,7 @@ def models_json(
     _, model = parse_openrouter_model(model_name)
     if adapter not in {"prime", "pi", "omp"}:
         raise ValueError(f"unknown adapter {adapter!r}")
-    credential_reference = "OPENROUTER_API_KEY" if adapter == "prime" else "$OPENROUTER_API_KEY"
+    credential_reference = "OPENROUTER_API_KEY" if adapter == "prime" else MINT_OPENROUTER_MARKER
     return json.dumps(
         {
             "providers": {
@@ -366,7 +366,8 @@ class AdapterBase:
         return self._VERSION_COMMAND
 
     def parse_version(self, stdout: str) -> str:
-        return stdout.strip().splitlines()[-1].strip()
+        tokens = stdout.replace("/", " ").split()
+        return self.DEFAULT_VERSION if self.DEFAULT_VERSION in tokens else stdout.strip().splitlines()[-1].strip()
 
     def _version_check_command(self, version: str) -> str:
         expected = shlex.quote(version)
