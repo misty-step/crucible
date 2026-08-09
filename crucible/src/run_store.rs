@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use crucible_core::{
-    bootstrap_interval, minimum_detectable_effect_paired, required_n_paired, CandidateKind,
+    bootstrap_envelope, minimum_detectable_effect_paired, required_n_paired, CandidateKind,
     DeltaVerdict, EvalSpec, EvaluationCard, ExchangeStatus, FixtureRef, McnemarOutcome,
     PairedComparison, Provenance, ResourceEnvelope, RunRecord, RunScore, RunnerExchangeRequest,
     RunnerExchangeResult, EVALUATION_CARD_SCHEMA, RUN_RECORD_SCHEMA, TRACE_SCHEMA,
@@ -476,6 +476,8 @@ pub struct CensusComparison {
     pub interval: &'static str,
     pub resolution: &'static str,
     pub noise_floor_verdict: &'static str,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolvable_delta: Option<f64>,
     pub campaign_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cohort_id: Option<String>,
@@ -623,6 +625,8 @@ pub struct CensusDeltaInterval {
     pub upper: f64,
     pub confidence: f64,
     pub method: &'static str,
+    pub interpretation: &'static str,
+    pub ensemble: usize,
     pub resamples: usize,
     pub seed: u64,
 }
@@ -1425,12 +1429,11 @@ fn validate_staged_receipt_identity(root: &Path, receipt: &CanonicalTaskReceipt)
         "effort_requested",
         "provider_route_resolved",
         "provider_effort_resolved",
-        "dockerfile_digest",
-        "gateway_digest",
-        "gateway_dockerfile_digest",
-        "compose_digest",
         "default_resolution_source",
         "effort_source",
+        "row_id",
+        "cohort_id",
+        "baseline_id",
         "profile_digest",
         "task_set_digest",
         "task_set_size",
@@ -1441,7 +1444,6 @@ fn validate_staged_receipt_identity(root: &Path, receipt: &CanonicalTaskReceipt)
         "composition_digest",
         "adapter_digest",
         "mcp_digest",
-        "tool_manifest_digest",
         "network_mode",
         "transport_network_mode",
         "network_enforcement",
@@ -1473,9 +1475,15 @@ fn validate_staged_receipt_identity(root: &Path, receipt: &CanonicalTaskReceipt)
         "compose_digest",
         "comparison_task_digest",
         "source_cluster",
+        "context_manifest_digest",
+        "context_pack_digest",
         "context_digest",
         "skill_digest",
+        "grader_digest",
     ] {
+        if field == "grader_digest" && receipt.grader_digest.is_none() {
+            continue;
+        }
         if !staged_identity_matches(field, task.get(field), receipt_value.get(field)) {
             bail!("census receipt {field} does not match immutable stage task");
         }
@@ -3249,8 +3257,8 @@ pub fn compare_census(db_path: &Path, campaign_id: &str) -> Result<CensusCompari
         attribution: "config_delta",
         scope,
         strictness: "exact_six_cell_controlled",
+        interval: "wilson_per_cell+bootstrap_envelope_descriptive",
         shared_task_count,
-        interval: "wilson_per_cell+bootstrap_paired_task_delta",
         resolution: if eligible {
             "underpowered"
         } else {
@@ -3261,6 +3269,7 @@ pub fn compare_census(db_path: &Path, campaign_id: &str) -> Result<CensusCompari
         } else {
             "not_computed"
         },
+        resolvable_delta: eligible.then_some(1.0),
         campaign_id: campaign_id.to_string(),
         cohort_id,
         model_requested,
@@ -3711,12 +3720,13 @@ fn census_harness_comparisons(
                 .map(|delta| delta.delta)
                 .collect::<Vec<_>>();
             let seed = census_bootstrap_seed(harness);
-            let interval = bootstrap_interval(
+            let interval = bootstrap_envelope(
                 &deltas,
                 |values: &[f64]| values.iter().sum::<f64>() / values.len() as f64,
                 1_000,
                 0.95,
                 seed,
+                32,
             )?;
             Some(CensusHarnessComparison {
                 harness: harness.to_string(),
@@ -3730,8 +3740,10 @@ fn census_harness_comparisons(
                     lower: interval.lower,
                     upper: interval.upper,
                     confidence: 0.95,
-                    method: "bootstrap_percentile",
-                    resamples: 1_000,
+                    method: "bootstrap_envelope",
+                    interpretation: "descriptive_non_inferential",
+                    ensemble: interval.seeds,
+                    resamples: interval.resamples,
                     seed,
                 },
                 noise_floor_verdict: "underpowered",
@@ -4431,8 +4443,6 @@ fn init_schema(conn: &Connection) -> Result<()> {
             comparison_json TEXT NOT NULL,
             created_at_unix_ms INTEGER NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_census_comparisons_campaign
-            ON harness_census_comparisons(campaign_id, created_at_unix_ms DESC);
         ",
     ))
     .context("initializing run-store schema")?;
@@ -6602,8 +6612,8 @@ mod tests {
     }
 
     fn identity_receipt() -> CanonicalTaskReceipt {
-        serde_json::from_value(serde_json::json!({
-            "schema_version": crate::runner_exchange::CENSUS_TRIAL_RECEIPT_SCHEMA,
+        serde_json::from_str(r#"{
+            "schema_version": "harness_census.trial_receipt.v1",
             "crucible_run_id": "identity-run",
             "cell_id": "identity-cell",
             "cell_run_id": "identity-campaign--identity-cell",
@@ -6624,6 +6634,7 @@ mod tests {
             "retry_policy_digest": "sha256:retry",
             "agent_kwargs_base_digest": "sha256:kwargs-base",
             "profile_digest": "sha256:profile",
+            "grader_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "effort_requested": "low",
             "agent_kwargs_digest": "sha256:kwargs-a",
             "agent_allowed_hosts_digest": "sha256:hosts-a",
@@ -6633,6 +6644,8 @@ mod tests {
             "composition_digest": "sha256:composition",
             "adapter_digest": "sha256:adapter",
             "context_digest": "sha256:context",
+            "context_manifest_digest": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+            "context_pack_digest": "sha256:7777777777777777777777777777777777777777777777777777777777777777",
             "skill_digest": "sha256:skill",
             "mcp_digest": "sha256:mcp",
             "tool_manifest_digest": "sha256:tools",
@@ -6642,7 +6655,7 @@ mod tests {
             "task_network_enforcement": "docker_internal_network",
             "trial_status": "success",
             "transport_retry_count": 0
-        }))
+        }"#)
         .expect("build identity receipt")
     }
 
@@ -9761,7 +9774,36 @@ mod tests {
             confidence: Some(0.95),
             method: Some("wilson".to_string()),
         };
-        assert!(census_cell_from_input("run-harness-raw".to_string(), input).eligible);
+        let cell = census_cell_from_input("run-harness-raw".to_string(), input);
+        assert!(cell.eligible);
+        let mut mixed = cell.clone();
+        mixed.task_scores[2].comparison_task_digest = "mixed-task-set".to_string();
+        assert_ne!(census_task_identity(&cell), census_task_identity(&mixed));
+        let mut cells = Vec::new();
+        for harness in ["harness-a", "harness-b", "harness-c"] {
+            for (composition, digest) in [
+                ("controlled_raw", "raw-composition"),
+                ("controlled_enriched", "enriched-composition"),
+            ] {
+                let mut candidate = cell.clone();
+                candidate.harness = harness.to_string();
+                candidate.composition = composition.to_string();
+                candidate.composition_digest = digest.to_string();
+                candidate.adapter_digest = format!("adapter-{harness}");
+                candidate.harness_version = format!("{harness}-v1");
+                candidate.cell_run_id = format!("run-{harness}-{composition}");
+                candidate.row_id = Some(format!("row-{harness}-{composition}"));
+                cells.push(candidate);
+            }
+        }
+        assert_eq!(cells.len(), 6);
+        assert!(cells.iter().all(|candidate| candidate.eligible));
+        let comparisons = census_harness_comparisons(&cells, true);
+        assert_eq!(comparisons.len(), 3);
+        assert!(comparisons.iter().all(|comparison| {
+            comparison.interval.interpretation == "descriptive_non_inferential"
+                && comparison.winner.is_none()
+        }));
 
         let input = CensusCellInput {
             receipts: (0..3).map(|index| receipt(index, index != 2)).collect(),
@@ -9781,5 +9823,24 @@ mod tests {
             .eligibility_reasons
             .iter()
             .any(|reason| reason == "task_task-2_not_hard_passing"));
+    }
+    #[test]
+    fn census_bootstrap_interval_is_seed_robust_and_non_inferential() {
+        let deltas = [-1.0, 0.0, 1.0];
+        let seed = census_bootstrap_seed("harness");
+        let interval = bootstrap_envelope(
+            &deltas,
+            |values: &[f64]| values.iter().sum::<f64>() / values.len() as f64,
+            1_000,
+            0.95,
+            seed,
+            32,
+        )
+        .expect("non-empty bootstrap envelope");
+        assert_eq!(interval.seeds, 32);
+        assert_eq!(interval.resamples, 1_000);
+        assert!(interval.lower <= interval.point && interval.point <= interval.upper);
+        assert_eq!(census_bootstrap_seed("harness"), seed);
+        assert_ne!(census_bootstrap_seed("other-harness"), seed);
     }
 }

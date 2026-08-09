@@ -77,21 +77,14 @@ impl HarborTrialInput {
 }
 
 #[derive(Debug, Default)]
-struct HarborIdentityAggregate {
-    values: BTreeMap<String, String>,
-}
+struct HarborIdentityAggregate;
 impl HarborIdentityAggregate {
     fn resolve(
-        &mut self,
+        &self,
         field: &str,
         values: impl IntoIterator<Item = Option<String>>,
     ) -> Result<Option<String>> {
-        let value = reconcile_identity(field, values)?;
-        if let Some(value) = value.as_ref() {
-            self.values.insert(field.to_string(), value.clone());
-            debug_assert_eq!(self.values.get(field), Some(value));
-        }
-        Ok(value)
+        reconcile_identity(field, values)
     }
 }
 fn classify_infrastructure_error(
@@ -147,7 +140,7 @@ pub(crate) fn prepare_harbor_ingest(
 )> {
     let request: RunnerExchangeRequest = read_json(request_path)?;
     let result: RunnerExchangeResult = read_json(result_path)?;
-    let mut identity = HarborIdentityAggregate::default();
+    let identity = HarborIdentityAggregate;
     request
         .validate()
         .map_err(|errors| anyhow::anyhow!("runner exchange request rejected: {errors:?}"))?;
@@ -547,6 +540,26 @@ pub(crate) fn prepare_harbor_ingest(
             ],
         )?
         .context("Harbor ingest requires context_digest")?;
+    let context_manifest_digest = identity
+        .resolve(
+            "context_manifest_digest",
+            [
+                checked_payload_string(request_payload, "context_manifest_digest")?,
+                checked_payload_string(payload, "context_manifest_digest")?,
+                checked_trial_string(&trial, "context_manifest_digest")?,
+            ],
+        )?
+        .context("Harbor ingest requires context_manifest_digest")?;
+    let context_pack_digest = identity
+        .resolve(
+            "context_pack_digest",
+            [
+                checked_payload_string(request_payload, "context_pack_digest")?,
+                checked_payload_string(payload, "context_pack_digest")?,
+                checked_trial_string(&trial, "context_pack_digest")?,
+            ],
+        )?
+        .context("Harbor ingest requires context_pack_digest")?;
     let skill_digest = identity
         .resolve(
             "skill_digest",
@@ -771,7 +784,11 @@ pub(crate) fn prepare_harbor_ingest(
         )
     };
     let mut evidence_refs = vec![trial_ref.clone()];
-    let mut transcript_ref = options.transcript_ref.clone();
+    let mut transcript_ref = options
+        .transcript_ref
+        .clone()
+        .map(|value| verified_content_ref(&options.root, "transcript_ref", value))
+        .transpose()?;
     for evidence in &result.evidence {
         let actual = content_ref(&options.root, &options.root.join(&evidence.path))?;
         let expected = format!("sha256:{}@{}", evidence.sha256, evidence.path);
@@ -779,6 +796,12 @@ pub(crate) fn prepare_harbor_ingest(
             bail!("Harbor evidence digest mismatch for {}", evidence.path);
         }
         if evidence.kind == "transcript" {
+            if transcript_ref
+                .as_deref()
+                .is_some_and(|expected| expected != actual)
+            {
+                bail!("Harbor transcript_ref does not match result transcript evidence");
+            }
             transcript_ref = Some(actual.clone());
         }
         evidence_refs.push(actual);
@@ -860,9 +883,6 @@ pub(crate) fn prepare_harbor_ingest(
             checked_trial_string(&trial, "system_identity")?,
         ],
     )?;
-    if let Some(transcript_ref) = transcript_ref.as_deref() {
-        validate_content_ref("transcript_ref", transcript_ref)?;
-    }
     let in_count = result.usage.as_ref().and_then(|usage| usage.input_tokens);
     let cache_count = result.usage.as_ref().and_then(|usage| usage.cache_tokens);
     let out_count = result.usage.as_ref().and_then(|usage| usage.output_tokens);
@@ -891,6 +911,9 @@ pub(crate) fn prepare_harbor_ingest(
         cohort_id,
         baseline_id,
         profile_digest,
+        grader_digest: grader
+            .as_ref()
+            .map(|value| format!("sha256:{}", value.grader_digest)),
         model_requested,
         effort_requested,
         composition_requested: composition_requested.clone(),
@@ -912,6 +935,8 @@ pub(crate) fn prepare_harbor_ingest(
         adapter_digest: request.adapter.digest.clone(),
         system_identity,
         context_digest,
+        context_manifest_digest: Some(context_manifest_digest),
+        context_pack_digest: Some(context_pack_digest),
         skill_digest,
         mcp_digest,
         tool_manifest_digest,

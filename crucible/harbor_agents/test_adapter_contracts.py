@@ -15,6 +15,7 @@ import unittest
 from .adapter_common import (
     MAX_TURNS,
     MINT_GATEWAY_BASE_URL,
+    MINT_OPENROUTER_MARKER,
     PRIME_KERNEL_WRAPPER,
     TIMEOUT_SECONDS,
     build_argv,
@@ -35,7 +36,6 @@ ROOT = Path(__file__).resolve().parent
 GUARD = ROOT / "process_guard.py"
 HELP_CAPTURE = ROOT / "fixtures" / "host_help.json"
 
-
 def run_guard(
     tmp: Path,
     *,
@@ -46,6 +46,8 @@ def run_guard(
     composition: str = "controlled_raw",
     adapter: str = "fake",
     version: str = "fake",
+    provider_endpoint: str | None = MINT_GATEWAY_BASE_URL,
+    credential_marker: str | None = MINT_OPENROUTER_MARKER,
 ):
     if composition != "native_default":
         expected = "openrouter/openai/ok" if expected is None else expected
@@ -69,6 +71,8 @@ def run_guard(
         str(attestation),
         "--composition",
         composition,
+        "--expected-base-url",
+        MINT_GATEWAY_BASE_URL,
     ]
     if expected:
         argv += ["--provider-route", expected]
@@ -94,7 +98,16 @@ def run_guard(
         "-c",
         producer,
     ]
-    result = subprocess.run(argv, text=True, capture_output=True, check=False)
+    environment = os.environ.copy()
+    if provider_endpoint is None:
+        environment.pop("OPENROUTER_BASE_URL", None)
+    else:
+        environment["OPENROUTER_BASE_URL"] = provider_endpoint
+    if credential_marker is None:
+        environment.pop("OPENROUTER_API_KEY", None)
+    else:
+        environment["OPENROUTER_API_KEY"] = credential_marker
+    result = subprocess.run(argv, env=environment, text=True, capture_output=True, check=False)
     record = json.loads(attestation.read_text())
     return result, record, transcript.read_text()
 
@@ -522,6 +535,7 @@ class AdapterContractTests(unittest.TestCase):
                     agent.exec_as_agent = fake_exec
                     asyncio.run(agent.run("task", object(), object()))
                     self.assertFalse(any(marker in captured["command"] for marker in forbidden), captured["command"])
+                    self.assertIn(f"--expected-base-url {MINT_GATEWAY_BASE_URL}", captured["command"])
                     expected_env = mint_environment(mint_base_url=MINT_GATEWAY_BASE_URL)
                     if adapter_class.name() == "prime":
                         expected_env["PRIME_AGENT_KERNEL_PYTHON"] = "/usr/local/bin/crucible-prime-kernel-wrapper"
@@ -726,6 +740,8 @@ class AdapterContractTests(unittest.TestCase):
             self.assertEqual(record["status"], "passed")
             self.assertIsNone(record["expected_identity"])
             self.assertEqual(record["observed_identities"], ["openrouter/a", "openrouter/z"])
+            self.assertEqual(record["provider_endpoint"], MINT_GATEWAY_BASE_URL)
+            self.assertTrue(record["credential_marker_verified"])
 
         with tempfile.TemporaryDirectory() as directory:
             producer = (
@@ -739,8 +755,56 @@ class AdapterContractTests(unittest.TestCase):
             self.assertEqual(record["observed_identities"], [])
 
 
-    def test_native_guard_rejects_missing_jsonl_effort(self):
+    def test_guard_rejects_wrong_or_missing_provider_endpoint_before_child(self):
+        for endpoint, reason in (
+            (None, "provider_endpoint_missing"),
+            ("http://mint-gateway:4949/proxy/https/example.com/api/v1", "provider_endpoint_mismatch"),
+        ):
+            with self.subTest(endpoint=endpoint), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                producer = f"import pathlib; pathlib.Path({str(root / 'child-ran')!r}).touch()"
+                result, record, transcript = run_guard(
+                    root,
+                    timeout=5,
+                    producer=producer,
+                    composition="native_default",
+                    provider_endpoint=endpoint,
+                )
+                self.assertEqual(result.returncode, 125)
+                self.assertEqual(record["reason"], reason)
+                self.assertIsNone(record["provider_endpoint"])
+                self.assertFalse(record["credential_marker_verified"])
+                self.assertFalse((root / "child-ran").exists())
+                self.assertEqual(transcript, "")
+                serialized = json.dumps(record)
+                self.assertNotIn(MINT_OPENROUTER_MARKER, serialized)
+                self.assertNotIn("sk-", serialized)
+
+    def test_native_guard_rejects_non_openrouter_provider(self):
+        producer = (
+            "import json, sys; sys.stdout.write(json.dumps({"
+            "'type':'message_end','message':{'role':'assistant',"
+            "'provider':'anthropic','model':'claude/ok','stopReason':'stop'}}) + '\\n')"
+        )
         with tempfile.TemporaryDirectory() as directory:
+            result, record, _ = run_guard(
+                Path(directory),
+                timeout=5,
+                producer=producer,
+                composition="native_default",
+            )
+            self.assertEqual(result.returncode, 125)
+            self.assertEqual(record["reason"], "provider_route_mismatch")
+            self.assertEqual(record["observed_identities"], ["anthropic/claude/ok"])
+            self.assertEqual(record["provider_endpoint"], MINT_GATEWAY_BASE_URL)
+            self.assertTrue(record["credential_marker_verified"])
+            serialized = json.dumps(record)
+            self.assertNotIn(MINT_OPENROUTER_MARKER, serialized)
+            self.assertNotIn("sk-", serialized)
+
+    def test_native_guard_accepts_unforced_effort(self):
+        with tempfile.TemporaryDirectory() as directory:
+
             stream = (ROOT / "fixtures" / "streams" / "native-success.jsonl").read_text()
             producer = f"import sys; sys.stdout.write({stream!r}); sys.stdout.flush()"
             result, record, _ = run_guard(
@@ -751,15 +815,60 @@ class AdapterContractTests(unittest.TestCase):
                 adapter="prime",
                 version="0.7.0",
             )
-            self.assertNotEqual(result.returncode, 0)
-            self.assertEqual(record["status"], "failed")
-            self.assertEqual(record["reason"], "native_effort_missing")
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(record["status"], "passed")
             self.assertEqual(record["provider_route"], "openrouter/openai/ok")
             self.assertEqual(record["observed_identities"], ["openrouter/openai/ok"])
             self.assertEqual(record["observed_efforts"], [])
             self.assertIsNone(record["effort"])
             self.assertIsNone(record["effort_source"])
             self.assertIsNone(record["expected_identity"])
+            self.assertEqual(record["provider_endpoint"], MINT_GATEWAY_BASE_URL)
+            self.assertTrue(record["credential_marker_verified"])
+            self.assertNotIn(MINT_OPENROUTER_MARKER, json.dumps(record))
+            self.assertNotIn("sk-", json.dumps(record))
+    def test_guard_rejects_missing_or_wrong_credential_marker(self):
+        for marker, reason in (
+            (None, "credential_marker_missing"),
+            ("not-a-credential", "credential_marker_mismatch"),
+        ):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                producer = f"import pathlib; pathlib.Path({str(root / 'child-ran')!r}).touch()"
+                result, record, transcript = run_guard(
+                    root,
+                    timeout=5,
+                    producer=producer,
+                    composition="native_default",
+                    credential_marker=marker,
+                )
+                self.assertEqual(result.returncode, 125)
+                self.assertEqual(record["reason"], reason)
+                self.assertEqual(record["provider_endpoint"], MINT_GATEWAY_BASE_URL)
+                self.assertFalse(record["credential_marker_verified"])
+                self.assertFalse((root / "child-ran").exists())
+                self.assertEqual(transcript, "")
+                serialized = json.dumps(record)
+                self.assertNotIn(MINT_OPENROUTER_MARKER, serialized)
+                self.assertNotIn("sk-", serialized)
+    def test_guard_redacts_marker_from_transcript_and_attestation(self):
+        producer = (
+            "import json, sys; event = {'type':'message_end',"
+            "'credential':'__mint.openrouter.default__',"
+            "'message':{'role':'assistant','provider':'openrouter','model':'openai/ok'}}; "
+            "sys.stdout.write(json.dumps(event) + '\\n')"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            result, record, transcript = run_guard(
+                Path(directory),
+                timeout=5,
+                producer=producer,
+                composition="native_default",
+            )
+            self.assertEqual(result.returncode, 0)
+            self.assertNotIn(MINT_OPENROUTER_MARKER, transcript)
+            self.assertIn("[redacted]", transcript)
+            self.assertNotIn(MINT_OPENROUTER_MARKER, json.dumps(record))
 
     def test_native_guard_rejects_missing_and_mixed_identity(self):
         for fixture, reason in (
@@ -780,7 +889,7 @@ class AdapterContractTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(record["reason"], reason)
 
-    def test_native_guard_parses_effort_shapes_and_rejects_mixed_effort(self):
+    def test_native_guard_observes_effort_without_enforcing_it(self):
         with tempfile.TemporaryDirectory() as directory:
             stream = (ROOT / "fixtures" / "streams" / "native-effort.jsonl").read_text()
             producer = f"import sys; sys.stdout.write({stream!r}); sys.stdout.flush()"
@@ -812,8 +921,7 @@ class AdapterContractTests(unittest.TestCase):
                 adapter="omp",
                 version="17.2.11",
             )
-            self.assertNotEqual(result.returncode, 0)
-            self.assertEqual(record["reason"], "native_effort_mixed")
+            self.assertEqual(result.returncode, 0)
             self.assertEqual(record["observed_efforts"], ["high", "low"])
     def test_partial_line_timeout_is_not_blocked_by_readline(self):
         with tempfile.TemporaryDirectory() as directory:

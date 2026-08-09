@@ -8,6 +8,5 @@
   "grader_identity": "harness_census_deterministic",
   "grader_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "hard_pass": false,
-  "task_points": 0.5,
-  "grader_ms": 4
+  "task_points": 0.0
 }

@@ -69,8 +69,17 @@ pub fn run_with_options(
     out: Option<&Path>,
     options: &RunOptions,
 ) -> anyhow::Result<RunReport> {
+    run_with_options_and_harbor_tasks(spec_path, out, options, &[])
+}
+
+pub(crate) fn run_with_options_and_harbor_tasks(
+    spec_path: &Path,
+    out: Option<&Path>,
+    options: &RunOptions,
+    harbor_task_ids: &[String],
+) -> anyhow::Result<RunReport> {
     let spec = load_spec(spec_path)?;
-    run_loaded_spec(&spec, spec_path, out, options)
+    run_loaded_spec_with_harbor_tasks(&spec, spec_path, out, options, harbor_task_ids)
 }
 
 /// Execute an already-loaded [`EvalSpec`] value, rather than reading it from
@@ -86,6 +95,16 @@ pub(crate) fn run_loaded_spec(
     out: Option<&Path>,
     options: &RunOptions,
 ) -> anyhow::Result<RunReport> {
+    run_loaded_spec_with_harbor_tasks(spec, spec_path, out, options, &[])
+}
+
+fn run_loaded_spec_with_harbor_tasks(
+    spec: &EvalSpec,
+    spec_path: &Path,
+    out: Option<&Path>,
+    options: &RunOptions,
+    harbor_task_ids: &[String],
+) -> anyhow::Result<RunReport> {
     let out = out
         .map(Path::to_path_buf)
         .unwrap_or_else(|| default_output_dir_for_spec(spec, spec_path));
@@ -98,7 +117,8 @@ pub(crate) fn run_loaded_spec(
             spec_path.display()
         )
     })?;
-    let eval = run_runner(spec, runner, spec_path, &out, options)?;
+    let eval =
+        run_runner_with_harbor_tasks(spec, runner, spec_path, &out, options, harbor_task_ids)?;
     let report = RunReport {
         schema_version: RUN_REPORT_SCHEMA,
         output_dir: out.display().to_string(),
@@ -209,7 +229,7 @@ fn runner_kind_label(kind: RunnerKind) -> &'static str {
         RunnerKind::HarborTask => "harbor_task",
     }
 }
-
+#[cfg(test)]
 fn run_runner(
     spec: &EvalSpec,
     runner: &RunnerSpec,
@@ -217,6 +237,20 @@ fn run_runner(
     out: &Path,
     options: &RunOptions,
 ) -> anyhow::Result<EvalReport> {
+    run_runner_with_harbor_tasks(spec, runner, spec_path, out, options, &[])
+}
+
+fn run_runner_with_harbor_tasks(
+    spec: &EvalSpec,
+    runner: &RunnerSpec,
+    spec_path: &Path,
+    out: &Path,
+    options: &RunOptions,
+    harbor_task_ids: &[String],
+) -> anyhow::Result<EvalReport> {
+    if !harbor_task_ids.is_empty() && runner.kind != RunnerKind::HarborTask {
+        anyhow::bail!("--task is supported only with a harbor_task runner");
+    }
     if options.prompt_model.is_some() && runner.kind != RunnerKind::PromptBenchmark {
         anyhow::bail!("model override can only be used with a prompt_benchmark runner");
     }
@@ -224,7 +258,9 @@ fn run_runner(
         RunnerKind::KeyRecall => run_key_recall(spec, runner, spec_path, out),
         RunnerKind::PromptBenchmark => run_prompt_benchmark(spec, runner, spec_path, out, options),
         RunnerKind::AgenticJudge => run_agentic_judge(spec, runner, spec_path, out),
-        RunnerKind::HarborTask => run_harbor_task(spec, runner, spec_path, out),
+        RunnerKind::HarborTask => {
+            run_harbor_task_with_selection(spec, runner, spec_path, out, harbor_task_ids)
+        }
     }
 }
 
@@ -656,23 +692,61 @@ fn harbor_identity(config: &HarborRunConfig) -> anyhow::Result<HarborIdentity> {
         agent_allowed_hosts_digest: canonical_agent_allowed_hosts_digest(Some(&hosts))?,
     })
 }
-
+fn select_harbor_tasks<'a>(
+    tasks: &'a [HarborTaskSpec],
+    requested_ids: &[String],
+) -> anyhow::Result<Vec<&'a HarborTaskSpec>> {
+    if tasks.is_empty() {
+        anyhow::bail!("harbor_tasks corpus must declare at least one task");
+    }
+    let mut requested = HashSet::with_capacity(requested_ids.len());
+    for task_id in requested_ids {
+        if !requested.insert(task_id.as_str()) {
+            anyhow::bail!("duplicate --task selector {:?}", task_id);
+        }
+    }
+    let available: HashSet<&str> = tasks.iter().map(|task| task.task_id.as_str()).collect();
+    let missing: Vec<&str> = requested_ids
+        .iter()
+        .filter_map(|task_id| (!available.contains(task_id.as_str())).then_some(task_id.as_str()))
+        .collect();
+    if !missing.is_empty() {
+        anyhow::bail!("unknown Harbor task ID(s): {}", missing.join(", "));
+    }
+    Ok(if requested_ids.is_empty() {
+        tasks.iter().collect()
+    } else {
+        tasks
+            .iter()
+            .filter(|task| requested.contains(task.task_id.as_str()))
+            .collect()
+    })
+}
+#[cfg(test)]
 fn run_harbor_task(
     spec: &EvalSpec,
     runner: &RunnerSpec,
     spec_path: &Path,
     out: &Path,
 ) -> anyhow::Result<EvalReport> {
+    run_harbor_task_with_selection(spec, runner, spec_path, out, &[])
+}
+
+fn run_harbor_task_with_selection(
+    spec: &EvalSpec,
+    runner: &RunnerSpec,
+    spec_path: &Path,
+    out: &Path,
+    requested_task_ids: &[String],
+) -> anyhow::Result<EvalReport> {
     preflight_spec(spec, RunnerKind::HarborTask)?;
 
     let CorpusSpec::HarborTasks { config, tasks } = &runner.corpus else {
         anyhow::bail!("harbor_task runner requires corpus.source=harbor_tasks");
     };
-    if tasks.is_empty() {
-        anyhow::bail!("harbor_tasks corpus must declare at least one task");
-    }
+    let selected_tasks = select_harbor_tasks(tasks, requested_task_ids)?;
     require_harbor_mount_under_home("job output directory", out)?;
-    let prepared_tasks = tasks
+    let prepared_tasks = selected_tasks
         .iter()
         .map(|task| {
             let task_dir = resolve_spec_path(spec_path, &task.task_dir);
@@ -684,7 +758,7 @@ fn run_harbor_task(
                 );
             }
             require_harbor_mount_under_home("task_dir", &task_dir)?;
-            Ok((task, task_dir))
+            Ok((*task, task_dir))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     validate_harbor_agent_selection(config)?;
@@ -696,7 +770,7 @@ fn run_harbor_task(
         .transpose()?;
     let harbor_version = check_harbor_available()?;
     let jobs_root = out.join("harbor-jobs");
-    let mut task_results = Vec::with_capacity(tasks.len());
+    let mut task_results = Vec::with_capacity(selected_tasks.len());
     for (task, task_dir) in prepared_tasks {
         task_results.push(run_one_harbor_task(
             config,
@@ -715,7 +789,7 @@ fn run_harbor_task(
         .iter()
         .filter(|result| result.passed == Some(true))
         .count() as u64;
-    let reliability_failures = tasks.len() as u64 - scored;
+    let reliability_failures = selected_tasks.len() as u64 - scored;
     let score = wilson_score("harbor_reward_pass_rate", passed, scored);
     let evidence_path = out.join("harbor-run.json");
     write_json(
@@ -756,7 +830,7 @@ fn run_harbor_task(
             "Executed from a Crucible-authored harbor_task runner, shelling out to the `harbor` CLI per task (backlog/Powder crucible-034).".to_string(),
             format!(
                 "Ran {} Harbor task(s) under agent {:?}: {} verifier-scored and {} reliability failures excluded from quality.",
-                tasks.len(), config.agent, scored, reliability_failures
+                selected_tasks.len(), config.agent, scored, reliability_failures
             ),
         ],
     })
@@ -4124,6 +4198,72 @@ mod tests {
         let long = "a".repeat(50);
         let truncated = truncate_for_summary(&long, 10);
         assert_eq!(truncated, format!("{}\n...[truncated]", "a".repeat(10)));
+    }
+
+    fn harbor_task_specs(ids: &[&str]) -> Vec<HarborTaskSpec> {
+        ids.iter()
+            .map(|id| HarborTaskSpec {
+                task_id: (*id).to_string(),
+                task_dir: format!("tasks/{id}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn harbor_task_selector_filters_in_declared_order_and_empty_means_all() {
+        let tasks = harbor_task_specs(&["task-a", "task-b", "task-c"]);
+        let selected = select_harbor_tasks(&tasks, &["task-c".into(), "task-a".into()])
+            .expect("known task selectors");
+        assert_eq!(
+            selected
+                .iter()
+                .map(|task| task.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["task-a", "task-c"]
+        );
+        let all = select_harbor_tasks(&tasks, &[]).expect("empty selector runs all tasks");
+        assert_eq!(all.len(), tasks.len());
+    }
+
+    #[test]
+    fn harbor_task_selector_rejects_unknown_ids() {
+        let tasks = harbor_task_specs(&["task-a", "task-b"]);
+        let err = select_harbor_tasks(&tasks, &["missing".into()]).unwrap_err();
+        assert!(err.to_string().contains("unknown Harbor task ID(s)"));
+        assert!(err.to_string().contains("missing"));
+    }
+
+    #[test]
+    fn harbor_task_selector_rejects_duplicate_ids() {
+        let tasks = harbor_task_specs(&["task-a", "task-b"]);
+        let err = select_harbor_tasks(&tasks, &["task-a".into(), "task-a".into()]).unwrap_err();
+        assert!(err.to_string().contains("duplicate --task selector"));
+    }
+
+    #[test]
+    fn harbor_task_selector_rejects_non_harbor_runners_before_dispatch() {
+        let spec = minimal_spec(None, "key-recall");
+        let runner = RunnerSpec {
+            kind: RunnerKind::KeyRecall,
+            corpus: CorpusSpec::DaedalusTrials {
+                arena_dir: "arena".to_string(),
+                trials_jsonl: "trials.jsonl".to_string(),
+                candidate_id: "candidate".to_string(),
+                tasks: Vec::new(),
+            },
+        };
+        let err = run_runner_with_harbor_tasks(
+            &spec,
+            &runner,
+            Path::new("spec.json"),
+            Path::new("out"),
+            &RunOptions::default(),
+            &["task-a".to_string()],
+        )
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("--task is supported only with a harbor_task runner"));
     }
 
     #[test]

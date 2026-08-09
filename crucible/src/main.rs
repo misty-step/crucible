@@ -42,11 +42,13 @@
 //!   the full `data.json` model under `<out>`. The read side made viewable: it
 //!   recomputes no statistic, only renders the measured ranking — every number
 //!   tracing to a run and pinned to its arena version.
-//! - `crucible run [<spec.json>] [--out <DIR>] [--eval <ID>] [--json]` either
+//! - `crucible run [<spec.json>] [--out <DIR>] [--eval <ID>] [--task <TASK_ID>] [--json]` either
 //!   executes a declared [`EvalSpec`](crucible_core::EvalSpec) runner when a spec
-//!   path is supplied (key-recall or prompt benchmark), or runs the three
+//!   path is supplied (key-recall, prompt benchmark, or Harbor task), or runs the three
 //!   built-in committed receipt checks when no spec is supplied. Every score
-//!   carries a Wilson interval. The run is persisted into Crucible's SQLite run
+//!   carries a Wilson interval. The repeatable `--task` selector applies only to
+//!   Harbor-task specs and leaves an empty selector as the all-task run.
+//!   The run is persisted into Crucible's SQLite run
 //!   ledger unless `--db` points at a different ledger. Prompt benchmark specs
 //!   can fan out across selected models with `--models a,b,c`; each model is a
 //!   normal persisted run with its own config identity.
@@ -317,6 +319,10 @@ enum Command {
         /// Scores and persisted records still use gate expectations only.
         #[arg(long)]
         strict_tracked: bool,
+        /// Select one Harbor task to run. Repeat the flag for multiple tasks.
+        /// An empty selector runs every declared Harbor task.
+        #[arg(long = "task", value_name = "TASK_ID")]
+        task_ids: Vec<String>,
         /// Override a prompt_benchmark spec's configured model slug for this
         /// run. This keeps one authored benchmark comparable across selected
         /// OpenRouter models without committing model-specific spec copies.
@@ -881,6 +887,7 @@ fn main() -> ExitCode {
             models,
             envs,
             prompt_variants,
+            task_ids,
             alpha,
             db,
         } => run_eval(
@@ -893,6 +900,7 @@ fn main() -> ExitCode {
             models.as_deref(),
             &envs,
             &prompt_variants,
+            &task_ids,
             alpha,
             &db.unwrap_or_else(run_store::default_db_path),
         ),
@@ -959,9 +967,20 @@ fn run_eval(
     models: Option<&str>,
     envs: &[PathBuf],
     prompt_variants: &[String],
+    task_ids: &[String],
     alpha: f64,
     db: &Path,
 ) -> anyhow::Result<()> {
+    if !task_ids.is_empty() {
+        if spec.is_none() {
+            anyhow::bail!("--task requires a declared harbor_task spec");
+        }
+        if models.is_some() || !envs.is_empty() || !prompt_variants.is_empty() {
+            anyhow::bail!(
+                "--task selects Harbor tasks and cannot be combined with --models, --env, or --prompt-variant"
+            );
+        }
+    }
     let override_flags = [
         model.is_some(),
         models.is_some(),
@@ -1006,7 +1025,7 @@ fn run_eval(
             Some(model) => spec_run::RunOptions::with_prompt_model(model),
             None => spec_run::RunOptions::default(),
         };
-        spec_run::run_with_options(spec_path, out, &options)?
+        spec_run::run_with_options_and_harbor_tasks(spec_path, out, &options, task_ids)?
     } else {
         if model.is_some() {
             anyhow::bail!("--model can only be used with a declared prompt_benchmark spec");
@@ -1530,6 +1549,13 @@ fn print_census_comparison(comparison: &run_store::CensusComparison) {
     println!(
         "  verdict    resolution={} noise_floor={}",
         comparison.resolution, comparison.noise_floor_verdict
+    );
+    println!(
+        "  resolvable {}",
+        comparison
+            .resolvable_delta
+            .map(|value| format!("{value:.4}"))
+            .unwrap_or_else(|| "n/a".to_string())
     );
     println!(
         "  eligible   {}  cells={}/{}",
@@ -2507,5 +2533,22 @@ mod tests {
     fn location_label_marks_the_unanchored_sentinel() {
         assert_eq!(location_label(&kf("src/x.rs", 7)), "src/x.rs:7");
         assert_eq!(location_label(&kf("", 0)), "(unanchored)");
+    }
+    #[test]
+    fn run_accepts_repeatable_task_selectors() {
+        let cli = Cli::try_parse_from([
+            "crucible",
+            "run",
+            "eval.json",
+            "--task",
+            "task-a",
+            "--task",
+            "task-b",
+        ])
+        .expect("repeatable --task flags parse");
+        let Command::Run { task_ids, .. } = cli.command else {
+            panic!("expected run command");
+        };
+        assert_eq!(task_ids, vec!["task-a".to_string(), "task-b".to_string()]);
     }
 }

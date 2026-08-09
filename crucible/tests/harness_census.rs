@@ -201,6 +201,14 @@ fn cell_task_root(
         Value::String(context_digest.to_string()),
     );
     payload.insert(
+        "context_manifest_digest".to_string(),
+        Value::String(digest('6')),
+    );
+    payload.insert(
+        "context_pack_digest".to_string(),
+        Value::String(digest('7')),
+    );
+    payload.insert(
         "stage_manifest_digest".to_string(),
         Value::String(stage_manifest_digest.to_string()),
     );
@@ -268,7 +276,7 @@ fn cell_task_root(
     };
     let staged_tasks = task_specs
         .into_iter()
-        .map(|(id, task, comparison)| json!({"task_id": id, "task_digest": task, "comparison_task_digest": comparison, "dockerfile_digest": payload["dockerfile_digest"], "gateway_digest": payload["gateway_digest"], "gateway_dockerfile_digest": payload["gateway_dockerfile_digest"], "compose_digest": payload["compose_digest"], "source_cluster": cluster, "context_digest": payload["context_digest"], "skill_digest": payload["skill_digest"]}))
+        .map(|(id, task, comparison)| json!({"task_id": id, "task_digest": task, "comparison_task_digest": comparison, "dockerfile_digest": payload["dockerfile_digest"], "gateway_digest": payload["gateway_digest"], "gateway_dockerfile_digest": payload["gateway_dockerfile_digest"], "compose_digest": payload["compose_digest"], "source_cluster": cluster, "context_manifest_digest": payload["context_manifest_digest"], "context_pack_digest": payload["context_pack_digest"], "context_digest": payload["context_digest"], "skill_digest": payload["skill_digest"], "grader_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}))
         .collect::<Vec<_>>();
     let stage_summary = |stage_cell_id: &str, stage_composition: &str| {
         let stage_kwargs = json!({"composition": stage_composition, "thinking": "high"});
@@ -349,6 +357,8 @@ fn cell_task_root(
         "gateway_digest",
         "gateway_dockerfile_digest",
         "compose_digest",
+        "context_manifest_digest",
+        "context_pack_digest",
         "network_mode",
         "transport_network_mode",
         "network_enforcement",
@@ -420,6 +430,8 @@ fn reliability_cell_task_root(
         "gateway_digest",
         "gateway_dockerfile_digest",
         "compose_digest",
+        "context_manifest_digest",
+        "context_pack_digest",
         "network_mode",
         "transport_network_mode",
         "network_enforcement",
@@ -1115,6 +1127,29 @@ fn harbor_ingest_rejects_typed_grader_schema_and_numbers() {
     );
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("grader_digest"));
+    grader["grader_digest"] = Value::String("a".repeat(64));
+    grader["task_points"] = serde_json::json!(0.5);
+    fs::write(&grader_path, serde_json::to_vec_pretty(&grader).unwrap()).unwrap();
+    let output = run_ingest(
+        &root,
+        &db,
+        &root.join("trial.json"),
+        &root.join("result.json"),
+        Some(&grader_path),
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("exactly 0 or 1"));
+    grader["task_points"] = serde_json::json!(0.0);
+    fs::write(&grader_path, serde_json::to_vec_pretty(&grader).unwrap()).unwrap();
+    let output = run_ingest(
+        &root,
+        &db,
+        &root.join("trial.json"),
+        &root.join("result.json"),
+        Some(&grader_path),
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("hard_pass"));
     let _ = fs::remove_dir_all(root);
 }
 #[test]
@@ -1158,7 +1193,7 @@ fn harbor_ingest_persists_valid_quality_failure() {
     );
     let trial_path = root.join("trial.json");
     let mut trial: Value = serde_json::from_str(&fs::read_to_string(&trial_path).unwrap()).unwrap();
-    trial["verifier_result"]["rewards"]["reward"] = serde_json::json!(0.5);
+    trial["verifier_result"]["rewards"]["reward"] = serde_json::json!(0.0);
     fs::write(&trial_path, serde_json::to_vec_pretty(&trial).unwrap()).unwrap();
     fs::copy(
         source.join("grader-quality-failure.json"),
@@ -1464,6 +1499,90 @@ fn census_cells_aggregate_three_tasks_and_refuse_mismatched_stage() {
     let _ = fs::remove_dir_all(bad_second);
     let _ = fs::remove_dir_all(bad_third);
     let _ = fs::remove_file(db);
+}
+
+#[test]
+fn harbor_ingest_binds_receipt_to_stage_cell_and_selected_task() {
+    let source = fixture_root();
+    let matching = variant_root(
+        &source,
+        "stage-identity-match",
+        "trial.json",
+        "stage-identity-match-trial",
+        "stage-identity-match-run",
+    );
+    let matching_db = matching.join("runs.sqlite");
+    let accepted = run_ingest(
+        &matching,
+        &matching_db,
+        &matching.join("trial.json"),
+        &matching.join("result.json"),
+        Some(&matching.join("grader.json")),
+    );
+    assert!(
+        accepted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    let _ = fs::remove_dir_all(&matching);
+
+    fn reject_stage_variant(source: &Path, name: &str, mutate: fn(&mut Value), expected: &str) {
+        let root = variant_root(
+            source,
+            name,
+            "trial.json",
+            &format!("{name}-trial"),
+            &format!("{name}-run"),
+        );
+        let stage_path = root.join("stage-manifest.json");
+        let mut stage: Value =
+            serde_json::from_str(&fs::read_to_string(&stage_path).unwrap()).unwrap();
+        mutate(&mut stage);
+        let stage_digest = json_digest(&stage);
+        fs::write(&stage_path, serde_json::to_vec(&stage).unwrap()).unwrap();
+        let result_path = root.join("result.json");
+        let mut result: Value =
+            serde_json::from_str(&fs::read_to_string(&result_path).unwrap()).unwrap();
+        result["adapter_payload"]["stage_manifest_digest"] = Value::String(stage_digest.clone());
+        fs::write(&result_path, serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+        let trial_path = root.join("trial.json");
+        let mut trial: Value =
+            serde_json::from_str(&fs::read_to_string(&trial_path).unwrap()).unwrap();
+        trial["stage_manifest_digest"] = Value::String(stage_digest);
+        fs::write(&trial_path, serde_json::to_vec_pretty(&trial).unwrap()).unwrap();
+        let db = root.join("runs.sqlite");
+        let output = run_ingest(
+            &root,
+            &db,
+            &trial_path,
+            &result_path,
+            Some(&root.join("grader.json")),
+        );
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+    reject_stage_variant(
+        &source,
+        "stage-identity-cell-substitution",
+        |stage| {
+            stage["cells"]["cell-001"]["summary"]["composition"] =
+                Value::String("controlled_enriched".to_string());
+        },
+        "immutable stage cell",
+    );
+    reject_stage_variant(
+        &source,
+        "stage-identity-task-substitution",
+        |stage| {
+            stage["cells"]["cell-001"]["tasks"][0]["task_digest"] = Value::String(digest('z'));
+        },
+        "immutable stage task",
+    );
 }
 
 #[test]

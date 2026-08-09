@@ -19,6 +19,8 @@ from typing import Any
 TURN_TYPES = {"message_end", "turn_end", "assistant"}
 MAX_CAPTURE_BYTES = 1024 * 1024
 CAPTURE_FAILURE_CODE = "output_limit_exceeded"
+EXPECTED_PROVIDER_ENDPOINT = "http://mint-gateway:4949/proxy/https/openrouter.ai/api/v1"
+EXPECTED_CREDENTIAL_MARKER = "__mint.openrouter.default__"
 
 
 def _objects(event: dict[str, Any]):
@@ -182,6 +184,72 @@ def _terminate(process: subprocess.Popen[str], preexisting_children: set[int]) -
     if process.poll() is None:
         process.wait(timeout=2)
     _reap_children()
+def _safe_identity(value: str | None) -> str | None:
+    if value is None or EXPECTED_CREDENTIAL_MARKER in value:
+        return None
+    return value
+
+def _preflight(args: argparse.Namespace) -> tuple[str | None, bool, bool]:
+    observed_endpoint = os.environ.get("OPENROUTER_BASE_URL")
+    endpoint_verified = observed_endpoint == EXPECTED_PROVIDER_ENDPOINT
+    if observed_endpoint is None:
+        return "provider_endpoint_missing", False, False
+    if getattr(args, "expected_base_url", None) != EXPECTED_PROVIDER_ENDPOINT or not endpoint_verified:
+        return "provider_endpoint_mismatch", endpoint_verified, False
+    observed_marker = os.environ.get("OPENROUTER_API_KEY")
+    if observed_marker is None:
+        return "credential_marker_missing", True, False
+    if observed_marker != EXPECTED_CREDENTIAL_MARKER:
+        return "credential_marker_mismatch", True, False
+    return None, True, True
+
+
+def _write_preflight_failure(
+    args: argparse.Namespace,
+    transcript: Path,
+    attestation: Path,
+    reason: str,
+    endpoint_verified: bool,
+    marker_verified: bool,
+) -> None:
+    transcript.write_bytes(b"")
+    record = {
+        "schema_version": "crucible.adapter_attestation.v1",
+        "adapter": args.adapter,
+        "composition": args.composition,
+        "provider_endpoint": EXPECTED_PROVIDER_ENDPOINT if endpoint_verified else None,
+        "credential_marker_verified": marker_verified,
+        "provider_route": None,
+        "expected_identity": _safe_identity(args.expected_identity) or None,
+        "observed_identities": [],
+        "observed_efforts": [],
+        "effort": None,
+        "effort_source": None,
+        "version": args.version,
+        "turn_count": 0,
+        "timeout_seconds": args.timeout_seconds,
+        "fallback_count": 0,
+        "tool_manifest_digest": args.tool_manifest_digest,
+        "tool_manifest_source": (
+            "versioned_native_default"
+            if args.composition == "native_default"
+            else "requested_allowlist"
+        ),
+        "config_digest": args.config_digest,
+        "status": "failed",
+        "reason": reason,
+        "failure_code": reason,
+        "exit_code": 125,
+        "capture_limit_bytes": args.max_capture_bytes,
+        "captured_stream_bytes": 0,
+        "transcript_bytes": 0,
+        "capture_overflow": False,
+        "transcript_path": str(transcript),
+        "attestation_path": str(attestation),
+        "diagnostic": None,
+        "elapsed_seconds": 0.0,
+    }
+    attestation.write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def run(args: argparse.Namespace, command: list[str]) -> int:
@@ -191,6 +259,17 @@ def run(args: argparse.Namespace, command: list[str]) -> int:
     transcript.parent.mkdir(parents=True, exist_ok=True)
     attestation.parent.mkdir(parents=True, exist_ok=True)
     max_capture_bytes = args.max_capture_bytes
+    preflight_reason, endpoint_verified, marker_verified = _preflight(args)
+    if preflight_reason:
+        _write_preflight_failure(
+            args,
+            transcript,
+            attestation,
+            preflight_reason,
+            endpoint_verified,
+            marker_verified,
+        )
+        return 125
     turn_count = 0
     fallback_count = 0
     completed_messages: set[str] = set()
@@ -223,7 +302,10 @@ def run(args: argparse.Namespace, command: list[str]) -> int:
 
     def emit(raw: bytes, inspect: bool) -> None:
         nonlocal turn_count, fallback_count, reason, transcript_bytes
-        line = raw.decode("utf-8", errors="replace")
+        line = raw.decode("utf-8", errors="replace").replace(
+            EXPECTED_CREDENTIAL_MARKER,
+            "[redacted]",
+        )
         serialized = line.encode("utf-8")
         available = max_capture_bytes - transcript_bytes
         if len(serialized) > available:
@@ -325,10 +407,8 @@ def run(args: argparse.Namespace, command: list[str]) -> int:
                 reason = "native_identity_missing"
             elif len(observed_identities) > 1:
                 reason = "native_identity_mixed"
-            elif len(observed_efforts) > 1:
-                reason = "native_effort_mixed"
-            elif not observed_efforts:
-                reason = "native_effort_missing"
+            elif not next(iter(observed_identities)).startswith("openrouter/"):
+                reason = "provider_route_mismatch"
         elif args.expected_identity and not observed_identities:
             reason = "identity_missing"
     if reason == "timeout":
@@ -345,9 +425,11 @@ def run(args: argparse.Namespace, command: list[str]) -> int:
         "schema_version": "crucible.adapter_attestation.v1",
         "adapter": args.adapter,
         "composition": args.composition,
-        "provider_route": resolved_identity if native else args.provider_route or None,
-        "expected_identity": args.expected_identity or None,
-        "observed_identities": sorted(observed_identities),
+        "provider_endpoint": EXPECTED_PROVIDER_ENDPOINT,
+        "credential_marker_verified": True,
+        "provider_route": _safe_identity(resolved_identity if native else args.provider_route) or None,
+        "expected_identity": _safe_identity(args.expected_identity) or None,
+        "observed_identities": sorted(identity for identity in observed_identities if _safe_identity(identity)),
         "observed_efforts": sorted(observed_efforts),
         "effort": resolved_effort,
         "effort_source": "observed_jsonl" if resolved_observed_effort else None,
@@ -385,6 +467,7 @@ def main() -> int:
     parser.add_argument("--transcript", required=True)
     parser.add_argument("--attestation", required=True)
     parser.add_argument("--composition", required=True)
+    parser.add_argument("--expected-base-url", required=True)
     parser.add_argument("--provider-route", default="")
     parser.add_argument("--reasoning-level", dest="reasoning_level", default="")
     parser.add_argument("--version", required=True)

@@ -227,6 +227,8 @@ def guard_argv(
         attestation,
         "--composition",
         composition,
+        "--expected-base-url",
+        MINT_GATEWAY_BASE_URL,
     ]
     if provider_route:
         args += ["--provider-route", provider_route]

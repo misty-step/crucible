@@ -226,53 +226,6 @@ impl ReceiptFailure {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct ReceiptIdentity {
-    pub crucible_run_id: String,
-    pub cell_id: String,
-    pub cell_run_id: String,
-    pub campaign_id: String,
-    pub stage_manifest_digest: String,
-    pub trial_id: String,
-    pub task_id: String,
-    pub task_digest: String,
-    pub comparison_task_digest: String,
-    pub task_set_digest: String,
-    pub task_set_size: u64,
-    pub retry_policy_digest: String,
-    pub agent_kwargs_base_digest: String,
-    pub profile_digest: String,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct ReceiptEnvironment {
-    pub cell_kind: CellKind,
-    pub harness: String,
-    pub harness_version: String,
-    pub composition: String,
-    pub composition_digest: String,
-    pub adapter_digest: String,
-    pub context_digest: String,
-    pub skill_digest: String,
-    pub mcp_digest: String,
-    pub tool_manifest_digest: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct ReceiptEvidence {
-    pub request_ref: Option<String>,
-    pub result_ref: Option<String>,
-    pub evidence_refs: Vec<String>,
-    pub transcript_ref: Option<String>,
-    pub grader_receipt_ref: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct ReceiptGroups {
-    pub identity: ReceiptIdentity,
-    pub environment: ReceiptEnvironment,
-    pub evidence: ReceiptEvidence,
-}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CanonicalTaskReceipt {
     pub schema_version: String,
@@ -302,6 +255,8 @@ pub(crate) struct CanonicalTaskReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_id: Option<String>,
     pub profile_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grader_digest: Option<String>,
     pub model_requested: Option<String>,
     #[serde(default)]
     pub effort_requested: Option<String>,
@@ -334,6 +289,10 @@ pub(crate) struct CanonicalTaskReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_identity: Option<String>,
     pub context_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_manifest_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_pack_digest: Option<String>,
     pub skill_digest: String,
     pub mcp_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -447,8 +406,11 @@ impl GraderReceipt {
                 validate_sha256_digest(&format!("grader receipt {field}"), value)?;
             }
         }
-        if !self.task_points.is_finite() || !(0.0..=1.0).contains(&self.task_points) {
-            bail!("grader receipt task_points must be finite and between 0 and 1");
+        if !self.task_points.is_finite() || (self.task_points != 0.0 && self.task_points != 1.0) {
+            bail!("grader receipt task_points must be finite and exactly 0 or 1");
+        }
+        if self.hard_pass != (self.task_points == 1.0) {
+            bail!("grader receipt hard_pass must equal task_points == 1.0");
         }
         if self
             .grader_cost_usd
@@ -579,52 +541,14 @@ impl CanonicalTaskReceipt {
         receipt.trial_status = TrialStatus::ReliabilityFailure.as_str().to_string();
         receipt.hard_pass = None;
         receipt.task_points = None;
+        receipt.grader_digest = None;
+        receipt.grader_receipt_ref = None;
         receipt.failure_class = Some(failure.class.as_str().to_string());
         receipt.failure_stage = Some(failure.stage.as_str().to_string());
         receipt.failure_code = Some(failure.code);
         receipt.failure_detail_ref = failure.detail_ref;
         receipt.validate()?;
         Ok(receipt)
-    }
-
-    pub(crate) fn groups(&self) -> Result<ReceiptGroups> {
-        Ok(ReceiptGroups {
-            identity: ReceiptIdentity {
-                crucible_run_id: self.crucible_run_id.clone(),
-                cell_id: self.cell_id.clone(),
-                cell_run_id: self.cell_run_id.clone(),
-                campaign_id: self.campaign_id.clone(),
-                stage_manifest_digest: self.stage_manifest_digest.clone(),
-                trial_id: self.trial_id.clone(),
-                comparison_task_digest: self.comparison_task_digest.clone(),
-                task_id: self.task_id.clone(),
-                task_digest: self.task_digest.clone(),
-                task_set_digest: self.task_set_digest.clone(),
-                task_set_size: self.task_set_size,
-                retry_policy_digest: self.retry_policy_digest.clone(),
-                agent_kwargs_base_digest: self.agent_kwargs_base_digest.clone(),
-                profile_digest: self.profile_digest.clone(),
-            },
-            environment: ReceiptEnvironment {
-                cell_kind: CellKind::parse(&self.cell_kind)?,
-                harness: self.harness.clone(),
-                harness_version: self.harness_version.clone(),
-                composition: self.composition.clone(),
-                composition_digest: self.composition_digest.clone(),
-                adapter_digest: self.adapter_digest.clone(),
-                context_digest: self.context_digest.clone(),
-                skill_digest: self.skill_digest.clone(),
-                mcp_digest: self.mcp_digest.clone(),
-                tool_manifest_digest: self.tool_manifest_digest.clone(),
-            },
-            evidence: ReceiptEvidence {
-                request_ref: self.runner_exchange_request_ref.clone(),
-                result_ref: self.runner_exchange_result_ref.clone(),
-                evidence_refs: self.evidence_refs.clone(),
-                transcript_ref: self.transcript_ref.clone(),
-                grader_receipt_ref: self.grader_receipt_ref.clone(),
-            },
-        })
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
@@ -634,42 +558,6 @@ impl CanonicalTaskReceipt {
                 self.schema_version
             );
         }
-        let ReceiptGroups {
-            identity,
-            environment,
-            evidence,
-        } = self.groups()?;
-        let _group_values = (
-            &identity.crucible_run_id,
-            &identity.cell_id,
-            &identity.cell_run_id,
-            &identity.campaign_id,
-            &identity.stage_manifest_digest,
-            &identity.trial_id,
-            &identity.task_id,
-            &identity.task_digest,
-            &identity.comparison_task_digest,
-            &identity.task_set_digest,
-            identity.task_set_size,
-            &identity.retry_policy_digest,
-            &identity.agent_kwargs_base_digest,
-            &identity.profile_digest,
-            &environment.cell_kind,
-            &environment.harness,
-            &environment.harness_version,
-            &environment.composition,
-            &environment.composition_digest,
-            &environment.adapter_digest,
-            &environment.context_digest,
-            &environment.skill_digest,
-            &environment.mcp_digest,
-            &environment.tool_manifest_digest,
-            &evidence.request_ref,
-            &evidence.result_ref,
-            &evidence.evidence_refs,
-            &evidence.transcript_ref,
-            &evidence.grader_receipt_ref,
-        );
         for (name, value) in [
             ("crucible_run_id", &self.crucible_run_id),
             ("cell_id", &self.cell_id),
@@ -734,6 +622,20 @@ impl CanonicalTaskReceipt {
         ] {
             validate_sha256_digest(name, value)?;
         }
+        for (name, value) in [
+            (
+                "context_manifest_digest",
+                self.context_manifest_digest.as_deref(),
+            ),
+            ("context_pack_digest", self.context_pack_digest.as_deref()),
+        ] {
+            if let Some(value) = value {
+                validate_sha256_digest(name, value)?;
+            }
+        }
+        if let Some(value) = self.grader_digest.as_deref() {
+            validate_sha256_digest("grader_digest", value)?;
+        }
         let _cell_kind = CellKind::parse(&self.cell_kind)?;
         if self.task_set_size == 0 {
             bail!("census receipt task_set_size must be greater than zero");
@@ -746,6 +648,18 @@ impl CanonicalTaskReceipt {
             bail!("census receipt cell_run_id must equal campaign_id--cell_id");
         }
         let trial_status = TrialStatus::parse(&self.trial_status)?;
+        if self.context_manifest_digest.is_none() || self.context_pack_digest.is_none() {
+            bail!("census receipt requires context_manifest_digest and context_pack_digest");
+        }
+        match trial_status {
+            TrialStatus::ReliabilityFailure if self.grader_digest.is_some() => {
+                bail!("reliability_failure cannot carry grader_digest")
+            }
+            TrialStatus::Success | TrialStatus::QualityFailure if self.grader_digest.is_none() => {
+                bail!("quality receipt requires grader_digest")
+            }
+            _ => {}
+        }
         for (name, value) in [
             (
                 "runner_exchange_request_ref",

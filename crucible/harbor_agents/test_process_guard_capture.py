@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -41,6 +42,8 @@ class ProcessGuardCaptureTests(unittest.TestCase):
                 str(attestation),
                 "--composition",
                 "controlled_raw",
+                "--expected-base-url",
+                "http://mint-gateway:4949/proxy/https/openrouter.ai/api/v1",
                 "--provider-route",
                 "openrouter/openai/ok",
                 "--reasoning-level",
@@ -64,7 +67,18 @@ class ProcessGuardCaptureTests(unittest.TestCase):
                 "-c",
                 producer,
             ]
-            result = subprocess.run(command, text=True, capture_output=True, check=False, timeout=5)
+            result = subprocess.run(
+                command,
+                env={
+                    **os.environ,
+                    "OPENROUTER_BASE_URL": "http://mint-gateway:4949/proxy/https/openrouter.ai/api/v1",
+                    "OPENROUTER_API_KEY": "__mint.openrouter.default__",
+                },
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
             record = json.loads(attestation.read_text())
             captured = transcript.read_bytes()
 
