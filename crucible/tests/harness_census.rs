@@ -1139,6 +1139,15 @@ fn harbor_ingest_maps_infrastructure_and_canonical_errors() {
             false,
         ),
         ("spawn_error", "execution_error", "harness", "run", false),
+        ("timeout", "timeout", "timeout", "run", true),
+        (
+            "pipe_capture_error",
+            "execution_error",
+            "harness",
+            "run",
+            false,
+        ),
+        ("process_exit", "execution_error", "harness", "run", false),
     ] {
         let root = variant_root(
             &source,
