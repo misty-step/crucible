@@ -6,7 +6,7 @@ from harbor.agents.installed.base import BaseInstalledAgent, with_prompt_templat
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
-from .adapter_common import AdapterBase, transcript_messages
+from .adapter_common import AdapterBase
 
 
 class PiAgent(AdapterBase, BaseInstalledAgent):
@@ -21,6 +21,7 @@ class PiAgent(AdapterBase, BaseInstalledAgent):
     _OUTPUT_FILENAME = "pi.jsonl"
     _ATTESTATION_FILENAME = "pi.attestation.json"
     _TOOL_MANIFEST = "read,edit,write"
+    _MODEL_ERROR_LABEL = "Pi"
     _THINKING_LEVELS = {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
     _SETTINGS_ENV = "PI_CODING_AGENT_DIR"
     _PATH_EXPORT = 'export PATH="$HOME/.bun/bin:$PATH"; '
@@ -37,13 +38,3 @@ class PiAgent(AdapterBase, BaseInstalledAgent):
     ) -> None:
         await self._run_adapter(instruction, environment)
 
-    def _raise_on_model_error(self) -> None:
-        for message in transcript_messages(
-            self.logs_dir / self._OUTPUT_FILENAME,
-            adapter=self.ADAPTER_NAME,
-            event_types=self._TRANSCRIPT_EVENT_TYPES,
-            nested_message=self._TRANSCRIPT_NESTED_MESSAGE,
-        ):
-            if message.get("stopReason") == "error":
-                detail = str(message.get("errorMessage") or "provider error")[:300]
-                raise RuntimeError(f"Pi model call failed: {detail}")

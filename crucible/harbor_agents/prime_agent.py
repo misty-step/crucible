@@ -8,11 +8,7 @@ from harbor.agents.installed.base import BaseInstalledAgent, with_prompt_templat
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
-from .adapter_common import (
-    PRIME_KERNEL_WRAPPER,
-    AdapterBase,
-    transcript_messages,
-)
+from .adapter_common import PRIME_KERNEL_WRAPPER, AdapterBase
 
 
 class PrimeAgent(AdapterBase, BaseInstalledAgent):
@@ -26,6 +22,7 @@ class PrimeAgent(AdapterBase, BaseInstalledAgent):
     _OUTPUT_FILENAME = "prime.jsonl"
     _ATTESTATION_FILENAME = "prime.attestation.json"
     _TOOL_MANIFEST = "ipython"
+    _MODEL_ERROR_LABEL = "Prime"
     _THINKING_LEVELS = {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
     _SETTINGS_ENV = "PRIME_AGENT_CODING_AGENT_DIR"
     _TRANSCRIPT_EVENT_TYPES = {"assistant", "message_end"}
@@ -62,13 +59,3 @@ class PrimeAgent(AdapterBase, BaseInstalledAgent):
     ) -> None:
         await self._run_adapter(instruction, environment)
 
-    def _raise_on_model_error(self) -> None:
-        for message in transcript_messages(
-            self.logs_dir / self._OUTPUT_FILENAME,
-            adapter=self.ADAPTER_NAME,
-            event_types=self._TRANSCRIPT_EVENT_TYPES,
-            nested_message=self._TRANSCRIPT_NESTED_MESSAGE,
-        ):
-            if message.get("stopReason") == "error":
-                detail = str(message.get("errorMessage") or "provider error")[:300]
-                raise RuntimeError(f"Prime model call failed: {detail}")

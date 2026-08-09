@@ -771,9 +771,12 @@ impl CanonicalTaskReceipt {
                 }
             }
             "native_default" => {
-                if self.baseline_id.is_none() || self.row_id.is_some() || self.cohort_id.is_some() {
+                if self.row_id.is_some()
+                    || self.cohort_id.is_some()
+                    || (self.trial_status != "reliability_failure" && self.baseline_id.is_none())
+                {
                     bail!(
-                        "native-default receipts require baseline_id and forbid row_id/cohort_id"
+                        "native-default receipts forbid row_id/cohort_id and require baseline_id for quality outcomes"
                     );
                 }
             }

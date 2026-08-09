@@ -853,6 +853,7 @@ pub(crate) fn prepare_harbor_ingest(
             cohort_id.as_deref(),
             baseline_id.as_deref(),
         ],
+        trial_status == "reliability_failure",
     )?;
     if let Some(grader) = grader.as_ref() {
         validate_selector_source(
@@ -868,6 +869,7 @@ pub(crate) fn prepare_harbor_ingest(
                 cohort_id.as_deref(),
                 baseline_id.as_deref(),
             ],
+            trial_status == "reliability_failure",
         )?;
     }
     let default_resolution_source = identity.resolve(
@@ -1093,6 +1095,7 @@ fn validate_selector_source(
     source: &str,
     selectors: [Option<&str>; 3],
     expected: [Option<&str>; 3],
+    reliability_failure: bool,
 ) -> Result<()> {
     let [row_id, cohort_id, baseline_id] = selectors;
     match cell_kind {
@@ -1102,8 +1105,11 @@ fn validate_selector_source(
             }
         }
         "native_default" => {
-            if baseline_id.is_none() || row_id.is_some() || cohort_id.is_some() {
-                bail!("{source} must carry exactly native baseline_id");
+            if row_id.is_some()
+                || cohort_id.is_some()
+                || (!reliability_failure && baseline_id.is_none())
+            {
+                bail!("{source} must forbid row_id/cohort_id and carry baseline_id for quality outcomes");
             }
         }
         other => bail!("unsupported census cell_kind {other:?}"),

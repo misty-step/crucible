@@ -461,6 +461,28 @@ class AdapterContractTests(unittest.TestCase):
                 self.assertIn("deepseek/deepseek-v4-flash", captured["command"])
                 self.assertNotIn("sk-", captured["command"])
 
+    def test_adapters_fail_when_transcript_reports_provider_error(self):
+        adapters = zip(adapter_classes(), ("omp.jsonl", "pi.jsonl", "prime.jsonl"), ("OMP", "Pi", "Prime"))
+        for adapter_class, output_name, label in adapters:
+            with self.subTest(adapter=adapter_class.name()), tempfile.TemporaryDirectory() as directory:
+                logs_dir = Path(directory)
+                agent = adapter_class(
+                    logs_dir=logs_dir,
+                    model_name="openrouter/deepseek/deepseek-v4-flash",
+                    composition="controlled_raw",
+                    thinking="high",
+                    mint_base_url=MINT_GATEWAY_BASE_URL,
+                )
+
+                async def fake_exec(environment, *, command, env=None):
+                    (logs_dir / output_name).write_text(
+                        '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"boom","errorStatus":429}}\n'
+                    )
+
+                agent.exec_as_agent = fake_exec
+                with self.assertRaisesRegex(RuntimeError, f"{label} model call failed"):
+                    asyncio.run(agent.run("task", object(), object()))
+
 
     def test_native_adapters_require_gateway_and_no_harbor_selectors(self):
         for adapter_class in adapter_classes():

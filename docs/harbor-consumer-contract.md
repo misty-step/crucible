@@ -182,9 +182,8 @@ Existing Powder ownership:
   fail-closed publication; and
 - `crucible-seam-agency-consumer-proof`: the end-to-end Bench consumer proof.
 
-The first child of `crucible-runner-artifact-protocol` is now the core-only
-[Runner Exchange v1](runner-exchange-v1.md) request/result contract. It defines
-the identity, authority, limits, evidence, usage/cost, trust, and structured
-error waist, but does not yet adapt or replace the existing Harbor execution
-path. A Harbor coding-agent result becomes evidence under that contract only
-after the bounded process driver and real adapter land.
+The first child of `crucible-runner-artifact-protocol` is the core-only
+[Runner Exchange v1](runner-exchange-v1.md) request/result contract.
+Bench now builds those envelopes from completed Harbor trials and ingests them
+through the durable Crucible ledger.
+The generic `harbor_task` runner remains separate and unchanged.

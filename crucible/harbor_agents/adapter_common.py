@@ -320,6 +320,8 @@ class AdapterBase:
     _VERSION_PATH = ""
     _THINKING_LEVELS: set[str]
     _TOOL_MANIFEST: str
+    _MODEL_ERROR_LABEL: str
+    _MODEL_ERROR_STATUS = False
     _SETTINGS_ENV: str | None = None
     _SETTINGS_FILENAME = "settings.json"
     _PROFILE_SETTINGS = False
@@ -467,7 +469,16 @@ class AdapterBase:
         self._raise_on_model_error()
 
     def _raise_on_model_error(self) -> None:
-        raise NotImplementedError
+        for message in transcript_messages(
+            self.logs_dir / self._OUTPUT_FILENAME,
+            adapter=self.ADAPTER_NAME,
+            event_types=self._TRANSCRIPT_EVENT_TYPES,
+            nested_message=self._TRANSCRIPT_NESTED_MESSAGE,
+        ):
+            if message.get("stopReason") == "error":
+                detail = str(message.get("errorMessage") or "provider error")[:300]
+                suffix = f" (status={message.get('errorStatus')})" if self._MODEL_ERROR_STATUS else ""
+                raise RuntimeError(f"{self._MODEL_ERROR_LABEL} model call failed{suffix}: {detail}")
 
     def populate_context_post_run(self, context) -> None:
         output_file = self.logs_dir / self._OUTPUT_FILENAME

@@ -3,6 +3,7 @@
 Status: core envelope, bounded stdio process transport, durable SQLite receipts,
 and the explicit Harbor trial projection are implemented. The live Harbor
 runner path is unchanged.
+Bench uses this boundary to ingest its staged Harbor census without changing Crucible's generic Harbor runner.
 
 `crucible.runner_exchange_request.v1` and
 `crucible.runner_exchange_result.v1` are the language-neutral artifact waist

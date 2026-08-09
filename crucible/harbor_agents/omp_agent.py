@@ -7,7 +7,7 @@ from harbor.agents.installed.base import BaseInstalledAgent, with_prompt_templat
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
-from .adapter_common import AdapterBase, transcript_messages
+from .adapter_common import AdapterBase
 
 
 class OmpAgent(AdapterBase, BaseInstalledAgent):
@@ -22,6 +22,8 @@ class OmpAgent(AdapterBase, BaseInstalledAgent):
     _OUTPUT_FILENAME = "omp.jsonl"
     _ATTESTATION_FILENAME = "omp.attestation.json"
     _TOOL_MANIFEST = "read,edit,write"
+    _MODEL_ERROR_LABEL = "OMP"
+    _MODEL_ERROR_STATUS = True
     _THINKING_LEVELS = {"off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"}
     _SETTINGS_FILENAME = "config.yml"
     _PROFILE_SETTINGS = True
@@ -40,14 +42,3 @@ class OmpAgent(AdapterBase, BaseInstalledAgent):
         profile = f"crucible-{os.getpid()}-{id(self)}"
         await self._run_adapter(instruction, environment, profile=profile)
 
-    def _raise_on_model_error(self) -> None:
-        for message in transcript_messages(
-            self.logs_dir / self._OUTPUT_FILENAME,
-            adapter=self.ADAPTER_NAME,
-            event_types=self._TRANSCRIPT_EVENT_TYPES,
-            nested_message=self._TRANSCRIPT_NESTED_MESSAGE,
-        ):
-            if message.get("stopReason") == "error":
-                status = message.get("errorStatus")
-                detail = str(message.get("errorMessage") or "provider error")[:300]
-                raise RuntimeError(f"OMP model call failed (status={status}): {detail}")

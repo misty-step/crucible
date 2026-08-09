@@ -726,7 +726,6 @@ fn harbor_ingest_persists_native_provider_auth_failure_without_grader() {
     result["candidate"]["reasoning_effort"] = Value::Null;
     result["adapter_payload"]["cell_kind"] = Value::String("native_default".to_string());
     result["adapter_payload"]["composition"] = Value::String("native_default".to_string());
-    result["adapter_payload"]["baseline_id"] = Value::String(format!("sha256:{}", "a".repeat(64)));
     result["adapter_payload"]["network_mode"] = Value::String("public".to_string());
     result["adapter_payload"]["transport_network_mode"] = Value::String("allowlist".to_string());
     result["adapter_payload"]["network_enforcement"] =
@@ -737,6 +736,7 @@ fn harbor_ingest_persists_native_provider_auth_failure_without_grader() {
         serde_json::json!({"composition": "native_default"});
     result["adapter_payload"]["agent_allowed_hosts"] = serde_json::json!([mint_host]);
     for field in [
+        "baseline_id",
         "row_id",
         "cohort_id",
         "provider_route_resolved",
@@ -757,7 +757,7 @@ fn harbor_ingest_persists_native_provider_auth_failure_without_grader() {
     trial["task_network_enforcement"] = Value::String("docker_internal_network".to_string());
     trial.as_object_mut().unwrap().remove("row_id");
     trial.as_object_mut().unwrap().remove("cohort_id");
-    trial["baseline_id"] = result["adapter_payload"]["baseline_id"].clone();
+    trial.as_object_mut().unwrap().remove("baseline_id");
 
     result["status"] = Value::String("execution_error".to_string());
     result["output"] = Value::Null;
@@ -786,7 +786,7 @@ fn harbor_ingest_persists_native_provider_auth_failure_without_grader() {
     summary["effort_source"] = Value::Null;
     summary["row_id"] = Value::Null;
     summary["cohort_id"] = Value::Null;
-    summary["baseline_id"] = payload["baseline_id"].clone();
+    summary["baseline_id"] = Value::Null;
     summary["agent_kwargs_base_digest"] = Value::String(json_digest(&json!({})));
     summary["agent_kwargs_digest"] = Value::String(json_digest(&payload["agent_kwargs"]));
     summary["agent_allowed_hosts_digest"] =
@@ -846,6 +846,7 @@ fn harbor_ingest_persists_native_provider_auth_failure_without_grader() {
     assert!(receipt["response_model_attestation"].is_null());
     assert_eq!(receipt["trial_status"], "reliability_failure");
     assert_eq!(receipt["cell_kind"], "native_default");
+    assert!(receipt["baseline_id"].is_null());
     assert_eq!(receipt["transport_network_mode"], "allowlist");
     assert_eq!(
         receipt["network_enforcement"],
