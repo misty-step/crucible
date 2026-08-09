@@ -7,7 +7,7 @@ pub fn execute_stdio_with<F>(
     persist: F,
 ) -> Result<()>
 where
-    F: FnOnce(&RunnerExchangeRequest, &RunnerExchangeResult) -> Result<()>,
+    F: FnMut(&RunnerExchangeRequest, &RunnerExchangeResult) -> Result<()>,
 {
     let request_wire = match read_stdin_bounded(MAX_REQUEST_BYTES) {
         Ok(bytes) => bytes,
@@ -56,12 +56,25 @@ where
 fn persist_and_emit<F>(
     request: &RunnerExchangeRequest,
     result: RunnerExchangeResult,
-    persist: F,
+    mut persist: F,
 ) -> Result<()>
 where
-    F: FnOnce(&RunnerExchangeRequest, &RunnerExchangeResult) -> Result<()>,
+    F: FnMut(&RunnerExchangeRequest, &RunnerExchangeResult) -> Result<()>,
 {
-    persist(request, &result)?;
+    if let Err(error) = persist(request, &result) {
+        let failure = refusal_result(
+            request,
+            "ledger_persistence_failed",
+            "runner exchange result could not be persisted",
+            json!({}),
+            None,
+        );
+        persist(request, &failure)
+            .context("persisting runner exchange failure receipt")
+            .with_context(|| format!("original ledger persistence failed: {error:#}"))?;
+        return emit_result(failure)
+            .with_context(|| format!("original ledger persistence failed: {error:#}"));
+    }
     emit_result(result)
 }
 

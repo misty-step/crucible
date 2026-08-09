@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import selectors
@@ -16,11 +17,6 @@ from typing import Any
 
 
 TURN_TYPES = {"message_end", "turn_end", "assistant"}
-NATIVE_EFFORT_DEFAULTS = {
-    ("prime", "0.7.0"): "medium",
-    ("pi", "0.83.0"): "medium",
-    ("omp", "17.2.11"): "high",
-}
 MAX_CAPTURE_BYTES = 1024 * 1024
 CAPTURE_FAILURE_CODE = "output_limit_exceeded"
 
@@ -113,9 +109,52 @@ def _provider_error(event: dict[str, Any]) -> bool:
 
 
 
-def _native_effort(adapter: str, version: str) -> str | None:
-    return NATIVE_EFFORT_DEFAULTS.get((adapter, version))
 
+def _enable_subreaper() -> None:
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def _descendant_pids(parent: int) -> set[int]:
+    children: dict[int, set[int]] = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            status = (entry / "status").read_text(encoding="utf-8")
+            parent_line = next(line for line in status.splitlines() if line.startswith("PPid:"))
+            children.setdefault(int(parent_line.split()[1]), set()).add(int(entry.name))
+        except (OSError, StopIteration, ValueError):
+            continue
+    descendants: set[int] = set()
+    pending = list(children.get(parent, ()))
+    while pending:
+        child = pending.pop()
+        if child in descendants:
+            continue
+        descendants.add(child)
+        pending.extend(children.get(child, ()))
+    return descendants
+
+
+def _signal_pids(pids: set[int], sig: int) -> None:
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            pass
+
+
+def _reap_children() -> None:
+    while True:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if pid == 0:
+            return
 
 def _kill_group(process: subprocess.Popen[str], sig: int) -> None:
     try:
@@ -124,17 +163,30 @@ def _kill_group(process: subprocess.Popen[str], sig: int) -> None:
         pass
 
 
-def _terminate(process: subprocess.Popen[str]) -> None:
+def _terminate(process: subprocess.Popen[str], preexisting_children: set[int]) -> None:
+    descendants = {process.pid, *_descendant_pids(process.pid)}
+    _signal_pids(descendants, signal.SIGTERM)
     _kill_group(process, signal.SIGTERM)
-    try:
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        main_done = process.poll() is not None
+        if main_done:
+            _reap_children()
+        descendants.update(_descendant_pids(os.getpid()) - preexisting_children)
+        if main_done and not any(Path(f"/proc/{pid}").exists() for pid in descendants):
+            return
+        time.sleep(0.02)
+    descendants.update(_descendant_pids(os.getpid()) - preexisting_children)
+    _signal_pids(descendants, signal.SIGKILL)
+    _kill_group(process, signal.SIGKILL)
+    if process.poll() is None:
         process.wait(timeout=2)
-    except subprocess.TimeoutExpired:
-        _kill_group(process, signal.SIGKILL)
-        process.wait(timeout=2)
+    _reap_children()
 
 
 def run(args: argparse.Namespace, command: list[str]) -> int:
     transcript = Path(args.transcript)
+    preexisting_children = _descendant_pids(os.getpid())
     attestation = Path(args.attestation)
     transcript.parent.mkdir(parents=True, exist_ok=True)
     attestation.parent.mkdir(parents=True, exist_ok=True)
@@ -149,6 +201,7 @@ def run(args: argparse.Namespace, command: list[str]) -> int:
     stream_bytes = 0
     transcript_bytes = 0
     started = time.monotonic()
+    _enable_subreaper()
     process = subprocess.Popen(
         command,
         stdin=subprocess.DEVNULL,
@@ -248,7 +301,7 @@ def run(args: argparse.Namespace, command: list[str]) -> int:
                 if reason:
                     break
             if reason:
-                _terminate(process)
+                _terminate(process, preexisting_children)
                 break
             if process.poll() is not None and not ready:
                 if selector.select(0.05):
@@ -256,14 +309,14 @@ def run(args: argparse.Namespace, command: list[str]) -> int:
                 break
             if time.monotonic() - started >= args.timeout_seconds:
                 reason = "timeout"
-                _terminate(process)
+                _terminate(process, preexisting_children)
                 break
 
         selector.close()
         process.stdout.close()
         if pending:
             emit(bytes(pending), False)
-            pending.clear()
+    _terminate(process, preexisting_children)
     return_code = process.wait()
     native = args.composition == "native_default"
     if reason is None and return_code == 0:
@@ -274,8 +327,8 @@ def run(args: argparse.Namespace, command: list[str]) -> int:
                 reason = "native_identity_mixed"
             elif len(observed_efforts) > 1:
                 reason = "native_effort_mixed"
-            elif not observed_efforts and _native_effort(args.adapter, args.version) is None:
-                reason = "native_effort_default_unknown"
+            elif not observed_efforts:
+                reason = "native_effort_missing"
         elif args.expected_identity and not observed_identities:
             reason = "identity_missing"
     if reason == "timeout":
@@ -287,12 +340,7 @@ def run(args: argparse.Namespace, command: list[str]) -> int:
     timeout_value = int(args.timeout_seconds) if args.timeout_seconds.is_integer() else args.timeout_seconds
     resolved_identity = next(iter(observed_identities)) if len(observed_identities) == 1 else None
     resolved_observed_effort = next(iter(observed_efforts)) if len(observed_efforts) == 1 else None
-    native_default_effort = _native_effort(args.adapter, args.version)
-    resolved_effort = (
-        resolved_observed_effort or native_default_effort
-        if native
-        else args.reasoning_level or None
-    )
+    resolved_effort = resolved_observed_effort
     record = {
         "schema_version": "crucible.adapter_attestation.v1",
         "adapter": args.adapter,
@@ -302,11 +350,7 @@ def run(args: argparse.Namespace, command: list[str]) -> int:
         "observed_identities": sorted(observed_identities),
         "observed_efforts": sorted(observed_efforts),
         "effort": resolved_effort,
-        "effort_source": (
-            "observed_jsonl" if resolved_observed_effort else "versioned_builtin_default"
-            if native and native_default_effort
-            else "requested" if args.reasoning_level else None
-        ),
+        "effort_source": "observed_jsonl" if resolved_observed_effort else None,
         "version": args.version,
         "turn_count": turn_count,
         "timeout_seconds": timeout_value,
@@ -317,7 +361,7 @@ def run(args: argparse.Namespace, command: list[str]) -> int:
         "status": "passed" if reason is None and return_code == 0 else "failed",
         "reason": reason,
         "failure_code": reason,
-        "exit_code": return_code,
+        "exit_code": exit_code,
         "capture_limit_bytes": max_capture_bytes,
         "captured_stream_bytes": stream_bytes,
         "transcript_bytes": transcript_bytes,

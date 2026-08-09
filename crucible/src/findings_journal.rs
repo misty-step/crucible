@@ -507,6 +507,18 @@ mod tests {
             resource_envelope: None,
             git_sha: None,
             repo: None,
+            cell_id: None,
+            cell_run_id: None,
+            stage_manifest_digest: None,
+            task_set_digest: None,
+            comparison_task_digest: None,
+            task_set_size: None,
+            retry_policy_digest: None,
+            agent_kwargs_base_digest: None,
+            cell_status: None,
+            failure_class: None,
+            failure_stage: None,
+            failure_code: None,
         }
     }
 }

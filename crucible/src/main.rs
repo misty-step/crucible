@@ -193,7 +193,12 @@ const EXPORT_REPORT_SCHEMA: &str = "crucible.export_report.v1";
 
 /// Score a Cerberus review run against a Daedalus answer key.
 #[derive(Debug, Parser)]
-#[command(name = "crucible", version, about, long_about = None)]
+#[command(
+    name = "crucible",
+    version = concat!(env!("CARGO_PKG_VERSION"), " ", env!("CRUCIBLE_GIT_COMMIT")),
+    about,
+    long_about = None
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -355,7 +360,7 @@ enum Command {
     /// Execute one bounded runner-exchange process from one request on stdin.
     RunnerExchange {
         #[command(subcommand)]
-        command: RunnerExchangeCommand,
+        command: Box<RunnerExchangeCommand>,
     },
     /// Query Crucible's SQLite run ledger.
     Runs {
@@ -473,62 +478,79 @@ enum RunnerExchangeCommand {
     },
     /// Ingest one completed Harbor trial and bind it to a normal Crucible run row.
     #[command(name = "ingest-harbor", alias = "ingest")]
-    IngestHarbor {
-        #[arg(long, value_name = "PATH")]
-        request: PathBuf,
-        #[arg(long, value_name = "PATH")]
-        result: PathBuf,
-        #[arg(long, value_name = "PATH")]
-        trial: PathBuf,
-        #[arg(long, value_name = "PATH")]
-        grader: Option<PathBuf>,
-        #[arg(long, value_name = "DIR", default_value = ".")]
-        root: PathBuf,
-        #[arg(long, value_name = "PATH")]
-        db: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
-        #[arg(long, value_name = "ID", alias = "crucible-run-id")]
-        run_id: Option<String>,
-        #[arg(long, value_name = "ID")]
-        campaign_id: Option<String>,
-        #[arg(long, value_name = "DIGEST")]
-        stage_manifest_digest: Option<String>,
-        #[arg(long, value_name = "ID")]
-        trial_id: Option<String>,
-        #[arg(long, value_name = "CLUSTER")]
-        source_cluster: Option<String>,
-        #[arg(long, value_name = "DIGEST")]
-        task_digest: Option<String>,
-        #[arg(long, value_name = "ID")]
-        row_id: Option<String>,
-        #[arg(long, value_name = "ID")]
-        cohort_id: Option<String>,
-        #[arg(long, value_name = "ID")]
-        baseline_id: Option<String>,
-        #[arg(long, value_name = "KIND", default_value = "controlled")]
-        cell_kind: String,
-        #[arg(long, value_name = "DIGEST")]
-        profile_digest: Option<String>,
-        #[arg(long, value_name = "NAME")]
-        composition: Option<String>,
-        #[arg(long, value_name = "DIGEST")]
-        composition_digest: Option<String>,
-        #[arg(long, value_name = "DIGEST")]
-        context_digest: Option<String>,
-        #[arg(long, value_name = "DIGEST")]
-        skill_digest: Option<String>,
-        #[arg(long, value_name = "DIGEST")]
-        mcp_digest: Option<String>,
-        #[arg(long, value_name = "DIGEST")]
-        tool_manifest_digest: Option<String>,
-        #[arg(long, value_name = "SOURCE")]
-        default_resolution_source: Option<String>,
-        #[arg(long, value_name = "URI")]
-        grader_receipt_ref: Option<String>,
-        #[arg(long, value_name = "URI")]
-        transcript_ref: Option<String>,
-    },
+    IngestHarbor(Box<IngestHarborArgs>),
+}
+
+#[derive(Debug, clap::Args)]
+struct IngestHarborArgs {
+    #[arg(long, value_name = "PATH")]
+    request: PathBuf,
+    #[arg(long, value_name = "PATH")]
+    result: PathBuf,
+    #[arg(long, value_name = "PATH")]
+    trial: PathBuf,
+    #[arg(long, value_name = "PATH")]
+    grader: Option<PathBuf>,
+    #[arg(long, value_name = "DIR", default_value = ".")]
+    root: PathBuf,
+    #[arg(long, value_name = "ID")]
+    cell_id: Option<String>,
+    #[arg(long, value_name = "ID")]
+    cell_run_id: Option<String>,
+    #[arg(long, value_name = "DIGEST")]
+    task_set_digest: Option<String>,
+    #[arg(long, value_name = "N")]
+    task_set_size: Option<u64>,
+    #[arg(long, value_name = "DIGEST")]
+    retry_policy_digest: Option<String>,
+    #[arg(long, value_name = "DIGEST")]
+    agent_kwargs_base_digest: Option<String>,
+    #[arg(long, value_name = "PATH")]
+    db: Option<PathBuf>,
+    #[arg(long)]
+    json: bool,
+    #[arg(long, value_name = "ID", alias = "crucible-run-id")]
+    run_id: Option<String>,
+    #[arg(long, value_name = "ID")]
+    campaign_id: Option<String>,
+    #[arg(long, value_name = "DIGEST")]
+    stage_manifest_digest: Option<String>,
+    #[arg(long, value_name = "ID")]
+    trial_id: Option<String>,
+    #[arg(long, value_name = "CLUSTER")]
+    source_cluster: Option<String>,
+    #[arg(long, value_name = "DIGEST")]
+    task_digest: Option<String>,
+    #[arg(long, value_name = "DIGEST")]
+    comparison_task_digest: Option<String>,
+    #[arg(long, value_name = "ID")]
+    row_id: Option<String>,
+    #[arg(long, value_name = "ID")]
+    cohort_id: Option<String>,
+    #[arg(long, value_name = "ID")]
+    baseline_id: Option<String>,
+    #[arg(long, value_name = "KIND")]
+    cell_kind: Option<String>,
+    #[arg(long, value_name = "DIGEST")]
+    profile_digest: Option<String>,
+    #[arg(long, value_name = "NAME")]
+    composition: Option<String>,
+    #[arg(long, value_name = "DIGEST")]
+    composition_digest: Option<String>,
+    #[arg(long, value_name = "DIGEST")]
+    context_digest: Option<String>,
+    #[arg(long, value_name = "DIGEST")]
+    skill_digest: Option<String>,
+    #[arg(long, value_name = "DIGEST")]
+    mcp_digest: Option<String>,
+    #[arg(long, value_name = "DIGEST")]
+    tool_manifest_digest: Option<String>,
+    #[arg(long, value_name = "SOURCE")]
+    default_resolution_source: Option<String>,
+    #[arg(long, value_name = "URI")]
+    grader_receipt_ref: Option<String>,
+    #[arg(long, value_name = "URI")]
+    transcript_ref: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -704,7 +726,7 @@ fn main() -> ExitCode {
     // it before telemetry setup so `network: deny` cannot leak a check-in or
     // error report through Crucible's own ambient Canary configuration.
     if let Command::RunnerExchange { command } = &cli.command {
-        let result = match command {
+        let result = match command.as_ref() {
             RunnerExchangeCommand::Execute {
                 root,
                 executable,
@@ -720,69 +742,48 @@ fn main() -> ExitCode {
                     },
                 )
             }
-            RunnerExchangeCommand::IngestHarbor {
-                request,
-                result,
-                trial,
-                grader,
-                root,
-                db,
-                json,
-                run_id,
-                campaign_id,
-                stage_manifest_digest,
-                trial_id,
-                source_cluster,
-                task_digest,
-                row_id,
-                cohort_id,
-                baseline_id,
-                cell_kind,
-                profile_digest,
-                composition,
-                composition_digest,
-                context_digest,
-                skill_digest,
-                mcp_digest,
-                tool_manifest_digest,
-                default_resolution_source,
-                grader_receipt_ref,
-                transcript_ref,
-            } => {
-                let db = db.clone().unwrap_or_else(run_store::default_db_path);
+            RunnerExchangeCommand::IngestHarbor(args) => {
+                let db = args.db.clone().unwrap_or_else(run_store::default_db_path);
                 let options = runner_exchange::HarborIngestOptions {
-                    root: root.clone(),
-                    campaign_id: campaign_id.clone(),
-                    stage_manifest_digest: stage_manifest_digest.clone(),
-                    trial_id: trial_id.clone(),
-                    crucible_run_id: run_id.clone(),
-                    source_cluster: source_cluster.clone(),
-                    task_digest: task_digest.clone(),
-                    row_id: row_id.clone(),
-                    cohort_id: cohort_id.clone(),
-                    baseline_id: baseline_id.clone(),
-                    cell_kind: Some(cell_kind.clone()),
-                    profile_digest: profile_digest.clone(),
-                    composition: composition.clone(),
-                    composition_digest: composition_digest.clone(),
-                    context_digest: context_digest.clone(),
-                    skill_digest: skill_digest.clone(),
-                    mcp_digest: mcp_digest.clone(),
-                    tool_manifest_digest: tool_manifest_digest.clone(),
-                    default_resolution_source: default_resolution_source.clone(),
-                    grader_receipt_ref: grader_receipt_ref.clone(),
-                    transcript_ref: transcript_ref.clone(),
+                    root: args.root.clone(),
+                    cell_id: args.cell_id.clone(),
+                    cell_run_id: args.cell_run_id.clone(),
+                    task_set_digest: args.task_set_digest.clone(),
+                    task_set_size: args.task_set_size,
+                    retry_policy_digest: args.retry_policy_digest.clone(),
+                    agent_kwargs_base_digest: args.agent_kwargs_base_digest.clone(),
+                    campaign_id: args.campaign_id.clone(),
+                    stage_manifest_digest: args.stage_manifest_digest.clone(),
+                    trial_id: args.trial_id.clone(),
+                    crucible_run_id: args.run_id.clone(),
+                    source_cluster: args.source_cluster.clone(),
+                    task_digest: args.task_digest.clone(),
+                    comparison_task_digest: args.comparison_task_digest.clone(),
+                    row_id: args.row_id.clone(),
+                    cohort_id: args.cohort_id.clone(),
+                    baseline_id: args.baseline_id.clone(),
+                    cell_kind: args.cell_kind.clone(),
+                    profile_digest: args.profile_digest.clone(),
+                    composition: args.composition.clone(),
+                    composition_digest: args.composition_digest.clone(),
+                    context_digest: args.context_digest.clone(),
+                    skill_digest: args.skill_digest.clone(),
+                    mcp_digest: args.mcp_digest.clone(),
+                    tool_manifest_digest: args.tool_manifest_digest.clone(),
+                    default_resolution_source: args.default_resolution_source.clone(),
+                    grader_receipt_ref: args.grader_receipt_ref.clone(),
+                    transcript_ref: args.transcript_ref.clone(),
                 };
                 runner_exchange::ingest_harbor_files(
-                    request,
-                    result,
-                    trial,
-                    grader.as_deref(),
+                    &args.request,
+                    &args.result,
+                    &args.trial,
+                    args.grader.as_deref(),
                     &options,
                     &db,
                 )
                 .and_then(|value| {
-                    if *json {
+                    if args.json {
                         println!("{}", serde_json::to_string_pretty(&value)?);
                     } else {
                         println!("census Harbor trial ingested");
@@ -1321,6 +1322,13 @@ fn print_run_list(list: &run_store::RunList) {
             run.config_id,
             format_stored_score(run)
         );
+        if let (Some(class), Some(stage), Some(code)) = (
+            run.failure_class.as_deref(),
+            run.failure_stage.as_deref(),
+            run.failure_code.as_deref(),
+        ) {
+            println!("  failure   class={class} stage={stage} code={code}");
+        }
     }
 }
 
@@ -1336,6 +1344,13 @@ fn print_run_detail(detail: &run_store::RunDetail) {
     }
     println!("  score     {}", format_stored_score(run));
     println!("  report    {}", run.run_report);
+    if let (Some(class), Some(stage), Some(code)) = (
+        run.failure_class.as_deref(),
+        run.failure_stage.as_deref(),
+        run.failure_code.as_deref(),
+    ) {
+        println!("  failure   class={class} stage={stage} code={code}");
+    }
     for artifact in &detail.artifacts {
         println!("  artifact  {}  ({})", artifact.path, artifact.kind);
     }

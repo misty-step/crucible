@@ -159,6 +159,34 @@ class AdapterContractTests(unittest.TestCase):
                 pattern = rf"(?<![A-Za-z0-9_-]){re.escape(removed)}(?![A-Za-z0-9_-])"
                 self.assertIsNone(re.search(pattern, help_text), f"{command} help accepts removed {removed}")
 
+    def test_version_check_requires_an_exact_output_token(self):
+        prime_class = next(agent for agent in adapter_classes() if agent.name() == "prime")
+        agent = object.__new__(prime_class)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / agent.BINARY_NAME
+            binary.write_text("#!/bin/sh\nprintf '%s\\n' 'prime-agent 11.2.30'\n")
+            binary.chmod(0o755)
+            environment = {**os.environ, "PATH": f"{root}:/usr/bin:/bin"}
+            command = agent._version_check_command("1.2.3")
+            mismatch = subprocess.run(
+                ["sh", "-c", command],
+                env=environment,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(mismatch.returncode, 78)
+            binary.write_text("#!/bin/sh\nprintf '%s\\n' 'prime-agent 1.2.3'\n")
+            exact = subprocess.run(
+                ["sh", "-c", command],
+                env=environment,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(exact.returncode, 0, exact.stderr)
+
     def test_prime_command_shape(self):
         command = build_argv(
             "prime",
@@ -648,7 +676,7 @@ class AdapterContractTests(unittest.TestCase):
             self.assertEqual(record["observed_identities"], [])
 
 
-    def test_native_guard_resolves_pinned_effort_without_jsonl_effort(self):
+    def test_native_guard_rejects_missing_jsonl_effort(self):
         with tempfile.TemporaryDirectory() as directory:
             stream = (ROOT / "fixtures" / "streams" / "native-success.jsonl").read_text()
             producer = f"import sys; sys.stdout.write({stream!r}); sys.stdout.flush()"
@@ -660,13 +688,14 @@ class AdapterContractTests(unittest.TestCase):
                 adapter="prime",
                 version="0.7.0",
             )
-            self.assertEqual(result.returncode, 0)
-            self.assertEqual(record["status"], "passed")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(record["status"], "failed")
+            self.assertEqual(record["reason"], "native_effort_missing")
             self.assertEqual(record["provider_route"], "openrouter/openai/ok")
             self.assertEqual(record["observed_identities"], ["openrouter/openai/ok"])
             self.assertEqual(record["observed_efforts"], [])
-            self.assertEqual(record["effort"], "medium")
-            self.assertEqual(record["effort_source"], "versioned_builtin_default")
+            self.assertIsNone(record["effort"])
+            self.assertIsNone(record["effort_source"])
             self.assertIsNone(record["expected_identity"])
 
     def test_native_guard_rejects_missing_and_mixed_identity(self):
@@ -839,11 +868,11 @@ class AdapterContractTests(unittest.TestCase):
             with self.subTest(adapter=adapter_class.name()):
                 agent = adapter_class(logs_dir=Path(tempfile.gettempdir()), composition="native_default")
                 environment = Environment()
-                observed = {}
+                commands = []
                 roots = []
 
                 async def fake_exec(environment, *, command, env=None):
-                    observed["command"] = command
+                    commands.append(command)
 
                 async def fake_root(environment, command):
                     roots.append(command)
@@ -851,9 +880,9 @@ class AdapterContractTests(unittest.TestCase):
                 agent.exec_as_agent = fake_exec
                 agent.exec_as_root = fake_root
                 asyncio.run(agent.install(environment))
-                self.assertIn("command -v", observed["command"])
-                self.assertIn(agent.BINARY_NAME, observed["command"])
-                self.assertIn(agent.DEFAULT_VERSION, observed["command"])
+                self.assertTrue(any("command -v" in command for command in commands))
+                self.assertTrue(any(agent.BINARY_NAME in command for command in commands))
+                self.assertTrue(any(agent.DEFAULT_VERSION in command for command in commands))
                 self.assertIn(("process_guard.py", "/usr/local/bin/crucible-process-guard"), environment.uploads)
                 if adapter_class.name() == "prime":
                     self.assertIn(("prime_kernel_wrapper.sh", PRIME_KERNEL_WRAPPER), environment.uploads)

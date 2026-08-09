@@ -20,9 +20,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use crucible_core::{
-    validate_harbor_trial_identity, EvidenceReference, ExchangeError, ExchangeResultProvenance,
-    ExchangeStatus, ExchangeUsage, NetworkAuthority, RunnerExchangeRequest, RunnerExchangeResult,
-    RUNNER_EXCHANGE_RESULT_SCHEMA,
+    harbor_outcome, validate_harbor_trial_identity, EvidenceReference, ExchangeError,
+    ExchangeResultProvenance, ExchangeStatus, ExchangeUsage, HarborOutcome, NetworkAuthority,
+    RunnerExchangeRequest, RunnerExchangeResult, RUNNER_EXCHANGE_RESULT_SCHEMA,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -116,8 +116,10 @@ mod sandbox;
 mod tests;
 
 pub(crate) use cli::execute_stdio_with;
-pub(crate) use harbor::{canonical_agent_allowed_hosts_digest, canonical_agent_kwargs_digest};
-pub(crate) use harbor::{ingest_harbor_files, HarborIngestOptions};
+pub(crate) use harbor::{
+    canonical_agent_allowed_hosts_digest, canonical_agent_kwargs_digest, canonical_task_set_digest,
+    ingest_harbor_files, HarborIngestOptions,
+};
 use receipt::{
     is_lower_snake_token, normalized_failure_fields, validate_content_ref, GraderReceipt,
     ReceiptFailure,

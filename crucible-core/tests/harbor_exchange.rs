@@ -1,6 +1,7 @@
 use crucible_core::{
-    harbor_task_result_to_exchange, validate_harbor_trial_identity, EvidenceReference,
-    ExchangeResultProvenance, ExchangeStatus, ExchangeUsage, RunnerExchangeRequest,
+    harbor_outcome, harbor_reward, harbor_task_result_to_exchange, validate_harbor_trial_identity,
+    EvidenceReference, ExchangeResultProvenance, ExchangeStatus, ExchangeUsage, HarborOutcome,
+    RunnerExchangeRequest,
 };
 
 fn harbor_request() -> RunnerExchangeRequest {
@@ -12,7 +13,7 @@ fn harbor_request() -> RunnerExchangeRequest {
 fn harbor_trial_identity_requires_census_fields() {
     let request = harbor_request();
     let mut trial = serde_json::json!({
-        "schema_version": "harness_census.harbor_trial.v1",
+        "schema_version": "harness_census.trial_receipt.v1",
         "task_name": "build-publication-assistant",
         "trial_id": "trial-001",
         "crucible_run_id": "run-001",
@@ -120,4 +121,73 @@ fn harbor_trial_receipt_refuses_a_different_task_identity() {
 
     assert_eq!(result.status, ExchangeStatus::MalformedOutput);
     assert_eq!(result.error.expect("error").code, "harbor_task_mismatch");
+}
+
+#[test]
+fn harbor_reward_accepts_named_and_sole_bounded_rewards() {
+    let named = serde_json::json!({"verifier_result": {"rewards": {"reward": 0.5, "style": 1.0}}});
+    let sole = serde_json::json!({"verifier_result": {"rewards": {"custom": 1.0}}});
+    assert_eq!(harbor_reward(&named).expect("named reward").value, 0.5);
+    assert_eq!(harbor_reward(&sole).expect("sole reward").value, 1.0);
+}
+
+#[test]
+fn harbor_reward_refuses_ambiguous_non_numeric_and_unbounded_values() {
+    for trial in [
+        serde_json::json!({"verifier_result": {"rewards": {"speed": 0.5, "quality": 1.0}}}),
+        serde_json::json!({"verifier_result": {"rewards": {"reward": "one"}}}),
+        serde_json::json!({"verifier_result": {"rewards": {"reward": 1.1}}}),
+        serde_json::json!({"verifier_result": {"rewards": {}}}),
+    ] {
+        assert!(harbor_reward(&trial).is_err(), "{trial}");
+    }
+}
+
+#[test]
+fn harbor_outcome_classifies_timeouts_and_invalid_rewards_as_reliability() {
+    let timeout = serde_json::json!({
+        "exception_info": {
+            "exception_type": "AgentTimeoutError",
+            "exception_message": "deadline"
+        }
+    });
+    let invalid = serde_json::json!({"verifier_result": {"rewards": {}}});
+    let HarborOutcome::Reliability(timeout) = harbor_outcome(&timeout) else {
+        panic!("timeout must be reliability")
+    };
+    assert_eq!(timeout.code, "adapter_timeout");
+    assert!(timeout.retryable);
+    let HarborOutcome::Reliability(invalid) = harbor_outcome(&invalid) else {
+        panic!("invalid verifier output must be reliability")
+    };
+    assert_eq!(invalid.code, "verifier_reward_invalid");
+    assert!(!invalid.retryable);
+}
+
+#[test]
+fn harbor_exchange_exposes_reliability_without_a_quality_reward() {
+    let request = harbor_request();
+    let trial = serde_json::json!({
+        "task_name": "build-publication-assistant",
+        "exception_info": {
+            "exception_type": "RateLimitError",
+            "exception_message": "retry later"
+        }
+    });
+    let result = harbor_task_result_to_exchange(
+        &request,
+        &trial,
+        Vec::new(),
+        None,
+        ExchangeResultProvenance {
+            response_model: None,
+            started_at: "2026-07-13T20:38:12Z".to_string(),
+            finished_at: "2026-07-13T20:38:44Z".to_string(),
+        },
+    );
+    assert_eq!(result.status, ExchangeStatus::ExecutionError);
+    let error = result.error.expect("reliability error");
+    assert_eq!(error.code, "provider_rate_limited");
+    assert!(error.retryable);
+    assert!(result.adapter_payload.get("reward").is_none());
 }

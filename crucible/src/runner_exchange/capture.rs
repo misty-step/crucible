@@ -215,6 +215,57 @@ struct ProcessSnapshot {
     cpu_ms: u64,
 }
 
+#[cfg(target_os = "linux")]
+fn process_group_snapshot(root: u32) -> Option<ProcessSnapshot> {
+    let clock_ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if clock_ticks <= 0 || page_size <= 0 {
+        return None;
+    }
+    let mut found = false;
+    let mut rss_bytes = 0u64;
+    let mut cpu_ticks = 0u64;
+    let mut pending = vec![root];
+    while let Some(pid) = pending.pop() {
+        let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat,
+            Err(_) => continue,
+        };
+        let Some(fields) = stat
+            .rfind(')')
+            .map(|end| stat[end + 1..].split_whitespace().collect::<Vec<_>>())
+        else {
+            continue;
+        };
+        if fields.len() <= 21 {
+            continue;
+        }
+        let (Ok(user_ticks), Ok(system_ticks), Ok(rss_pages)) = (
+            fields[11].parse::<u64>(),
+            fields[12].parse::<u64>(),
+            fields[21].parse::<i64>(),
+        ) else {
+            continue;
+        };
+        found = true;
+        cpu_ticks = cpu_ticks.saturating_add(user_ticks.saturating_add(system_ticks));
+        rss_bytes =
+            rss_bytes.saturating_add((rss_pages.max(0) as u64).saturating_mul(page_size as u64));
+        if let Ok(children) = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")) {
+            pending.extend(
+                children
+                    .split_whitespace()
+                    .filter_map(|child| child.parse::<u32>().ok()),
+            );
+        }
+    }
+    found.then_some(ProcessSnapshot {
+        rss_bytes,
+        cpu_ms: cpu_ticks.saturating_mul(1_000) / clock_ticks as u64,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
 fn process_group_snapshot(pid: u32) -> Option<ProcessSnapshot> {
     let output = Command::new("ps")
         .args(["-axo", "pid=,pgid=,rss=,cputime="])
@@ -244,6 +295,7 @@ fn process_group_snapshot(pid: u32) -> Option<ProcessSnapshot> {
     found.then_some(ProcessSnapshot { rss_bytes, cpu_ms })
 }
 
+#[cfg(not(target_os = "linux"))]
 fn parse_cpu_time_ms(value: &str) -> Option<u64> {
     let fields: Vec<_> = value.split(':').collect();
     let (hours, minutes, seconds) = match fields.as_slice() {

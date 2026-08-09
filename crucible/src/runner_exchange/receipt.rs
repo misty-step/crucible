@@ -1,6 +1,6 @@
 use super::*;
 /// Canonical normal receipt for one model-harness census task.
-pub(crate) const CENSUS_TRIAL_RECEIPT_SCHEMA: &str = "harness_census.harbor_trial.v1";
+pub(crate) const CENSUS_TRIAL_RECEIPT_SCHEMA: &str = "harness_census.trial_receipt.v1";
 
 const FAILURE_CLASSES: &[&str] = &[
     "route",
@@ -229,11 +229,18 @@ impl ReceiptFailure {
 #[derive(Debug, Clone)]
 pub(crate) struct ReceiptIdentity {
     pub crucible_run_id: String,
+    pub cell_id: String,
+    pub cell_run_id: String,
     pub campaign_id: String,
     pub stage_manifest_digest: String,
     pub trial_id: String,
     pub task_id: String,
     pub task_digest: String,
+    pub comparison_task_digest: String,
+    pub task_set_digest: String,
+    pub task_set_size: u64,
+    pub retry_policy_digest: String,
+    pub agent_kwargs_base_digest: String,
     pub profile_digest: String,
 }
 
@@ -270,6 +277,8 @@ pub(crate) struct ReceiptGroups {
 pub(crate) struct CanonicalTaskReceipt {
     pub schema_version: String,
     pub crucible_run_id: String,
+    pub cell_id: String,
+    pub cell_run_id: String,
     pub cell_kind: String,
     pub campaign_id: String,
     pub stage_manifest_digest: String,
@@ -277,6 +286,11 @@ pub(crate) struct CanonicalTaskReceipt {
     pub source_cluster: String,
     pub task_id: String,
     pub task_digest: String,
+    pub comparison_task_digest: String,
+    pub task_set_digest: String,
+    pub task_set_size: u64,
+    pub retry_policy_digest: String,
+    pub agent_kwargs_base_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub row_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -315,8 +329,6 @@ pub(crate) struct CanonicalTaskReceipt {
     pub adapter_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_identity: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub system_prompt_digest: Option<String>,
     pub context_digest: String,
     pub skill_digest: String,
     pub mcp_digest: String,
@@ -507,11 +519,18 @@ impl CanonicalTaskReceipt {
         Ok(ReceiptGroups {
             identity: ReceiptIdentity {
                 crucible_run_id: self.crucible_run_id.clone(),
+                cell_id: self.cell_id.clone(),
+                cell_run_id: self.cell_run_id.clone(),
                 campaign_id: self.campaign_id.clone(),
                 stage_manifest_digest: self.stage_manifest_digest.clone(),
                 trial_id: self.trial_id.clone(),
+                comparison_task_digest: self.comparison_task_digest.clone(),
                 task_id: self.task_id.clone(),
                 task_digest: self.task_digest.clone(),
+                task_set_digest: self.task_set_digest.clone(),
+                task_set_size: self.task_set_size,
+                retry_policy_digest: self.retry_policy_digest.clone(),
+                agent_kwargs_base_digest: self.agent_kwargs_base_digest.clone(),
                 profile_digest: self.profile_digest.clone(),
             },
             environment: ReceiptEnvironment {
@@ -550,11 +569,18 @@ impl CanonicalTaskReceipt {
         } = self.groups()?;
         let _group_values = (
             &identity.crucible_run_id,
+            &identity.cell_id,
+            &identity.cell_run_id,
             &identity.campaign_id,
             &identity.stage_manifest_digest,
             &identity.trial_id,
             &identity.task_id,
             &identity.task_digest,
+            &identity.comparison_task_digest,
+            &identity.task_set_digest,
+            identity.task_set_size,
+            &identity.retry_policy_digest,
+            &identity.agent_kwargs_base_digest,
             &identity.profile_digest,
             &environment.cell_kind,
             &environment.harness,
@@ -574,11 +600,17 @@ impl CanonicalTaskReceipt {
         );
         for (name, value) in [
             ("crucible_run_id", &self.crucible_run_id),
+            ("cell_id", &self.cell_id),
+            ("cell_run_id", &self.cell_run_id),
             ("campaign_id", &self.campaign_id),
             ("stage_manifest_digest", &self.stage_manifest_digest),
             ("trial_id", &self.trial_id),
             ("task_id", &self.task_id),
             ("task_digest", &self.task_digest),
+            ("comparison_task_digest", &self.comparison_task_digest),
+            ("task_set_digest", &self.task_set_digest),
+            ("retry_policy_digest", &self.retry_policy_digest),
+            ("agent_kwargs_base_digest", &self.agent_kwargs_base_digest),
             ("profile_digest", &self.profile_digest),
             ("agent_kwargs_digest", &self.agent_kwargs_digest),
             (
@@ -606,6 +638,10 @@ impl CanonicalTaskReceipt {
         for (name, value) in [
             ("stage_manifest_digest", &self.stage_manifest_digest),
             ("task_digest", &self.task_digest),
+            ("task_set_digest", &self.task_set_digest),
+            ("retry_policy_digest", &self.retry_policy_digest),
+            ("comparison_task_digest", &self.comparison_task_digest),
+            ("agent_kwargs_base_digest", &self.agent_kwargs_base_digest),
             ("profile_digest", &self.profile_digest),
             ("agent_kwargs_digest", &self.agent_kwargs_digest),
             (
@@ -621,10 +657,13 @@ impl CanonicalTaskReceipt {
         ] {
             validate_sha256_digest(name, value)?;
         }
-        if let Some(value) = &self.system_prompt_digest {
-            validate_sha256_digest("system_prompt_digest", value)?;
-        }
         let _cell_kind = CellKind::parse(&self.cell_kind)?;
+        if self.task_set_size == 0 {
+            bail!("census receipt task_set_size must be greater than zero");
+        }
+        if self.cell_run_id != format!("{}--{}", self.campaign_id, self.cell_id) {
+            bail!("census receipt cell_run_id must equal campaign_id--cell_id");
+        }
         let trial_status = TrialStatus::parse(&self.trial_status)?;
         for (name, value) in [
             (
@@ -664,21 +703,12 @@ impl CanonicalTaskReceipt {
         if !expected_composition {
             bail!("census cell_kind and composition are contradictory");
         }
-        let expected_network = if self.cell_kind == "controlled" {
-            (
-                "public",
-                "public",
-                "tool_surface_no_network_tool",
-                "tool_surface_no_network_tool",
-            )
-        } else {
-            (
-                "no-network",
-                "no-network",
-                "host_allowlist_mint",
-                "host_allowlist_mint",
-            )
-        };
+        let expected_network = (
+            "no-network",
+            "allowlist",
+            "harbor_agent_allowlist_mint",
+            "docker_no_network",
+        );
         if (
             self.network_mode.as_str(),
             self.transport_network_mode.as_str(),
@@ -771,8 +801,7 @@ impl CanonicalTaskReceipt {
                 || self.default_resolution_source.is_none()
                 || self.provider_route_resolved.is_none()
                 || self.provider_effort_resolved.is_none()
-                || self.system_identity.is_none()
-                || self.system_prompt_digest.is_none())
+                || self.system_identity.is_none())
         {
             bail!("native-default receipts require baseline and resolved default identity");
         }

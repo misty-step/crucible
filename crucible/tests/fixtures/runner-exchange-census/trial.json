@@ -1,15 +1,15 @@
 {
-  "schema_version": "harness_census.harbor_trial.v1",
+  "schema_version": "harness_census.trial_receipt.v1",
   "campaign_id": "harness-census-v0",
   "trial_id": "census-trial-001",
   "crucible_run_id": "census-run-001",
   "source_cluster": "c1",
   "task_name": "iron-forest-go-checkruns-array",
   "stage_manifest_digest": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-  "network_mode": "public",
-  "transport_network_mode": "public",
-  "network_enforcement": "tool_surface_no_network_tool",
-  "task_network_enforcement": "tool_surface_no_network_tool",
+  "network_mode": "no-network",
+  "transport_network_mode": "allowlist",
+  "network_enforcement": "harbor_agent_allowlist_mint",
+  "task_network_enforcement": "docker_no_network",
   "assistant_turns": 12,
   "verifier_result": {"rewards": {"reward": 1.0}, "test_stdout": "all checks passed"}
 }

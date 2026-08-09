@@ -15,7 +15,101 @@ use crate::runner_exchange::{
 };
 
 /// Canonical schema identifier accepted for Harbor trial receipts.
-pub const HARBOR_TRIAL_RECEIPT_SCHEMA: &str = "harness_census.harbor_trial.v1";
+pub const HARBOR_TRIAL_RECEIPT_SCHEMA: &str = "harness_census.trial_receipt.v1";
+
+/// One bounded verifier reward selected from a Harbor trial.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HarborReward {
+    pub value: f64,
+    pub breakdown: Value,
+}
+
+/// A Harbor execution failure that must not enter a quality denominator.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HarborReliability {
+    pub code: &'static str,
+    pub retryable: bool,
+    pub detail: Value,
+}
+
+/// The two outcome classes a completed Harbor process can produce.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HarborOutcome {
+    Quality(HarborReward),
+    Reliability(HarborReliability),
+}
+
+/// Resolve Harbor's named or sole verifier reward with one bounded policy.
+pub fn harbor_reward(trial: &Value) -> Result<HarborReward, String> {
+    let rewards = trial
+        .pointer("/verifier_result/rewards")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "harbor verifier_result.rewards is missing".to_string())?;
+    let value = match rewards.get("reward") {
+        Some(value) => value,
+        None if rewards.len() == 1 => rewards.values().next().expect("one reward"),
+        None => {
+            return Err(format!(
+                "harbor verifier_result.rewards has no reward key and {} entries",
+                rewards.len()
+            ))
+        }
+    }
+    .as_f64()
+    .ok_or_else(|| "harbor primary reward is not numeric".to_string())?;
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err(format!("harbor primary reward is outside 0..=1: {value}"));
+    }
+    Ok(HarborReward {
+        value,
+        breakdown: Value::Object(rewards.clone()),
+    })
+}
+
+/// Separate Harbor reliability from verifier-scored quality.
+pub fn harbor_outcome(trial: &Value) -> HarborOutcome {
+    if let Some(exception) = trial.get("exception_info").filter(|value| !value.is_null()) {
+        let exception_type = exception
+            .get("exception_type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let (code, retryable) = if exception_type.contains("auth") {
+            ("provider_authentication_failed", false)
+        } else if exception_type.contains("rate") && exception_type.contains("limit") {
+            ("provider_rate_limited", true)
+        } else if exception_type.contains("budget") {
+            ("provider_budget_exceeded", false)
+        } else if exception_type.contains("timeout") || exception_type.contains("deadline") {
+            ("adapter_timeout", true)
+        } else if exception_type.contains("transport")
+            || exception_type.contains("connection")
+            || exception_type.contains("provider")
+        {
+            ("provider_request_failed", true)
+        } else if exception_type.contains("reward") && exception_type.contains("notfound") {
+            ("verifier_reward_missing", false)
+        } else {
+            ("harbor_execution_failed", false)
+        };
+        return HarborOutcome::Reliability(HarborReliability {
+            code,
+            retryable,
+            detail: exception.clone(),
+        });
+    }
+    match harbor_reward(trial) {
+        Ok(reward) => HarborOutcome::Quality(reward),
+        Err(message) => HarborOutcome::Reliability(HarborReliability {
+            code: "verifier_reward_invalid",
+            retryable: false,
+            detail: serde_json::json!({
+                "message": message,
+                "verifier_result": trial.get("verifier_result"),
+            }),
+        }),
+    }
+}
 
 /// Validate the Harbor identity fields required before a completed trial can
 /// become a normal census receipt. Harbor remains the source of task outcome;
@@ -72,17 +166,11 @@ pub fn harbor_task_result_to_exchange(
     provenance: ExchangeResultProvenance,
 ) -> RunnerExchangeResult {
     let mut adapter_payload = serde_json::json!({"harbor_trial": trial});
-    let reward = trial
-        .pointer("/verifier_result/rewards/reward")
-        .and_then(Value::as_f64)
-        .or_else(|| {
-            trial
-                .pointer("/verifier_result/rewards")
-                .and_then(Value::as_object)
-                .filter(|rewards| rewards.len() == 1)
-                .and_then(|rewards| rewards.values().next())
-                .and_then(Value::as_f64)
-        });
+    let outcome = harbor_outcome(trial);
+    let reward = match &outcome {
+        HarborOutcome::Quality(reward) => Some(reward.value),
+        HarborOutcome::Reliability(_) => None,
+    };
     let task_name = trial.get("task_name").and_then(Value::as_str);
     let (status, error) = if task_name != Some(request.task_id.as_str()) {
         (
@@ -98,28 +186,19 @@ pub fn harbor_task_result_to_exchange(
                 }),
             }),
         )
-    } else if let Some(exception) = trial.get("exception_info").filter(|value| !value.is_null()) {
-        (
-            ExchangeStatus::ExecutionError,
-            Some(ExchangeError {
-                code: "harbor_exception".to_string(),
-                message: "Harbor reported an agent or environment exception".to_string(),
-                retryable: true,
-                detail: exception.clone(),
-            }),
-        )
-    } else if reward.is_none() {
-        (
-            ExchangeStatus::MalformedOutput,
-            Some(ExchangeError {
-                code: "harbor_reward_missing".to_string(),
-                message: "Harbor trial has no unambiguous verifier reward".to_string(),
-                retryable: false,
-                detail: trial.get("verifier_result").cloned().unwrap_or(Value::Null),
-            }),
-        )
     } else {
-        (ExchangeStatus::Success, None)
+        match &outcome {
+            HarborOutcome::Quality(_) => (ExchangeStatus::Success, None),
+            HarborOutcome::Reliability(failure) => (
+                ExchangeStatus::ExecutionError,
+                Some(ExchangeError {
+                    code: failure.code.to_string(),
+                    message: "Harbor reported a reliability failure".to_string(),
+                    retryable: failure.retryable,
+                    detail: failure.detail.clone(),
+                }),
+            ),
+        }
     };
     if let Some(reward) = reward {
         adapter_payload["reward"] = serde_json::json!(reward);

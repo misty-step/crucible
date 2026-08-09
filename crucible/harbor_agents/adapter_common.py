@@ -78,13 +78,13 @@ def models_json(adapter: str, model_name: str, reasoning_level: str) -> str:
     _, model = parse_openrouter_model(model_name)
     if adapter not in {"prime", "pi", "omp"}:
         raise ValueError(f"unknown adapter {adapter!r}")
-    api_key = "OPENROUTER_API_KEY" if adapter == "prime" else "$OPENROUTER_API_KEY"
+    credential_reference = "OPENROUTER_API_KEY" if adapter == "prime" else "$OPENROUTER_API_KEY"
     return json.dumps(
         {
             "providers": {
                 "openrouter": {
                     "api": "openai-completions",
-                    "apiKey": api_key,
+                    "apiKey": credential_reference,
                     "authHeader": True,
                     "baseUrl": MINT_OPENROUTER_BASE_URL,
                     "models": [
@@ -344,10 +344,12 @@ class AdapterBase:
 
     def _version_check_command(self, version: str) -> str:
         expected = shlex.quote(version)
+        label = shlex.quote(self.BINARY_NAME + " version mismatch:")
         return (
             f"set -eu; {self._VERSION_PATH}command -v {self.BINARY_NAME} >/dev/null; "
-            f'observed="$({self.BINARY_NAME} --version)"; case "$observed" in *{expected}*) ;; '
-            f"* ) printf '%s\\n' {shlex.quote(self.BINARY_NAME + ' version mismatch:')} \"$observed\" >&2; exit 78 ;; esac"
+            f'observed="$({self.BINARY_NAME} --version)"; '
+            f"printf '%s\\n' \"$observed\" | tr '[:space:]' '\\n' | grep -Fqx -- {expected} || "
+            f"{{ printf '%s\\n' {label} \"$observed\" >&2; exit 78; }}"
         )
 
     async def install(self, environment) -> None:

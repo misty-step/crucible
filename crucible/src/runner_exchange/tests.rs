@@ -376,7 +376,12 @@ fn aggregate_transcript_and_evidence_quota_is_typed_and_cleaned() {
 
     let result = execute_request(&root, None, &request).unwrap();
 
-    assert_eq!(result.status, ExchangeStatus::ExecutionError);
+    assert_eq!(
+        result.status,
+        ExchangeStatus::ExecutionError,
+        "error={:?}",
+        result.error
+    );
     assert_eq!(
         result.error.as_ref().unwrap().code,
         "storage_limit_exceeded",

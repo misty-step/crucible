@@ -1386,6 +1386,9 @@ fn parse_i64_query(query: &HashMap<String, String>, key: &str) -> Result<Option<
 fn trendlines(runs: &[run_store::StoredRun]) -> Vec<Trendline> {
     let mut by_benchmark: BTreeMap<String, Vec<TrendPoint>> = BTreeMap::new();
     for run in runs.iter().rev() {
+        if run.point.is_none() {
+            continue;
+        }
         by_benchmark
             .entry(run.benchmark_id.clone())
             .or_default()
@@ -1575,7 +1578,7 @@ fn matrix_response(
                 .or_default()
                 .push(MatrixCell {
                     run_id: run.run_id.clone(),
-                    passed: Some(task.passed),
+                    passed: task.passed,
                     tracked_results: Vec::new(),
                     output_text: None,
                     latency_ms: task.latency_ms,
@@ -2902,12 +2905,14 @@ fn render_index() -> String {
     }
     function runTaskRows(task, compareCols) {
       const taskId = task.task_id;
-      const pass = task.passed ?? (!task.error && !task.scorer_error);
+      const reliability = task.passed == null;
+      const pass = task.passed === true;
       const row = (state.matrix?.rows || []).find(row => row.task_id === taskId);
       const cells = new Map((row?.cells || []).map(cell => [cell.run_id, cell]));
       const expanded = state.expandedRunTaskId === taskId;
       const tracked = (task.tracked_results || []).map(check => `<span class="cru-chip ${check.passed ? 'ok' : 'err'}">${esc(check.id)}</span>`).join('');
-      const main = `<tr class="cru-click" data-run-task-row="${esc(taskId)}"><td class="cru-code">${esc(taskId)}</td><td>${task.class ? `<span class="cru-chip">${esc(task.class)}</span>` : '<span class="cru-subtle">&mdash;</span>'}</td><td>${statusGlyph(pass ? 'ok' : 'err')}${pass ? 'pass' : 'fail'}</span> ${tracked}</td><td>${task.latency_ms == null ? 'n/a' : esc(task.latency_ms + 'ms')}</td><td>${task.total_tokens || task.total_units || 'n/a'}</td>${compareCols.map(col => { const cell = cells.get(col.run_id); return `<td>${cell ? `<span class="cru-chip ${cell.passed ? 'ok' : 'err'}">${cell.passed ? 'pass' : 'fail'}</span>` : '<span class="cru-subtle">n/a</span>'}</td>`; }).join('')}</tr>`;
+      const verdict = reliability ? '<span class="cru-subtle">reliability</span>' : `${statusGlyph(pass ? 'ok' : 'err')}${pass ? 'pass' : 'fail'}</span>`;
+      const main = `<tr class="cru-click" data-run-task-row="${esc(taskId)}"><td class="cru-code">${esc(taskId)}</td><td>${task.class ? `<span class="cru-chip">${esc(task.class)}</span>` : '<span class="cru-subtle">&mdash;</span>'}</td><td>${verdict} ${tracked}</td><td>${task.latency_ms == null ? 'n/a' : esc(task.latency_ms + 'ms')}</td><td>${task.total_tokens || task.total_units || 'n/a'}</td>${compareCols.map(col => { const cell = cells.get(col.run_id); return `<td>${cell && cell.passed != null ? `<span class="cru-chip ${cell.passed ? 'ok' : 'err'}">${cell.passed ? 'pass' : 'fail'}</span>` : '<span class="cru-subtle">n/a</span>'}</td>`; }).join('')}</tr>`;
       if (!expanded) return main;
       const def = (state.specDetail?.prompt_tasks || []).find(candidate => candidate.task_id === taskId);
       const output = task.output_text || task.output || task.evidence_json?.output || '';

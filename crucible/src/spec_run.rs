@@ -17,12 +17,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use crucible_core::{
-    agreement, cohen_kappa, findings_from_artifact, judge_licence_key, probe_drift, schema_valid,
-    shares_model_family, to_key_findings, AgenticJudgeConfig, AgenticJudgeTask, AggregationMethod,
-    CalibrationRecord, CerberusReceiptTask, ConfusionMatrix, CorpusSpec, EvalSpec, ExpectedKey,
-    GraderKind, HarborRunConfig, HarborTaskSpec, IntervalMethod, KeyFinding, ModelProvider,
-    PromptBenchmarkTask, PromptExpectation, PromptModelConfig, ResourceEnvelope, RunnerKind,
-    RunnerSpec, Trace, TraceStep, CALIBRATION_RECORD_SCHEMA, TRACE_SCHEMA,
+    agreement, cohen_kappa, findings_from_artifact, harbor_outcome, judge_licence_key, probe_drift,
+    schema_valid, shares_model_family, to_key_findings, AgenticJudgeConfig, AgenticJudgeTask,
+    AggregationMethod, CalibrationRecord, CerberusReceiptTask, ConfusionMatrix, CorpusSpec,
+    EvalSpec, ExpectedKey, GraderKind, HarborOutcome, HarborRunConfig, HarborTaskSpec,
+    IntervalMethod, KeyFinding, ModelProvider, PromptBenchmarkTask, PromptExpectation,
+    PromptModelConfig, ResourceEnvelope, RunnerKind, RunnerSpec, Trace, TraceStep,
+    CALIBRATION_RECORD_SCHEMA, TRACE_SCHEMA,
 };
 use serde::{Deserialize, Serialize};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -610,8 +611,8 @@ const HARBOR_DEFAULT_JOB_TIMEOUT_MS: u64 = 1_800_000;
 
 #[derive(Debug)]
 struct HarborIdentity {
-    composition: String,
-    reasoning_effort: String,
+    composition: Option<String>,
+    reasoning_effort: Option<String>,
     network_authority: String,
     agent_kwargs_digest: String,
     agent_allowed_hosts_digest: String,
@@ -631,20 +632,23 @@ fn harbor_identity(config: &HarborRunConfig) -> anyhow::Result<HarborIdentity> {
             .map(serde_json::Value::String)
             .collect(),
     );
+    let composition = config.agent_kwargs.get("composition").cloned();
+    let reasoning_effort = match composition.as_deref() {
+        Some("native_default") | None => None,
+        Some(_) => Some(
+            config
+                .agent_kwargs
+                .get("reasoning_effort")
+                .or_else(|| config.agent_kwargs.get("thinking"))
+                .cloned()
+                .context("controlled Harbor agent kwargs must declare reasoning effort")?,
+        ),
+    };
     Ok(HarborIdentity {
-        composition: config
-            .agent_kwargs
-            .get("composition")
-            .cloned()
-            .unwrap_or_else(|| "unspecified".to_string()),
-        reasoning_effort: config
-            .agent_kwargs
-            .get("reasoning_effort")
-            .or_else(|| config.agent_kwargs.get("thinking"))
-            .cloned()
-            .unwrap_or_else(|| "unspecified".to_string()),
+        composition,
+        reasoning_effort,
         network_authority: if config.agent_allowed_hosts.is_empty() {
-            "none".to_string()
+            "task_manifest".to_string()
         } else {
             "agent_allowlist".to_string()
         },
@@ -703,8 +707,16 @@ fn run_harbor_task(
         )?);
     }
 
-    let passed = task_results.iter().filter(|result| result.passed).count() as u64;
-    let score = wilson_score("harbor_reward_pass_rate", passed, tasks.len() as u64);
+    let scored = task_results
+        .iter()
+        .filter(|result| result.passed.is_some())
+        .count() as u64;
+    let passed = task_results
+        .iter()
+        .filter(|result| result.passed == Some(true))
+        .count() as u64;
+    let reliability_failures = tasks.len() as u64 - scored;
+    let score = wilson_score("harbor_reward_pass_rate", passed, scored);
     let evidence_path = out.join("harbor-run.json");
     write_json(
         &evidence_path,
@@ -716,19 +728,20 @@ fn run_harbor_task(
             agent: config.agent.clone(),
             agent_import_path: config.agent_import_path.clone(),
             model: config.model.clone(),
-            harbor_version,
-            composition: identity.composition,
-            reasoning_effort: identity.reasoning_effort,
-            network_authority: identity.network_authority,
-            agent_kwargs_digest: identity.agent_kwargs_digest,
-            agent_allowed_hosts_digest: identity.agent_allowed_hosts_digest,
+            harbor_version: &harbor_version,
+            composition: identity.composition.as_deref(),
+            reasoning_effort: identity.reasoning_effort.as_deref(),
+            network_authority: &identity.network_authority,
+            agent_kwargs_digest: &identity.agent_kwargs_digest,
+            agent_allowed_hosts_digest: &identity.agent_allowed_hosts_digest,
             resource_envelope: config.resource_envelope,
             score: &score,
             totals: PromptTotals {
-                tasks: tasks.len() as u64,
+                tasks: scored,
                 passed,
-                failed: tasks.len() as u64 - passed,
+                failed: scored - passed,
             },
+            reliability_failures,
             tasks: &task_results,
         },
     )?;
@@ -742,8 +755,8 @@ fn run_harbor_task(
         notes: vec![
             "Executed from a Crucible-authored harbor_task runner, shelling out to the `harbor` CLI per task (backlog/Powder crucible-034).".to_string(),
             format!(
-                "Ran {} Harbor task(s) under agent {:?} and graded on Harbor's own verifier reward (>= 1.0 counted as pass).",
-                tasks.len(), config.agent
+                "Ran {} Harbor task(s) under agent {:?}: {} verifier-scored and {} reliability failures excluded from quality.",
+                tasks.len(), config.agent, scored, reliability_failures
             ),
         ],
     })
@@ -1112,10 +1125,25 @@ fn run_one_harbor_task(
     ensure_harbor_trial_evidence_readable(&trial_dir)?;
     let result_json = trial_result.result_json;
 
-    let outcome = derive_harbor_outcome(&result_json, &task.task_id)?;
-    let reward = outcome.reward;
-    let reward_breakdown = outcome.reward_breakdown;
-    let passed = outcome.passed;
+    let (passed, reward, reward_breakdown, reliability_failure) = match harbor_outcome(&result_json)
+    {
+        HarborOutcome::Quality(reward) => (
+            Some(reward.value >= 1.0),
+            Some(reward.value),
+            reward.breakdown,
+            None,
+        ),
+        HarborOutcome::Reliability(failure) => (
+            None,
+            None,
+            serde_json::Value::Null,
+            Some(serde_json::json!({
+                "code": failure.code,
+                "retryable": failure.retryable,
+                "detail": failure.detail,
+            })),
+        ),
+    };
 
     let harbor_task_ref = result_json
         .get("task_name")
@@ -1148,74 +1176,11 @@ fn run_one_harbor_task(
         passed,
         reward,
         reward_breakdown,
+        reliability_failure,
         latency_ms,
         verifier_summary,
         artifacts,
         evidence_json: result_json,
-    })
-}
-
-#[derive(Debug)]
-struct HarborOutcome {
-    passed: bool,
-    reward: f64,
-    reward_breakdown: serde_json::Value,
-}
-
-/// Derive pass/fail and the primary reward from one Harbor trial `result.json`
-/// (pure function over already-parsed JSON, so this is testable without
-/// spawning `harbor` or Docker). A non-null `exception_info` is a completed
-/// failed attempt: it contributes zero reward instead of disappearing from
-/// the metric. The full typed exception remains in `evidence_json`.
-/// primary reward is `verifier_result.rewards["reward"]` — Harbor's own
-/// convention, also the shape this runner's fixtures declare — falling back
-/// to the sole entry when a task names its reward differently but declares
-/// only one; a task with several differently-named rewards and no `"reward"`
-/// key is refused rather than silently guessing which one is primary.
-/// `passed` requires the primary reward to be `>= 1.0` (full credit) — partial
-/// reward is recorded on the row but does not count toward the Wilson
-/// proportion score `preflight_spec` requires for this runner.
-fn derive_harbor_outcome(
-    result_json: &serde_json::Value,
-    task_id: &str,
-) -> anyhow::Result<HarborOutcome> {
-    if result_json
-        .get("exception_info")
-        .is_some_and(|value| !value.is_null())
-    {
-        return Ok(HarborOutcome {
-            passed: false,
-            reward: 0.0,
-            reward_breakdown: serde_json::json!({ "exception": 0.0 }),
-        });
-    }
-    let rewards = result_json
-        .get("verifier_result")
-        .and_then(|v| v.get("rewards"))
-        .and_then(serde_json::Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let reward_breakdown = serde_json::Value::Object(rewards.clone());
-    let reward = match rewards.get("reward").and_then(serde_json::Value::as_f64) {
-        Some(reward) => reward,
-        None if rewards.len() == 1 => rewards
-            .values()
-            .next()
-            .and_then(serde_json::Value::as_f64)
-            .with_context(|| {
-                format!(
-                    "task {task_id:?}: harbor verifier_result.rewards' sole entry is not numeric: {rewards:?}"
-                )
-            })?,
-        None => anyhow::bail!(
-            "task {task_id:?}: harbor verifier_result.rewards names no \"reward\" key and has {} entries, so the primary reward is ambiguous: {rewards:?}",
-            rewards.len()
-        ),
-    };
-    Ok(HarborOutcome {
-        passed: reward >= 1.0,
-        reward,
-        reward_breakdown,
     })
 }
 
@@ -1305,20 +1270,21 @@ struct HarborRunEvidence<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
     /// Exact version output observed during the preflight probe.
-    harbor_version: String,
+    harbor_version: &'a str,
     /// Agent composition and reasoning request as forwarded by agent kwargs.
-    composition: String,
-    reasoning_effort: String,
+    composition: Option<&'a str>,
+    reasoning_effort: Option<&'a str>,
     /// Network authority is the agent host policy this runner supplied.
-    network_authority: String,
-    agent_kwargs_digest: String,
-    agent_allowed_hosts_digest: String,
+    network_authority: &'a str,
+    agent_kwargs_digest: &'a str,
+    agent_allowed_hosts_digest: &'a str,
     /// The sandbox's declared [`crucible_core::ResourceEnvelope`] (backlog
     /// 974), when the corpus author configured one.
     #[serde(skip_serializing_if = "Option::is_none")]
     resource_envelope: Option<ResourceEnvelope>,
     score: &'a Score,
     totals: PromptTotals,
+    reliability_failures: u64,
     tasks: &'a [HarborTaskResult],
 }
 
@@ -1328,9 +1294,11 @@ struct HarborTaskResult {
     task_dir: String,
     agent: String,
     harbor_task_ref: String,
-    passed: bool,
-    reward: f64,
+    passed: Option<bool>,
+    reward: Option<f64>,
     reward_breakdown: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reliability_failure: Option<serde_json::Value>,
     latency_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     verifier_summary: Option<String>,
@@ -3995,80 +3963,6 @@ mod tests {
     }
 
     #[test]
-    fn derive_harbor_outcome_reads_full_reward_as_passed() {
-        let result_json = serde_json::json!({
-            "exception_info": null,
-            "verifier_result": { "rewards": { "reward": 1.0 } }
-        });
-        let outcome = derive_harbor_outcome(&result_json, "crucible-smoke").unwrap();
-        assert!(outcome.passed);
-        assert_eq!(outcome.reward, 1.0);
-        assert_eq!(outcome.reward_breakdown, serde_json::json!({"reward": 1.0}));
-    }
-
-    #[test]
-    fn derive_harbor_outcome_partial_reward_is_not_a_pass() {
-        let result_json = serde_json::json!({
-            "exception_info": null,
-            "verifier_result": { "rewards": { "reward": 0.5 } }
-        });
-        let outcome = derive_harbor_outcome(&result_json, "partial-task").unwrap();
-        assert!(!outcome.passed);
-        assert_eq!(outcome.reward, 0.5);
-    }
-
-    #[test]
-    fn derive_harbor_outcome_counts_exception_as_a_failed_task() {
-        let result_json = serde_json::json!({
-            "exception_info": {"exception_type": "AgentTimeoutError", "exception_message": "agent timed out"},
-            "verifier_result": { "rewards": { "reward": 1.0 } }
-        });
-        let outcome = derive_harbor_outcome(&result_json, "timed-out-task").unwrap();
-        assert!(!outcome.passed);
-        assert_eq!(outcome.reward, 0.0);
-        assert_eq!(
-            outcome.reward_breakdown,
-            serde_json::json!({"exception": 0.0})
-        );
-    }
-
-    #[test]
-    fn derive_harbor_outcome_falls_back_to_sole_reward_when_unnamed_reward() {
-        // Real fixture shape names the key "reward", but a task that names
-        // its single reward differently should still resolve unambiguously.
-        let result_json = serde_json::json!({
-            "exception_info": null,
-            "verifier_result": { "rewards": { "custom_score": 1.0 } }
-        });
-        let outcome = derive_harbor_outcome(&result_json, "custom-task").unwrap();
-        assert!(outcome.passed);
-        assert_eq!(outcome.reward, 1.0);
-    }
-
-    #[test]
-    fn derive_harbor_outcome_refuses_ambiguous_multi_reward_without_primary_key() {
-        let result_json = serde_json::json!({
-            "exception_info": null,
-            "verifier_result": { "rewards": { "speed": 0.9, "correctness": 1.0 } }
-        });
-        let err = derive_harbor_outcome(&result_json, "multi-reward-task").unwrap_err();
-        assert!(
-            err.to_string().contains("multi-reward-task"),
-            "error should name the task: {err}"
-        );
-    }
-
-    #[test]
-    fn derive_harbor_outcome_refuses_when_rewards_map_is_empty() {
-        let result_json = serde_json::json!({
-            "exception_info": null,
-            "verifier_result": { "rewards": {} }
-        });
-        let err = derive_harbor_outcome(&result_json, "empty-rewards-task").unwrap_err();
-        assert!(err.to_string().contains("empty-rewards-task"));
-    }
-
-    #[test]
     fn harbor_mount_preflight_accepts_task_and_output_paths_under_home() {
         let home = std::env::var("HOME").expect("HOME must be set to run this test");
         let under_home = Path::new(&home).join("crucible-harbor-test-marker-that-need-not-exist");
@@ -4315,16 +4209,16 @@ mod tests {
             model: Some("openrouter/openai/example".to_string()),
             job_timeout_ms: None,
             resource_envelope: None,
-            agent_kwargs: BTreeMap::from([(
-                "composition".to_string(),
-                "controlled_raw".to_string(),
-            )]),
+            agent_kwargs: BTreeMap::from([
+                ("composition".to_string(), "controlled_raw".to_string()),
+                ("thinking".to_string(), "high".to_string()),
+            ]),
             agent_allowed_hosts: vec!["mint.tail5f5eb4.ts.net".to_string()],
         };
         let mut changed = base.clone();
         changed
             .agent_kwargs
-            .insert("thinking".to_string(), "high".to_string());
+            .insert("thinking".to_string(), "low".to_string());
 
         let first = super::harbor_identity(&base).expect("base identity");
         let second = super::harbor_identity(&changed).expect("changed identity");
@@ -4340,7 +4234,10 @@ mod tests {
             model: None,
             job_timeout_ms: None,
             resource_envelope: None,
-            agent_kwargs: BTreeMap::new(),
+            agent_kwargs: BTreeMap::from([(
+                "composition".to_string(),
+                "native_default".to_string(),
+            )]),
             agent_allowed_hosts: vec!["mint.tail5f5eb4.ts.net".to_string()],
         };
         let mut changed = base.clone();

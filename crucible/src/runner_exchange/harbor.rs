@@ -2,12 +2,19 @@ use super::*;
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HarborIngestOptions {
     pub root: PathBuf,
+    pub cell_id: Option<String>,
+    pub cell_run_id: Option<String>,
+    pub task_set_digest: Option<String>,
+    pub task_set_size: Option<u64>,
+    pub retry_policy_digest: Option<String>,
+    pub agent_kwargs_base_digest: Option<String>,
     pub campaign_id: Option<String>,
     pub stage_manifest_digest: Option<String>,
     pub trial_id: Option<String>,
     pub crucible_run_id: Option<String>,
     pub source_cluster: Option<String>,
     pub task_digest: Option<String>,
+    pub comparison_task_digest: Option<String>,
     pub row_id: Option<String>,
     pub cohort_id: Option<String>,
     pub baseline_id: Option<String>,
@@ -63,9 +70,6 @@ impl HarborTrialInput {
     }
     fn get(&self, key: &str) -> Option<&Value> {
         self.value.get(key)
-    }
-    fn pointer(&self, path: &str) -> Option<&Value> {
-        self.value.pointer(path)
     }
     fn as_object(&self) -> Option<&serde_json::Map<String, Value>> {
         self.value.as_object()
@@ -128,6 +132,15 @@ pub(crate) fn prepare_harbor_ingest(
     let payload = result.adapter_payload.as_object();
     let normalized_failure = normalized_failure_fields(payload)?;
     let request_payload = request.adapter_payload.as_object();
+    let failure_detail_ref = reconcile_identity(
+        "failure_detail_ref",
+        [
+            checked_payload_string(request_payload, "failure_detail_ref")?,
+            checked_payload_string(payload, "failure_detail_ref")?,
+        ],
+    )?
+    .map(|value| verified_content_ref(&options.root, "failure_detail_ref", value))
+    .transpose()?;
     let trial_id = identity
         .resolve(
             "trial_id",
@@ -227,6 +240,71 @@ pub(crate) fn prepare_harbor_ingest(
             ],
         )?
         .context("Harbor ingest requires task_digest")?;
+    let comparison_task_digest = identity
+        .resolve(
+            "comparison_task_digest",
+            [
+                options.comparison_task_digest.clone(),
+                checked_payload_string(request_payload, "comparison_task_digest")?,
+                checked_payload_string(payload, "comparison_task_digest")?,
+                checked_trial_string(&trial, "comparison_task_digest")?,
+            ],
+        )?
+        .context("Harbor ingest requires comparison_task_digest")?;
+    let cell_id = identity
+        .resolve(
+            "cell_id",
+            [
+                options.cell_id.clone(),
+                checked_payload_string(request_payload, "cell_id")?,
+                checked_payload_string(payload, "cell_id")?,
+                checked_trial_string(&trial, "cell_id")?,
+            ],
+        )?
+        .context("Harbor ingest requires cell_id")?;
+    let cell_run_id = identity
+        .resolve(
+            "cell_run_id",
+            [
+                options.cell_run_id.clone(),
+                checked_payload_string(request_payload, "cell_run_id")?,
+                checked_payload_string(payload, "cell_run_id")?,
+                checked_trial_string(&trial, "cell_run_id")?,
+            ],
+        )?
+        .context("Harbor ingest requires cell_run_id")?;
+    let task_set_digest = identity
+        .resolve(
+            "task_set_digest",
+            [
+                options.task_set_digest.clone(),
+                checked_payload_string(request_payload, "task_set_digest")?,
+                checked_payload_string(payload, "task_set_digest")?,
+                checked_trial_string(&trial, "task_set_digest")?,
+            ],
+        )?
+        .context("Harbor ingest requires task_set_digest")?;
+    let task_set_size = reconcile_u64(
+        "task_set_size",
+        [
+            options.task_set_size,
+            checked_payload_u64(request_payload, "task_set_size")?,
+            checked_payload_u64(payload, "task_set_size")?,
+            checked_trial_u64(&trial, "task_set_size")?,
+        ],
+    )?
+    .context("Harbor ingest requires task_set_size")?;
+    let retry_policy_digest = identity
+        .resolve(
+            "retry_policy_digest",
+            [
+                options.retry_policy_digest.clone(),
+                checked_payload_string(request_payload, "retry_policy_digest")?,
+                checked_payload_string(payload, "retry_policy_digest")?,
+                checked_trial_string(&trial, "retry_policy_digest")?,
+            ],
+        )?
+        .context("Harbor ingest requires retry_policy_digest")?;
     let candidate = &request.candidate;
     let model_requested = candidate
         .model
@@ -296,6 +374,25 @@ pub(crate) fn prepare_harbor_ingest(
     }
     let agent_allowed_hosts_digest =
         declared_agent_allowed_hosts_digest.unwrap_or(computed_agent_allowed_hosts_digest);
+    let declared_agent_kwargs_base_digest = identity.resolve(
+        "agent_kwargs_base_digest",
+        [
+            options.agent_kwargs_base_digest.clone(),
+            checked_payload_string(request_payload, "agent_kwargs_base_digest")?,
+            checked_payload_string(payload, "agent_kwargs_base_digest")?,
+            checked_trial_string(&trial, "agent_kwargs_base_digest")?,
+        ],
+    )?;
+    let computed_agent_kwargs_base_digest =
+        canonical_agent_kwargs_base_digest(agent_kwargs_value.as_ref())?;
+    if declared_agent_kwargs_base_digest
+        .as_deref()
+        .is_some_and(|digest| digest != computed_agent_kwargs_base_digest)
+    {
+        bail!("Harbor agent_kwargs_base_digest does not match canonical request identity");
+    }
+    let agent_kwargs_base_digest =
+        declared_agent_kwargs_base_digest.unwrap_or(computed_agent_kwargs_base_digest);
     let provider_route_resolved = identity.resolve(
         "provider_route_resolved",
         [
@@ -449,11 +546,11 @@ pub(crate) fn prepare_harbor_ingest(
         trial.fields.path_escape == Some(true) || trial.fields.network_attempt == Some(true);
     let trial_failure = normalized_failure_fields(trial.as_object())?;
     let harbor_exception = trial.fields.exception_info.is_some();
-    let reward = trial
-        .pointer("/verifier_result/rewards/reward")
-        .and_then(Value::as_f64);
-    let reward_valid =
-        reward.is_some_and(|value| value.is_finite() && (0.0..=1.0).contains(&value));
+    let harbor_outcome = harbor_outcome(trial.as_value());
+    let (reward, harbor_reliability) = match &harbor_outcome {
+        HarborOutcome::Quality(reward) => (Some(reward.value), None),
+        HarborOutcome::Reliability(failure) => (None, Some(failure)),
+    };
     let derived_reliability = if fallback {
         Some(("fallback", "fallback_detected"))
     } else if turns.is_some_and(|count| count > 12) {
@@ -461,11 +558,19 @@ pub(crate) fn prepare_harbor_ingest(
     } else if scope_violation {
         Some(("scope", "confinement_violation"))
     } else if harbor_exception {
-        Some(("provider", "harbor_exception"))
+        let failure = harbor_reliability.context("Harbor exception lacks reliability detail")?;
+        let class = if failure.code.contains("timeout") {
+            "timeout"
+        } else {
+            "provider"
+        };
+        Some((class, failure.code))
     } else if trial_failure.is_some() {
         None
-    } else if result.status == ExchangeStatus::Success && !reward_valid {
-        Some(("provider", "reward_invalid"))
+    } else if result.status == ExchangeStatus::Success && harbor_reliability.is_some() {
+        let failure =
+            harbor_reliability.context("Harbor reward failure lacks reliability detail")?;
+        Some(("verifier", failure.code))
     } else if result.status == ExchangeStatus::Success && response_identity_verified != Some(true) {
         Some(("receipt", "response_identity_unverified"))
     } else if let Some(error) = result.error.as_ref() {
@@ -504,10 +609,7 @@ pub(crate) fn prepare_harbor_ingest(
         "quality_failure"
     };
     if trial_status != "reliability_failure" {
-        if harbor_exception || !reward_valid {
-            bail!("success or quality failure requires a clean numeric Harbor reward");
-        }
-        let reward = reward.context("Harbor quality outcome requires numeric reward")?;
+        let reward = reward.context("Harbor quality outcome requires a bounded numeric reward")?;
         let grader = grader
             .as_ref()
             .context("success or quality failure requires a grader receipt")?;
@@ -608,20 +710,17 @@ pub(crate) fn prepare_harbor_ingest(
             checked_trial_string(&trial, "system_identity")?,
         ],
     )?;
-    let system_prompt_digest = identity.resolve(
-        "system_prompt_digest",
-        [
-            checked_payload_string(request_payload, "system_prompt_digest")?,
-            checked_payload_string(payload, "system_prompt_digest")?,
-            checked_trial_string(&trial, "system_prompt_digest")?,
-        ],
-    )?;
     if let Some(transcript_ref) = transcript_ref.as_deref() {
         validate_content_ref("transcript_ref", transcript_ref)?;
     }
+    let in_count = result.usage.as_ref().and_then(|usage| usage.input_tokens);
+    let cache_count = result.usage.as_ref().and_then(|usage| usage.cache_tokens);
+    let out_count = result.usage.as_ref().and_then(|usage| usage.output_tokens);
     let receipt_base = CanonicalTaskReceipt {
         schema_version: CENSUS_TRIAL_RECEIPT_SCHEMA.to_string(),
         crucible_run_id,
+        cell_id,
+        cell_run_id,
         cell_kind,
         campaign_id,
         stage_manifest_digest,
@@ -629,6 +728,11 @@ pub(crate) fn prepare_harbor_ingest(
         source_cluster,
         task_id,
         task_digest,
+        comparison_task_digest,
+        task_set_digest,
+        task_set_size,
+        retry_policy_digest,
+        agent_kwargs_base_digest,
         row_id,
         cohort_id,
         baseline_id,
@@ -653,7 +757,6 @@ pub(crate) fn prepare_harbor_ingest(
         composition_digest,
         adapter_digest: request.adapter.digest.clone(),
         system_identity,
-        system_prompt_digest,
         context_digest,
         skill_digest,
         mcp_digest,
@@ -666,13 +769,15 @@ pub(crate) fn prepare_harbor_ingest(
         failure_class,
         failure_stage,
         failure_code,
-        failure_detail_ref: (trial_status == "reliability_failure").then(|| trial_ref.clone()),
+        failure_detail_ref: (trial_status == "reliability_failure")
+            .then_some(failure_detail_ref)
+            .flatten(),
         hard_pass: grader_hard_pass,
         task_points,
-        input_tokens: result.usage.as_ref().and_then(|u| u.input_tokens),
-        cache_read_tokens: result.usage.as_ref().and_then(|u| u.cache_tokens),
+        input_tokens: in_count,
+        cache_read_tokens: cache_count,
         cache_write_tokens: None,
-        output_tokens: result.usage.as_ref().and_then(|u| u.output_tokens),
+        output_tokens: out_count,
         reasoning_tokens: None,
         provider_worker_cost_usd: result.usage.as_ref().and_then(|u| u.cost_usd),
         catalog_worker_cost_usd: None,
@@ -745,6 +850,7 @@ pub(crate) fn ingest_harbor_files(
         prepare_harbor_ingest(request_path, result_path, trial_path, grader_path, options)?;
     let persisted = crate::run_store::persist_harbor_trial(
         db_path,
+        &options.root,
         &request,
         &result,
         &prepared.receipt,
@@ -752,6 +858,7 @@ pub(crate) fn ingest_harbor_files(
     )?;
     serde_json::to_value(persisted).context("serializing Harbor ingest receipt")
 }
+
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     serde_json::from_slice(&bytes).with_context(|| format!("parsing JSON {}", path.display()))
@@ -787,6 +894,68 @@ fn checked_trial_string(trial: &HarborTrialInput, key: &str) -> Result<Option<St
         bail!("Harbor trial identity field {key} must not be blank");
     }
     Ok(Some(value.to_string()))
+}
+
+fn checked_payload_u64(
+    payload: Option<&serde_json::Map<String, Value>>,
+    key: &str,
+) -> Result<Option<u64>> {
+    let Some(payload) = payload else {
+        return Ok(None);
+    };
+    let Some(value) = payload.get(key) else {
+        return Ok(None);
+    };
+    value
+        .as_u64()
+        .map(Some)
+        .with_context(|| format!("Harbor identity field {key} must be an unsigned integer"))
+}
+
+fn checked_trial_u64(trial: &HarborTrialInput, key: &str) -> Result<Option<u64>> {
+    trial
+        .get(key)
+        .map(|value| {
+            value.as_u64().with_context(|| {
+                format!("Harbor trial identity field {key} must be an unsigned integer")
+            })
+        })
+        .transpose()
+}
+
+fn reconcile_u64(
+    field: &str,
+    values: impl IntoIterator<Item = Option<u64>>,
+) -> Result<Option<u64>> {
+    let mut resolved = None;
+    for value in values.into_iter().flatten() {
+        if let Some(previous) = resolved {
+            if previous != value {
+                bail!("Harbor identity field {field} is contradictory");
+            }
+        } else {
+            resolved = Some(value);
+        }
+    }
+    Ok(resolved)
+}
+
+pub(crate) fn canonical_task_set_digest(pairs: &[(String, String)]) -> Result<String> {
+    let mut sorted = pairs.to_vec();
+    sorted.sort();
+    let value = sorted
+        .into_iter()
+        .map(|(task_id, comparison_task_digest)| {
+            vec![
+                Value::String(task_id),
+                Value::String(comparison_task_digest),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let bytes = serde_json::to_vec(&value).context("serializing canonical census task set")?;
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    Ok(format!("sha256:{:x}", hasher.finalize()))
 }
 
 pub(super) fn reconcile_identity(
@@ -843,6 +1012,33 @@ pub(crate) fn canonical_agent_kwargs_digest(value: Option<&Value>) -> Result<Str
     hasher.update(bytes);
     Ok(format!("sha256:{:x}", hasher.finalize()))
 }
+pub(crate) fn canonical_agent_kwargs_base_digest(value: Option<&Value>) -> Result<String> {
+    let mut kwargs = BTreeMap::new();
+    if let Some(value) = value {
+        let object = value
+            .as_object()
+            .context("Harbor agent_kwargs identity must be an object")?;
+        for (key, value) in object {
+            if matches!(
+                key.as_str(),
+                "composition" | "thinking" | "reasoning_effort"
+            ) {
+                continue;
+            }
+            let value = value
+                .as_str()
+                .context("Harbor agent_kwargs identity values must be strings")?;
+            if kwargs.insert(key.clone(), value.to_string()).is_some() {
+                bail!("duplicate Harbor agent kwarg key {:?}", key);
+            }
+        }
+    }
+    let bytes =
+        serde_json::to_vec(&kwargs).context("serializing canonical Harbor base agent_kwargs")?;
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    Ok(format!("sha256:{:x}", hasher.finalize()))
+}
 
 pub(crate) fn canonical_agent_allowed_hosts_digest(value: Option<&Value>) -> Result<String> {
     let hosts = value
@@ -887,4 +1083,15 @@ pub(super) fn content_ref(root: &Path, path: &Path) -> Result<String> {
     hasher.update(bytes);
     let relative = relative.to_string_lossy().replace('\\', "/");
     Ok(format!("sha256:{:x}@{relative}", hasher.finalize()))
+}
+fn verified_content_ref(root: &Path, field: &str, value: String) -> Result<String> {
+    validate_content_ref(field, &value)?;
+    let (_, relative) = value
+        .split_once('@')
+        .context("content reference is missing its relative path")?;
+    let actual = content_ref(root, &root.join(relative))?;
+    if actual != value {
+        bail!("Harbor {field} does not match the referenced file digest");
+    }
+    Ok(value)
 }

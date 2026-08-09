@@ -6,14 +6,13 @@ pub(super) fn build_command(
     workspace: &Path,
     executable_root: &Path,
 ) -> Result<Command> {
-    let sandbox = sandbox_executable()
-        .context("the local process driver has no enforcing sandbox backend")?;
-    let profile = sandbox_profile(workspace, executable_root, request.authority.network);
-    let mut command = Command::new(sandbox);
-    command
-        .args(["-p", profile.as_str(), "--"])
-        .arg(executable)
-        .args(args);
+    let mut command = sandbox_command(
+        request.authority.network,
+        executable,
+        args,
+        workspace,
+        executable_root,
+    )?;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -51,12 +50,88 @@ pub(super) fn build_command(
     Ok(command)
 }
 #[cfg(target_os = "macos")]
+fn sandbox_command(
+    network: NetworkAuthority,
+    executable: &Path,
+    args: &[String],
+    workspace: &Path,
+    executable_root: &Path,
+) -> Result<Command> {
+    let sandbox = sandbox_executable()
+        .context("the local process driver has no enforcing sandbox backend")?;
+    let mut command = Command::new(sandbox);
+    command
+        .args([
+            "-p",
+            sandbox_profile(workspace, executable_root, network).as_str(),
+            "--",
+        ])
+        .arg(executable)
+        .args(args);
+    Ok(command)
+}
+
+#[cfg(target_os = "linux")]
+fn sandbox_command(
+    network: NetworkAuthority,
+    executable: &Path,
+    args: &[String],
+    workspace: &Path,
+    executable_root: &Path,
+) -> Result<Command> {
+    if network != NetworkAuthority::Deny {
+        bail!("the Linux process driver supports only denied network authority");
+    }
+    let sandbox = sandbox_executable()
+        .context("the local process driver has no enforcing sandbox backend")?;
+    let mut command = Command::new(sandbox);
+    command.args(["--die-with-parent", "--unshare-all"]);
+    for runtime_root in ["/usr", "/bin", "/sbin", "/lib", "/lib64"] {
+        if Path::new(runtime_root).exists() {
+            command.args(["--ro-bind", runtime_root, runtime_root]);
+        }
+    }
+    command
+        .arg("--ro-bind")
+        .arg(executable_root)
+        .arg(executable_root);
+    command
+        .args(["--proc", "/proc", "--dev", "/dev", "--bind"])
+        .arg(workspace)
+        .arg(workspace)
+        .arg("--chdir")
+        .arg(workspace)
+        .arg("--")
+        .arg(executable)
+        .args(args);
+    Ok(command)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn sandbox_command(
+    _network: NetworkAuthority,
+    _executable: &Path,
+    _args: &[String],
+    _workspace: &Path,
+    _executable_root: &Path,
+) -> Result<Command> {
+    bail!("the local process driver has no enforcing sandbox backend")
+}
+
+#[cfg(target_os = "macos")]
 fn sandbox_executable() -> Option<&'static Path> {
     let path = Path::new("/usr/bin/sandbox-exec");
     path.is_file().then_some(path)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn sandbox_executable() -> Option<&'static Path> {
+    [Path::new("/usr/bin/bwrap"), Path::new("/bin/bwrap")]
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn sandbox_executable() -> Option<&'static Path> {
     None
 }
@@ -64,6 +139,7 @@ fn sandbox_executable() -> Option<&'static Path> {
 pub(super) fn sandbox_available() -> bool {
     sandbox_executable().is_some()
 }
+#[cfg(any(target_os = "macos", test))]
 pub(super) fn sandbox_profile(
     workspace: &Path,
     executable_root: &Path,
@@ -92,6 +168,7 @@ pub(super) fn sandbox_profile(
     profile
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(super) fn sandbox_path(path: &Path) -> String {
     path.to_string_lossy()
         .replace('\\', "\\\\")

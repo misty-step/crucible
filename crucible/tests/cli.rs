@@ -1086,10 +1086,7 @@ fn run_persists_to_sqlite_and_cli_queries_the_ledger() {
     );
     let compare: serde_json::Value =
         serde_json::from_slice(&compare.stdout).expect("runs compare emits JSON");
-    assert_eq!(
-        compare["comparison_kind"],
-        "latest_unpaired_descriptive_delta"
-    );
+    assert_eq!(compare["comparison_kind"], "key_recall_descriptive_delta");
     assert_eq!(compare["delta_point"], 0.0);
     let findings: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&findings_out).expect("read findings"))
@@ -1101,7 +1098,7 @@ fn run_persists_to_sqlite_and_cli_queries_the_ledger() {
             .expect("findings is an array")
             .len(),
         0,
-        "unpaired descriptive deltas must not mint finding records"
+        "key-recall descriptive deltas must not mint finding records"
     );
 }
 
@@ -1592,13 +1589,10 @@ fn runs_list_filters_by_config_model_and_date() {
     );
     let compare: serde_json::Value =
         serde_json::from_slice(&compare.stdout).expect("runs compare emits JSON");
-    // key-recall has no indexed prompt task rows, so this stays the unpaired
-    // fallback; --alpha is exercised (accepted, parsed, threaded through) even
-    // though it has no paired outcome to gate here.
-    assert_eq!(
-        compare["comparison_kind"],
-        "latest_unpaired_descriptive_delta"
-    );
+    // Key-recall has no indexed prompt task rows, so the comparison remains
+    // descriptive. --alpha is accepted and parsed but has no paired outcome
+    // to gate here.
+    assert_eq!(compare["comparison_kind"], "key_recall_descriptive_delta");
     assert!(compare["paired"].is_null());
 }
 

@@ -1,5 +1,5 @@
 {
-  "schema_version": "harness_census.harbor_trial.v1",
+  "schema_version": "harness_census.trial_receipt.v1",
   "campaign_id": "harness-census-v0",
   "trial_id": "census-trial-fallback",
   "crucible_run_id": "census-run-fallback",

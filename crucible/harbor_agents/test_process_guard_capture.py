@@ -24,7 +24,7 @@ class ProcessGuardCaptureTests(unittest.TestCase):
             child_code = f"import time; time.sleep(2); open({str(marker)!r}, 'w').write('survived')"
             producer = (
                 "import subprocess, sys, time; "
-                f"subprocess.Popen([{sys.executable!r}, '-c', {child_code!r}]); "
+                f"subprocess.Popen([{sys.executable!r}, '-c', {child_code!r}], start_new_session=True); "
                 f"sys.stdout.write('o' * {limit // 2}); sys.stderr.write('e' * {limit}); "
                 "sys.stdout.flush(); sys.stderr.flush(); time.sleep(2)"
             )
