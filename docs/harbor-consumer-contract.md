@@ -69,11 +69,12 @@ to the whole subprocess. Each task gets a cleared, disjoint job directory;
 Harbor and Docker own container teardown and the in-container sandbox. The
 mechanical directory guarantees and their limits are in [docs/AGENTS.md](AGENTS.md).
 
-Host preflight and missing or ambiguous trial receipts refuse the run because no
-task outcome exists. A trial with `exception_info` is a reliability failure, not a
-quality result: Crucible stores no reward, excludes the task from the quality
-denominator, and retains the typed exception in task-level evidence. Any selected
-reliability failure makes the aggregate capability point estimate unresolved.
+Host preflight failures refuse the run because Harbor cannot execute. Missing,
+ambiguous, or malformed trial receipts become typed reliability outcomes for the
+affected task, not run refusals. Crucible stores no reward, excludes the task
+from the quality denominator, and retains the typed exception in task-level
+evidence. Any selected reliability failure makes the aggregate capability point
+estimate unresolved.
 
 The `HarborRunConfig` applies `agent`, optional `agent_import_path`, `model`,
 `job_timeout_ms`, validated `agent_kwargs`, and sorted `agent_allowed_hosts`.

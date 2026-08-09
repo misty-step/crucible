@@ -31,7 +31,10 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 use crate::eval_run::{write_json, EvalReport, PassAtKScore, RunReport, Score, RUN_REPORT_SCHEMA};
 use crate::run_store::stable_hash_bytes;
-use crate::runner_exchange::{canonical_agent_allowed_hosts_digest, canonical_agent_kwargs_digest};
+use crate::runner_exchange::{
+    canonical_agent_allowed_hosts_digest, canonical_agent_kwargs_digest,
+    validate_sorted_unique_harbor_hosts,
+};
 use crate::wilson_score;
 mod harbor_runner;
 #[cfg(test)]

@@ -130,7 +130,7 @@ mod tests;
 pub(crate) use cli::execute_stdio_with;
 pub(crate) use harbor::{
     canonical_agent_allowed_hosts_digest, canonical_agent_kwargs_digest, canonical_task_set_digest,
-    ingest_harbor_files, HarborIngestOptions,
+    ingest_harbor_files, validate_sorted_unique_harbor_hosts, HarborIngestOptions,
 };
 pub(crate) use receipt::CanonicalTaskReceipt;
 use receipt::{

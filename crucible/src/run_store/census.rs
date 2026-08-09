@@ -1,4 +1,5 @@
 use super::*;
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PersistedHarborTrial {

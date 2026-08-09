@@ -309,9 +309,10 @@ pub(super) fn validate_harbor_agent_kwargs(
 }
 
 fn validate_harbor_allowed_hosts(hosts: &[String]) -> anyhow::Result<()> {
-    if hosts.windows(2).any(|pair| pair[0] >= pair[1]) {
-        anyhow::bail!("Harbor agent allowed hosts must be sorted and unique");
-    }
+    validate_sorted_unique_harbor_hosts(
+        hosts,
+        "Harbor agent allowed hosts must be sorted and unique",
+    )?;
     for host in hosts {
         if host.is_empty()
             || host.len() > 253
