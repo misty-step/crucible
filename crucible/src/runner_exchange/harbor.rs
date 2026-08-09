@@ -138,10 +138,21 @@ fn classify_infrastructure_error(
         return Some(("route", "launch"));
     }
     if code.ends_with("_limit_exceeded") {
-        return Some(("harness", "run"));
+        let stage = if status == ExchangeStatus::Refused {
+            "launch"
+        } else {
+            "run"
+        };
+        return Some(("harness", stage));
     }
     if code == "transcript_unavailable" {
         return Some(("receipt", "collect"));
+    }
+    if status == ExchangeStatus::Timeout || code == "timeout" {
+        return Some(("timeout", "run"));
+    }
+    if matches!(code, "spawn_error" | "pipe_capture_error" | "process_exit") {
+        return Some(("harness", "run"));
     }
     if code.contains("sandbox") {
         return Some(("harness", "launch"));

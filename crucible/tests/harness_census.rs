@@ -1131,6 +1131,14 @@ fn harbor_ingest_maps_infrastructure_and_canonical_errors() {
             "collect",
             false,
         ),
+        (
+            "storage_limit_exceeded",
+            "refused",
+            "harness",
+            "launch",
+            false,
+        ),
+        ("spawn_error", "execution_error", "harness", "run", false),
     ] {
         let root = variant_root(
             &source,
