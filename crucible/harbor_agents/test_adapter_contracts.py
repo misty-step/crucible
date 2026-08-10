@@ -158,6 +158,16 @@ def adapter_classes():
     return (OmpAgent, PiAgent, PrimeAgent)
 
 
+class RecordingEnvironment:
+    def __init__(self):
+        self.uploads = []
+        self.default_user = None
+
+    async def upload_file(self, source, destination):
+        source = Path(source)
+        self.uploads.append((source, destination, source.read_bytes()))
+
+
 class AdapterContractTests(unittest.TestCase):
     def test_host_help_accepts_only_captured_supported_shapes(self):
         capture = json.loads(HELP_CAPTURE.read_text())
@@ -467,7 +477,7 @@ class AdapterContractTests(unittest.TestCase):
                     )
 
                 agent.exec_as_agent = fake_exec
-                asyncio.run(agent.run("task", object(), object()))
+                asyncio.run(agent.run("task", RecordingEnvironment(), object()))
                 if adapter_class.name() == "omp":
                     self.assertIn("config.yml", captured["command"])
                     self.assertNotIn("settings.json", captured["command"])
@@ -478,6 +488,49 @@ class AdapterContractTests(unittest.TestCase):
                 self.assertEqual(captured["env"]["OPENROUTER_BASE_URL"], MINT_GATEWAY_BASE_URL)
                 self.assertIn("deepseek/deepseek-v4-flash", captured["command"])
                 self.assertNotIn("sk-", captured["command"])
+
+    def test_omp_large_prompt_uploads_exact_bytes_and_cleans_host_file(self):
+        OmpAgent = next(agent for agent in adapter_classes() if agent.name() == "omp")
+        with tempfile.TemporaryDirectory() as directory:
+            logs_dir = Path(directory)
+            agent = OmpAgent(
+                logs_dir=logs_dir,
+                model_name="openrouter/deepseek/deepseek-v4-flash",
+                composition="controlled_raw",
+                thinking="high",
+                mint_base_url=MINT_GATEWAY_BASE_URL,
+            )
+            environment = RecordingEnvironment()
+            environment.default_user = "10001:10001"
+            captured = {}
+
+            async def fake_exec(environment, *, command, env=None):
+                captured["command"] = command
+                (logs_dir / "omp.jsonl").write_text(
+                    '{"type":"message_end","message":{"role":"assistant"}}\n'
+                )
+
+            async def fake_root_exec(environment, *, command, env=None):
+                captured["root_command"] = command
+
+            instruction = "π\n" + ("x" * (256 * 1024))
+            instruction_bytes = instruction.encode("utf-8")
+            self.assertGreater(len(instruction_bytes), 256 * 1024)
+            agent.exec_as_root = fake_root_exec
+            agent.exec_as_agent = fake_exec
+            asyncio.run(agent.run(instruction, environment, object()))
+
+            self.assertEqual(len(environment.uploads), 1)
+            source, destination, uploaded = environment.uploads[0]
+            self.assertEqual(uploaded, instruction_bytes)
+            self.assertFalse(source.exists())
+            self.assertEqual(destination, "/tmp/crucible-omp-prompt.txt")
+            self.assertEqual(
+                captured["root_command"],
+                "chown 10001:10001 /tmp/crucible-omp-prompt.txt",
+            )
+            self.assertIn(f"-p @{destination}", captured["command"])
+            self.assertLess(len(captured["command"]), 4096)
 
     def test_adapters_fail_when_transcript_reports_provider_error(self):
         adapters = zip(adapter_classes(), ("omp.jsonl", "pi.jsonl", "prime.jsonl"), ("OMP", "Pi", "Prime"))
@@ -499,7 +552,7 @@ class AdapterContractTests(unittest.TestCase):
 
                 agent.exec_as_agent = fake_exec
                 with self.assertRaisesRegex(RuntimeError, f"{label} model call failed"):
-                    asyncio.run(agent.run("task", object(), object()))
+                    asyncio.run(agent.run("task", RecordingEnvironment(), object()))
 
 
     def test_native_adapters_require_gateway_and_no_harbor_selectors(self):
@@ -573,7 +626,7 @@ class AdapterContractTests(unittest.TestCase):
                         )
 
                     agent.exec_as_agent = fake_exec
-                    asyncio.run(agent.run("task", object(), object()))
+                    asyncio.run(agent.run("task", RecordingEnvironment(), object()))
                     self.assertFalse(any(marker in captured["command"] for marker in forbidden), captured["command"])
                     self.assertIn(f"--expected-base-url {MINT_GATEWAY_BASE_URL}", captured["command"])
                     expected_env = mint_environment(mint_base_url=MINT_GATEWAY_BASE_URL)

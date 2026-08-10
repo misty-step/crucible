@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import shlex
+import tempfile
 from typing import Any, Iterable, Iterator
 
 from . import AdapterSetupError
@@ -439,6 +440,21 @@ class AdapterBase:
             catalog = ""
         config = settings_json(self.ADAPTER_NAME, composition=self._composition)
         digest = config_digest(config, catalog, mint_base_url=self._mint_base_url)
+        if self.ADAPTER_NAME == "omp":
+            container_prompt_path = "/tmp/crucible-omp-prompt.txt"
+            with tempfile.NamedTemporaryFile(prefix="crucible-omp-prompt-", suffix=".txt") as prompt_file:
+                prompt_file.write(instruction.encode("utf-8"))
+                prompt_file.flush()
+                await environment.upload_file(Path(prompt_file.name), container_prompt_path)
+            if environment.default_user is not None:
+                await self.exec_as_root(
+                    environment,
+                    command=(
+                        f"chown {shlex.quote(str(environment.default_user))} "
+                        f"{shlex.quote(container_prompt_path)}"
+                    ),
+                )
+            instruction = f"@{container_prompt_path}"
         command = build_argv(
             self.ADAPTER_NAME,
             composition=self._composition,
