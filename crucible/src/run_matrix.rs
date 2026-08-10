@@ -77,14 +77,28 @@ pub(crate) fn run(
     let mut receipts = Vec::with_capacity(prepared.len());
     let mut tracked_failures = Vec::new();
     for env in &prepared {
-        let report = spec_run::run_loaded_spec(
+        let options = RunOptions::default().with_ledger_db_path(db);
+        let registration =
+            spec_run::register_ordinary_attempt(db, &env.transformed, spec_path, &options)?;
+        let report = match spec_run::run_loaded_spec(
             &env.transformed,
             spec_path,
             Some(&env.out_dir),
-            &RunOptions::default().with_ledger_db_path(db),
-        )
-        .with_context(|| format!("running eval in environment {:?}", env.env_id))?;
-        let stored = run_store::persist_report(db, &report)?;
+            &options,
+        ) {
+            Ok(report) => report,
+            Err(error) => {
+                if let Some(registration) = registration.as_ref() {
+                    spec_run::finalize_ordinary_failure(db, &env.out_dir, registration, &error)?;
+                }
+                return Err(error)
+                    .with_context(|| format!("running eval in environment {:?}", env.env_id));
+            }
+        };
+        let stored = match registration.as_ref() {
+            Some(registration) => spec_run::persist_registered_report(db, &report, registration)?,
+            None => run_store::persist_report(db, &report)?,
+        };
         if strict_tracked {
             tracked_failures.extend(spec_run::tracked_failures(&report)?);
         }

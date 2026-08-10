@@ -382,12 +382,8 @@ pub(super) fn failure_result(
         }),
         provenance: ExchangeResultProvenance {
             response_model: None,
-            started_at: started_at
-                .format(&Rfc3339)
-                .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string()),
-            finished_at: finished_at
-                .format(&Rfc3339)
-                .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string()),
+            started_at: crate::run_store::rfc3339_millis(started_at),
+            finished_at: crate::run_store::rfc3339_millis(finished_at),
         },
         adapter_payload: request.adapter_payload.clone(),
         extra,

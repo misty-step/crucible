@@ -1788,8 +1788,22 @@ fn run_single_spec(
     out: Option<String>,
 ) -> Result<RunSpecResponse> {
     let out_dir = resolve_requested_run_out(out, spec_path)?;
-    let report = spec_run::run(spec_path, Some(&out_dir))?;
-    let stored = run_store::persist_report(db_path, &report)?;
+    let spec = spec_run::load_spec(spec_path)?;
+    let options = spec_run::RunOptions::default().with_ledger_db_path(db_path);
+    let registration = spec_run::register_ordinary_attempt(db_path, &spec, spec_path, &options)?;
+    let report = match spec_run::run_loaded_spec(&spec, spec_path, Some(&out_dir), &options) {
+        Ok(report) => report,
+        Err(error) => {
+            if let Some(registration) = registration.as_ref() {
+                spec_run::finalize_ordinary_failure(db_path, &out_dir, registration, &error)?;
+            }
+            return Err(error);
+        }
+    };
+    let stored = match registration.as_ref() {
+        Some(registration) => spec_run::persist_registered_report(db_path, &report, registration)?,
+        None => run_store::persist_report(db_path, &report)?,
+    };
     let run = stored_run_for_invocation(db_path, &stored.invocation_id)?;
     Ok(RunSpecResponse {
         schema_version: RUN_ACTION_SCHEMA,
@@ -1853,8 +1867,18 @@ fn run_controlled_comparison(
             prompt_variant: None,
             ledger_db_path: Some(db_path.to_path_buf()),
         };
-        let report = spec_run::run_with_options(spec_path, Some(&output_dir), &options)?;
-        let stored = run_store::persist_report(db_path, &report)?;
+        let registration =
+            spec_run::register_ordinary_attempt(db_path, &spec, spec_path, &options)?
+                .context("controlled prompt registration unexpectedly missing")?;
+        let report = match spec_run::run_loaded_spec(&spec, spec_path, Some(&output_dir), &options)
+        {
+            Ok(report) => report,
+            Err(error) => {
+                spec_run::finalize_ordinary_failure(db_path, &output_dir, &registration, &error)?;
+                return Err(error);
+            }
+        };
+        let stored = spec_run::persist_registered_report(db_path, &report, &registration)?;
         let row = stored_run_for_invocation(db_path, &stored.invocation_id)?;
         run_rows.push(run_action_run(runner_id, model, report, stored, row));
     }

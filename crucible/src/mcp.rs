@@ -747,6 +747,7 @@ fn crucible_run(arguments: Value) -> Result<Value> {
     let args: CrucibleRunArgs =
         serde_json::from_value(arguments).context("parse crucible_run arguments")?;
     let db_path = args.db.clone().unwrap_or_else(run_store::default_db_path);
+    let mut ordinary_registration = None;
     let report = if let Some(spec) = args.spec {
         let eval = args.eval.as_deref().unwrap_or("all");
         if eval != RunEval::All.id() {
@@ -757,7 +758,23 @@ fn crucible_run(arguments: Value) -> Result<Value> {
             None => spec_run::RunOptions::default(),
         }
         .with_ledger_db_path(&db_path);
-        spec_run::run_with_options(&spec, args.out.as_deref(), &options)?
+        let loaded = spec_run::load_spec(&spec)?;
+        ordinary_registration =
+            spec_run::register_ordinary_attempt(&db_path, &loaded, &spec, &options)?;
+        match spec_run::run_loaded_spec(&loaded, &spec, args.out.as_deref(), &options) {
+            Ok(report) => report,
+            Err(error) => {
+                if let Some(registration) = ordinary_registration.as_ref() {
+                    spec_run::finalize_ordinary_failure(
+                        &db_path,
+                        args.out.as_deref().unwrap_or(Path::new(".")),
+                        registration,
+                        &error,
+                    )?;
+                }
+                return Err(error);
+            }
+        }
     } else {
         if args.model.is_some() {
             anyhow::bail!("model override can only be used with a declared prompt_benchmark spec");
@@ -768,7 +785,10 @@ fn crucible_run(arguments: Value) -> Result<Value> {
             .ok_or_else(|| anyhow!("built-in receipt runs require out"))?;
         eval_run::run(parse_run_eval(args.eval.as_deref())?, out)?
     };
-    let stored = run_store::persist_report(&db_path, &report)?;
+    let stored = match ordinary_registration.as_ref() {
+        Some(registration) => spec_run::persist_registered_report(&db_path, &report, registration)?,
+        None => run_store::persist_report(&db_path, &report)?,
+    };
 
     let report_json = serde_json::to_value(&report)?;
     let report_text = serde_json::to_string_pretty(&report)?;

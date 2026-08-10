@@ -681,6 +681,25 @@ fn content_ref_preserves_digest_and_confines_paths() {
     assert!(error.contains("escapes ingest root"));
     let _ = std::fs::remove_file(outside);
 }
+#[test]
+fn harbor_observed_effort_prefers_response_attestation() {
+    assert_eq!(
+        super::harbor::observed_harbor_reasoning_effort(Some("observed"), Some("resolved")),
+        Some("observed".to_string())
+    );
+}
+
+#[test]
+fn harbor_observed_effort_falls_back_only_to_resolved_effort() {
+    assert_eq!(
+        super::harbor::observed_harbor_reasoning_effort(None, Some("resolved")),
+        Some("resolved".to_string())
+    );
+    assert_eq!(
+        super::harbor::observed_harbor_reasoning_effort(None, None),
+        None
+    );
+}
 
 #[test]
 fn runner_exchange_definition_excludes_model_and_harness_treatment() {
@@ -716,6 +735,246 @@ fn provider_launch_observes_committed_runner_exchange_registration() {
 }
 
 #[test]
+fn runner_exchange_runtime_and_invalid_failures_have_distinct_statuses() {
+    let root = temp_root("ledger-failure-statuses");
+    let request = request(&root, "runner.sh");
+    let timeout = super::failure_result(
+        &request,
+        ExchangeStatus::Timeout,
+        "timeout",
+        "provider timed out".to_string(),
+        serde_json::json!({}),
+        super::FailureExecution {
+            started_at: None,
+            finished_at: None,
+            exit_code: None,
+        },
+    );
+    let timeout_outcome = super::ledger_outcome(&timeout).unwrap();
+    assert_eq!(timeout_outcome.status, "failed");
+    assert_eq!(timeout_outcome.outcome, "unknown");
+    assert_eq!(timeout_outcome.failure_class.as_deref(), Some("timeout"));
+    assert_eq!(timeout_outcome.failure_code.as_deref(), Some("timeout"));
+    assert_eq!(timeout_outcome.retryable, Some(true));
+
+    let refused = super::refusal_result(
+        &request,
+        "invalid_request",
+        "request is malformed",
+        serde_json::json!({}),
+        None,
+    );
+    let refused_outcome = super::ledger_outcome(&refused).unwrap();
+    assert_eq!(refused_outcome.status, "invalid");
+    assert_eq!(refused_outcome.outcome, "unknown");
+    assert_eq!(refused_outcome.failure_class.as_deref(), Some("refused"));
+    assert_eq!(
+        refused_outcome.failure_code.as_deref(),
+        Some("invalid_request")
+    );
+    assert_eq!(refused_outcome.retryable, Some(false));
+}
+
+fn persist_runner_exchange_projection_for_test(
+    db: &Path,
+    registration: &crate::run_store::ledger::AttemptRegistration,
+    request: &RunnerExchangeRequest,
+    result: &RunnerExchangeResult,
+) -> anyhow::Result<i64> {
+    let mut conn = rusqlite::Connection::open(db)?;
+    let tx = conn.transaction()?;
+    let record_id = crate::run_store::persist_runner_exchange_projection_tx(
+        &tx,
+        registration,
+        request,
+        result,
+    )?;
+    tx.commit()?;
+    Ok(record_id)
+}
+
+#[test]
+fn runner_exchange_projection_requires_canonical_finalize_and_retries_idempotently() {
+    let root = temp_root("ledger-projection");
+    let db = root.join("runner-exchange.sqlite");
+    let request = request(&root, "runner.sh");
+    let registration = super::ledger_registration(&request).unwrap();
+    crate::run_store::ledger::register_attempt(&db, &registration).unwrap();
+    let result = super::failure_result(
+        &request,
+        ExchangeStatus::ExecutionError,
+        "process_exit",
+        "provider process exited".to_string(),
+        serde_json::json!({"exit_code": 1}),
+        super::FailureExecution {
+            started_at: None,
+            finished_at: None,
+            exit_code: Some(1),
+        },
+    );
+    assert!(
+        persist_runner_exchange_projection_for_test(&db, &registration, &request, &result).is_err(),
+        "the compatibility projection cannot precede canonical finalization"
+    );
+    super::finalize_and_project(&db, &root, &request, &result).unwrap();
+    let first =
+        persist_runner_exchange_projection_for_test(&db, &registration, &request, &result).unwrap();
+    let second =
+        persist_runner_exchange_projection_for_test(&db, &registration, &request, &result).unwrap();
+    assert_eq!(first, second);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let (count, request_json, result_json): (i64, String, String) = conn
+        .query_row(
+            "SELECT count(*), min(request_json), min(result_json)
+             FROM runner_exchange_records WHERE invocation_id = ?1 AND exchange_id = ?2",
+            rusqlite::params![request.provenance.invocation_id, request.exchange_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(request_json, serde_json::to_string(&request).unwrap());
+    assert_eq!(result_json, serde_json::to_string(&result).unwrap());
+    conn.execute(
+        "UPDATE runner_exchange_records SET result_json = '{\"conflict\":true}'
+         WHERE invocation_id = ?1 AND exchange_id = ?2",
+        rusqlite::params![request.provenance.invocation_id, request.exchange_id],
+    )
+    .unwrap();
+    let mut stdout = Vec::new();
+    let mut finish_calls = 0;
+    let projection_error = super::cli::finish_and_emit_to(
+        &mut stdout,
+        &request,
+        result.clone(),
+        &mut |request, result| {
+            finish_calls += 1;
+            super::finalize_and_project(&db, &root, request, result)
+        },
+    )
+    .unwrap_err();
+    let message = format!("{projection_error:#}");
+    assert!(
+        message.contains("conflicting Runner Exchange projection"),
+        "projection failure must report its projection conflict: {message}"
+    );
+    assert_eq!(
+        finish_calls, 2,
+        "structured failure persistence is attempted"
+    );
+    assert!(
+        stdout.is_empty(),
+        "ledger write failures emit no result JSON"
+    );
+    let canonical =
+        crate::run_store::ledger::show_attempt(&db, &registration.identity.attempt_id).unwrap();
+    assert_eq!(canonical.attempt.status, "failed");
+    assert_eq!(canonical.attempt.outcome, "unknown");
+    assert_eq!(
+        canonical.attempt.failure_code.as_deref(),
+        Some("process_exit")
+    );
+
+    let conflict = super::failure_result(
+        &request,
+        ExchangeStatus::ExecutionError,
+        "different_failure",
+        "different result".to_string(),
+        serde_json::json!({}),
+        super::FailureExecution {
+            started_at: None,
+            finished_at: None,
+            exit_code: Some(2),
+        },
+    );
+    assert!(
+        persist_runner_exchange_projection_for_test(&db, &registration, &request, &conflict)
+            .is_err(),
+        "a changed terminal envelope must not overwrite the projection"
+    );
+}
+
+#[test]
+fn runner_exchange_projection_failure_rolls_back_before_failure_retry() {
+    let root = temp_root("ledger-projection-rollback");
+    let db = root.join("runner-exchange.sqlite");
+    let request = request(&root, "runner.sh");
+    let registration = super::ledger_registration(&request).unwrap();
+    crate::run_store::ledger::register_attempt(&db, &registration).unwrap();
+    let result = super::failure_result(
+        &request,
+        ExchangeStatus::ExecutionError,
+        "process_exit",
+        "provider process exited".to_string(),
+        serde_json::json!({"exit_code": 1}),
+        super::FailureExecution {
+            started_at: None,
+            finished_at: None,
+            exit_code: Some(1),
+        },
+    );
+    let mut injected = true;
+    let mut stdout = Vec::new();
+    let error =
+        super::cli::finish_and_emit_to(&mut stdout, &request, result, &mut |request, result| {
+            let registration = super::ledger_registration(request)?;
+            let outcome = super::ledger_outcome(result)?;
+            crate::run_store::ledger::finalize_attempt_with(
+                &db,
+                &registration,
+                &outcome,
+                &root,
+                |tx| {
+                    crate::run_store::persist_runner_exchange_projection_tx(
+                        tx,
+                        &registration,
+                        request,
+                        result,
+                    )?;
+                    if injected {
+                        injected = false;
+                        Err(anyhow::anyhow!("injected projection callback failure"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("injected projection callback failure"),
+        "{message}"
+    );
+    assert!(!injected);
+    assert!(
+        stdout.is_empty(),
+        "ledger write failures emit no result JSON"
+    );
+
+    let canonical =
+        crate::run_store::ledger::show_attempt(&db, &registration.identity.attempt_id).unwrap();
+    assert_eq!(canonical.attempt.status, "invalid");
+    assert_eq!(
+        canonical.attempt.failure_code.as_deref(),
+        Some("ledger_persistence_failed")
+    );
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let (count, result_json): (i64, String) = conn
+        .query_row(
+            "SELECT count(*), min(result_json)
+             FROM runner_exchange_records WHERE invocation_id = ?1 AND exchange_id = ?2",
+            rusqlite::params![request.provenance.invocation_id, request.exchange_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    let stored: serde_json::Value = serde_json::from_str(&result_json).unwrap();
+    assert_eq!(stored["status"], "refused");
+    assert_eq!(stored["error"]["code"], "ledger_persistence_failed");
+}
+
+#[test]
 fn runner_exchange_failure_finalizes_as_invalid_unknown() {
     let root = temp_root("ledger-failure-finalization");
     let db = root.join("runner-exchange.sqlite");
@@ -730,14 +989,7 @@ fn runner_exchange_failure_finalizes_as_invalid_unknown() {
         None,
     );
     let outcome = super::ledger_outcome(&result).unwrap();
-    crate::run_store::ledger::finalize_attempt(
-        &db,
-        &registration,
-        &outcome,
-        &root,
-        &root.join("crucible-artifacts"),
-    )
-    .unwrap();
+    crate::run_store::ledger::finalize_attempt(&db, &registration, &outcome, &root).unwrap();
 
     let conn = rusqlite::Connection::open(&db).unwrap();
     let row: (String, String, String, String, i64) = conn
@@ -783,34 +1035,17 @@ fn runner_exchange_terminal_retry_reuses_exact_content_and_rejects_conflict() {
         None,
     );
     let outcome = super::ledger_outcome(&result).unwrap();
-    let first = crate::run_store::ledger::finalize_attempt(
-        &db,
-        &registration,
-        &outcome,
-        &root,
-        &root.join("crucible-artifacts"),
-    )
-    .unwrap();
-    let second = crate::run_store::ledger::finalize_attempt(
-        &db,
-        &registration,
-        &outcome,
-        &root,
-        &root.join("crucible-artifacts"),
-    )
-    .unwrap();
+    let first =
+        crate::run_store::ledger::finalize_attempt(&db, &registration, &outcome, &root).unwrap();
+    let second =
+        crate::run_store::ledger::finalize_attempt(&db, &registration, &outcome, &root).unwrap();
     assert!(!first.reused);
     assert!(second.reused);
     assert_eq!(first.record_digest, second.record_digest);
 
     let mut conflict = outcome;
     conflict.failure_code = Some("different_failure".to_string());
-    assert!(crate::run_store::ledger::finalize_attempt(
-        &db,
-        &registration,
-        &conflict,
-        &root,
-        &root.join("crucible-artifacts"),
-    )
-    .is_err());
+    assert!(
+        crate::run_store::ledger::finalize_attempt(&db, &registration, &conflict, &root,).is_err()
+    );
 }

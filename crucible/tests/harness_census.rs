@@ -19,6 +19,35 @@ fn run_ingest(
     result: &Path,
     grader: Option<&Path>,
 ) -> std::process::Output {
+    run_ingest_with_args(root, db, trial, result, grader, &[])
+}
+
+fn run_ingest_with_transcript_ref(
+    root: &Path,
+    db: &Path,
+    trial: &Path,
+    result: &Path,
+    grader: Option<&Path>,
+    transcript_ref: &str,
+) -> std::process::Output {
+    run_ingest_with_args(
+        root,
+        db,
+        trial,
+        result,
+        grader,
+        &["--transcript-ref", transcript_ref],
+    )
+}
+
+fn run_ingest_with_args(
+    root: &Path,
+    db: &Path,
+    trial: &Path,
+    result: &Path,
+    grader: Option<&Path>,
+    extra_args: &[&str],
+) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_crucible"));
     command
         .args(["runner-exchange", "ingest-harbor"])
@@ -26,7 +55,8 @@ fn run_ingest(
         .args(["--request", root.join("request.json").to_str().unwrap()])
         .args(["--result", result.to_str().unwrap()])
         .args(["--trial", trial.to_str().unwrap()])
-        .args(["--db", db.to_str().unwrap(), "--json"]);
+        .args(["--db", db.to_str().unwrap(), "--json"])
+        .args(extra_args);
     if let Some(grader) = grader {
         command.args(["--grader", grader.to_str().unwrap()]);
     }
@@ -554,6 +584,323 @@ fn harbor_ingest_exposes_one_normal_row_and_reuses_exact_replay() {
 }
 
 #[test]
+fn harbor_projection_refs_survive_source_tree_deletion() {
+    let source = fixture_root();
+    let root = variant_root(
+        &source,
+        "cas-source-deletion",
+        "trial.json",
+        "census-trial-cas",
+        "census-run-cas",
+    );
+    let request_path = root.join("request.json");
+    let mut request: Value = serde_json::from_slice(&fs::read(&request_path).unwrap()).unwrap();
+    request["trust"]["required_evidence_kinds"] = serde_json::json!(["final_state"]);
+    request["trust"]["require_transcript"] = Value::Bool(false);
+    fs::write(&request_path, serde_json::to_vec_pretty(&request).unwrap()).unwrap();
+    let db = std::env::temp_dir().join(format!(
+        "crucible-harness-census-cas-{}.sqlite",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&db);
+    let result_path = root.join("result.json");
+    let mut result: Value = serde_json::from_slice(&fs::read(&result_path).unwrap()).unwrap();
+    let transcript = result["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|evidence| evidence["kind"] == "transcript")
+        .cloned()
+        .unwrap();
+    let transcript_ref = format!(
+        "sha256:{}@{}",
+        transcript["sha256"].as_str().unwrap(),
+        transcript["path"].as_str().unwrap()
+    );
+    result["evidence"] = Value::Array(
+        result["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|evidence| evidence["kind"] != "transcript")
+            .cloned()
+            .collect(),
+    );
+    fs::write(&result_path, serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+    let first = run_ingest_with_transcript_ref(
+        &root,
+        &db,
+        &root.join("trial.json"),
+        &result_path,
+        Some(&root.join("grader.json")),
+        &transcript_ref,
+    );
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_json: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert!(first_json["transcript_ref"]
+        .as_str()
+        .unwrap()
+        .starts_with("cas://sha256/"));
+    fn push_cas_uri(projected_uris: &mut Vec<String>, value: &Value) {
+        if let Some(uri) = value.as_str() {
+            if uri.starts_with("cas://sha256/") && !projected_uris.iter().any(|item| item == uri) {
+                projected_uris.push(uri.to_string());
+            }
+        }
+    }
+    let mut projected_uris = Vec::new();
+    for field in [
+        "request_ref",
+        "result_ref",
+        "failure_detail_ref",
+        "grader_receipt_ref",
+        "transcript_ref",
+    ] {
+        push_cas_uri(&mut projected_uris, &first_json[field]);
+    }
+    if let Some(values) = first_json["evidence_refs"].as_array() {
+        for value in values {
+            push_cas_uri(&mut projected_uris, value);
+        }
+    }
+    if let Some(values) = first_json["attempt_artifacts"].as_array() {
+        for value in values {
+            push_cas_uri(&mut projected_uris, &value["cas_uri"]);
+        }
+    }
+
+    fs::remove_dir_all(&root).unwrap();
+    let show = Command::new(env!("CARGO_BIN_EXE_crucible"))
+        .args([
+            "runs",
+            "show",
+            "--db",
+            db.to_str().unwrap(),
+            "harness-census-v0--cell-001",
+            "--json",
+        ])
+        .output()
+        .expect("show census projection after source deletion");
+    assert!(
+        show.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+    let detail: Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert!(detail["run"]["run_report"]
+        .as_str()
+        .unwrap()
+        .starts_with("cas://sha256/"));
+    assert!(detail["run"]["evidence_path"]
+        .as_str()
+        .unwrap()
+        .starts_with("cas://sha256/"));
+    let receipt = &detail["census_receipts"][0];
+    assert!(receipt["runner_exchange_request_ref"]
+        .as_str()
+        .unwrap()
+        .contains('@'));
+    assert!(receipt["runner_exchange_result_ref"]
+        .as_str()
+        .unwrap()
+        .contains('@'));
+    for exchange in detail["exchange_references"].as_array().unwrap() {
+        push_cas_uri(&mut projected_uris, &exchange["request_ref"]);
+        push_cas_uri(&mut projected_uris, &exchange["result_ref"]);
+    }
+    for task in detail["harbor_tasks"].as_array().unwrap() {
+        for artifact in task["artifacts"].as_array().unwrap() {
+            push_cas_uri(&mut projected_uris, artifact);
+        }
+    }
+    assert!(
+        projected_uris.len() >= 6,
+        "all direct Harbor artifacts must project to CAS"
+    );
+    let list = Command::new(env!("CARGO_BIN_EXE_crucible"))
+        .args(["runs", "list", "--db", db.to_str().unwrap(), "--json"])
+        .output()
+        .expect("list census projection after source deletion");
+    assert!(
+        list.status.success(),
+        "{}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    let list_json: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(list_json["runs"].as_array().unwrap().len(), 1);
+
+    for uri in projected_uris {
+        let resolved = Command::new(env!("CARGO_BIN_EXE_crucible"))
+            .args([
+                "ledger",
+                "artifact",
+                "--db",
+                db.to_str().unwrap(),
+                &uri,
+                "--json",
+            ])
+            .output()
+            .expect("resolve projected CAS URI");
+        assert!(
+            resolved.status.success(),
+            "{}",
+            String::from_utf8_lossy(&resolved.stderr)
+        );
+        let resolved_json: Value = serde_json::from_slice(&resolved.stdout).unwrap();
+        assert_eq!(resolved_json["uri"], uri);
+        assert!(Path::new(resolved_json["path"].as_str().unwrap()).is_file());
+    }
+    let _ = fs::remove_file(&db);
+    let _ = fs::remove_dir_all(db.parent().unwrap().join("crucible-artifacts"));
+}
+
+#[test]
+fn harbor_exact_replay_survives_deleted_non_input_sources() {
+    let source = fixture_root();
+    let root = variant_root(
+        &source,
+        "cas-replay-deleted-sources",
+        "trial.json",
+        "census-trial-replay-cas",
+        "census-run-replay-cas",
+    );
+    let db = std::env::temp_dir().join(format!(
+        "crucible-harness-census-replay-cas-{}.sqlite",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&db);
+    let first = run_ingest(
+        &root,
+        &db,
+        &root.join("trial.json"),
+        &root.join("result.json"),
+        Some(&root.join("grader.json")),
+    );
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    fs::remove_dir_all(root.join("evidence")).unwrap();
+    fs::remove_file(root.join("stage-manifest.json")).unwrap();
+    let replay = run_ingest(
+        &root,
+        &db,
+        &root.join("trial.json"),
+        &root.join("result.json"),
+        Some(&root.join("grader.json")),
+    );
+    assert!(
+        replay.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    let replay_json: Value = serde_json::from_slice(&replay.stdout).unwrap();
+    assert_eq!(replay_json["attempt_reused"], true);
+    let conn = Connection::open(&db).unwrap();
+    let counts: (i64, i64, i64) = conn
+        .query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM eval_attempts),
+                (SELECT COUNT(*) FROM harness_census_receipts),
+                (SELECT COUNT(*) FROM runner_exchange_records)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (1, 1, 1));
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_file(db);
+}
+
+#[test]
+fn harbor_projection_abort_leaves_registration_retryable_until_replay() {
+    let source = fixture_root();
+    let root = variant_root(
+        &source,
+        "projection-abort-retry",
+        "trial.json",
+        "census-trial-abort",
+        "census-run-abort",
+    );
+    let db = root.join("runs.sqlite");
+    let init = Command::new(env!("CARGO_BIN_EXE_crucible"))
+        .args(["ledger", "list", "--db", db.to_str().unwrap(), "--json"])
+        .output()
+        .expect("initialize Harbor rollback ledger");
+    assert!(init.status.success());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER abort_harbor_projection
+         BEFORE INSERT ON harness_census_receipts
+         BEGIN
+             SELECT RAISE(ABORT, 'abort Harbor projection');
+         END;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let aborted = run_ingest(
+        &root,
+        &db,
+        &root.join("trial.json"),
+        &root.join("result.json"),
+        Some(&root.join("grader.json")),
+    );
+    assert!(!aborted.status.success());
+    assert!(
+        aborted.stdout.is_empty(),
+        "failed ingest must emit no success JSON"
+    );
+    let conn = Connection::open(&db).unwrap();
+    let state: (String, i64, i64) = conn
+        .query_row(
+            "SELECT
+                (SELECT status FROM eval_attempts LIMIT 1),
+                (SELECT COUNT(*) FROM harness_census_receipts),
+                (SELECT COUNT(*) FROM runner_exchange_records)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(state, ("registered".to_string(), 0, 0));
+    conn.execute("DROP TRIGGER abort_harbor_projection", [])
+        .unwrap();
+    drop(conn);
+
+    let replay = run_ingest(
+        &root,
+        &db,
+        &root.join("trial.json"),
+        &root.join("result.json"),
+        Some(&root.join("grader.json")),
+    );
+    assert!(
+        replay.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    let conn = Connection::open(&db).unwrap();
+    let state: (String, i64, i64) = conn
+        .query_row(
+            "SELECT
+                (SELECT status FROM eval_attempts LIMIT 1),
+                (SELECT COUNT(*) FROM harness_census_receipts),
+                (SELECT COUNT(*) FROM runner_exchange_records)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(state, ("completed".to_string(), 1, 1));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn harbor_ingest_rejects_conflicting_replay_content() {
     let source = fixture_root();
     let root = variant_root(
@@ -576,19 +923,58 @@ fn harbor_ingest_rejects_conflicting_replay_content() {
         "{}",
         String::from_utf8_lossy(&first.stderr)
     );
+
+    let exact_replay = run_ingest(
+        &root,
+        &db,
+        &root.join("trial.json"),
+        &root.join("result.json"),
+        Some(&root.join("grader.json")),
+    );
+    assert!(exact_replay.status.success());
+    let exact_json: Value = serde_json::from_slice(&exact_replay.stdout).unwrap();
+    assert_eq!(exact_json["attempt_reused"], true);
+
+    let request_path = root.join("request.json");
+    let mut request: Value = serde_json::from_slice(&fs::read(&request_path).unwrap()).unwrap();
+    request["adapter_payload"]["replay_variant"] = json!("request-changed");
+    fs::write(&request_path, serde_json::to_vec_pretty(&request).unwrap()).unwrap();
+    let request_replay = run_ingest(
+        &root,
+        &db,
+        &root.join("trial.json"),
+        &root.join("result.json"),
+        Some(&root.join("grader.json")),
+    );
+    assert!(!request_replay.status.success());
+    assert!(String::from_utf8_lossy(&request_replay.stderr)
+        .contains("conflicts with an existing identity"));
+
+    fs::copy(source.join("request.json"), &request_path).unwrap();
     let trial_path = root.join("trial.json");
     let mut trial: Value = serde_json::from_slice(&fs::read(&trial_path).unwrap()).unwrap();
     trial["assistant_turns"] = json!(11);
     fs::write(&trial_path, serde_json::to_vec_pretty(&trial).unwrap()).unwrap();
-    let replay = run_ingest(
+    let trial_replay = run_ingest(
         &root,
         &db,
         &trial_path,
         &root.join("result.json"),
         Some(&root.join("grader.json")),
     );
-    assert!(!replay.status.success());
-    assert!(String::from_utf8_lossy(&replay.stderr).contains("conflicts with immutable content"));
+    assert!(!trial_replay.status.success());
+    assert!(String::from_utf8_lossy(&trial_replay.stderr)
+        .contains("conflicts with an existing identity"));
+
+    let conn = Connection::open(&db).unwrap();
+    let normalized: (i64, String, String, i64) = conn
+        .query_row(
+            "SELECT COUNT(*), status, outcome, quality_eligible FROM eval_attempts",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(normalized, (1, "completed".into(), "pass".into(), 1));
     let _ = fs::remove_dir_all(root);
 }
 

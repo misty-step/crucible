@@ -36,15 +36,24 @@ pub(crate) fn run(
     let mut receipts = Vec::with_capacity(prepared.len());
     let mut tracked_failures = Vec::new();
     for variant in &prepared {
-        let options = RunOptions::with_prompt_variant(&variant.id);
-        let report = spec_run::run_loaded_spec(
+        let options = RunOptions::with_prompt_variant(&variant.id).with_ledger_db_path(db);
+        let registration =
+            spec_run::register_ordinary_attempt(db, &variant.transformed, spec_path, &options)?
+                .context("prompt variant registration unexpectedly missing")?;
+        let report = match spec_run::run_loaded_spec(
             &variant.transformed,
             spec_path,
             Some(&variant.out_dir),
             &options,
-        )
-        .with_context(|| format!("running prompt variant {:?}", variant.id))?;
-        let stored = run_store::persist_report(db, &report)?;
+        ) {
+            Ok(report) => report,
+            Err(error) => {
+                spec_run::finalize_ordinary_failure(db, &variant.out_dir, &registration, &error)?;
+                return Err(error)
+                    .with_context(|| format!("running prompt variant {:?}", variant.id));
+            }
+        };
+        let stored = spec_run::persist_registered_report(db, &report, &registration)?;
         if strict_tracked {
             tracked_failures.extend(spec_run::tracked_failures(&report)?);
         }

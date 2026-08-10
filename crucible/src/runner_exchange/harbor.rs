@@ -76,37 +76,32 @@ impl HarborTrialInput {
     }
 }
 
-#[derive(Debug, Default)]
-struct HarborIdentityAggregate;
-impl HarborIdentityAggregate {
-    fn resolve(
-        &self,
-        field: &str,
-        values: impl IntoIterator<Item = Option<String>>,
-    ) -> Result<Option<String>> {
-        reconcile(field, values, |field| {
-            format!("Harbor identity field {field} is contradictory")
-        })
-    }
-    fn required(
-        &self,
-        field: &str,
-        option: Option<String>,
-        request_payload: Option<&serde_json::Map<String, Value>>,
-        payload: Option<&serde_json::Map<String, Value>>,
-        trial: &HarborTrialInput,
-    ) -> Result<String> {
-        self.resolve(
-            field,
-            [
-                option,
-                checked_string(request_payload, field)?,
-                checked_string(payload, field)?,
-                checked_string(trial, field)?,
-            ],
-        )?
-        .with_context(|| format!("Harbor ingest requires {field}"))
-    }
+fn reconcile_identity(
+    field: &str,
+    values: impl IntoIterator<Item = Option<String>>,
+) -> Result<Option<String>> {
+    reconcile(field, values, |field| {
+        format!("Harbor identity field {field} is contradictory")
+    })
+}
+
+fn require_identity(
+    field: &str,
+    option: Option<String>,
+    request_payload: Option<&serde_json::Map<String, Value>>,
+    payload: Option<&serde_json::Map<String, Value>>,
+    trial: &HarborTrialInput,
+) -> Result<String> {
+    reconcile_identity(
+        field,
+        [
+            option,
+            checked_string(request_payload, field)?,
+            checked_string(payload, field)?,
+            checked_string(trial, field)?,
+        ],
+    )?
+    .with_context(|| format!("Harbor ingest requires {field}"))
 }
 fn classify_infrastructure_error(
     status: ExchangeStatus,
@@ -174,6 +169,7 @@ pub(crate) fn prepare_harbor_ingest(
     trial_path: &Path,
     grader_path: Option<&Path>,
     options: &HarborIngestOptions,
+    db_path: &Path,
 ) -> Result<(
     RunnerExchangeRequest,
     RunnerExchangeResult,
@@ -181,7 +177,6 @@ pub(crate) fn prepare_harbor_ingest(
 )> {
     let request: RunnerExchangeRequest = read_json(request_path)?;
     let result: RunnerExchangeResult = read_json(result_path)?;
-    let identity = HarborIdentityAggregate;
     request
         .validate()
         .map_err(|errors| anyhow::anyhow!("runner exchange request rejected: {errors:?}"))?;
@@ -214,37 +209,37 @@ pub(crate) fn prepare_harbor_ingest(
         ],
         |field| format!("Harbor identity field {field} is contradictory"),
     )?
-    .map(|value| verified_content_ref(&options.root, "failure_detail_ref", value))
+    .map(|value| verified_content_ref(&options.root, db_path, "failure_detail_ref", value))
     .transpose()?;
-    let trial_id = identity.required(
+    let trial_id = require_identity(
         "trial_id",
         options.trial_id.clone(),
         request_payload,
         payload,
         &trial,
     )?;
-    let campaign_id = identity.required(
+    let campaign_id = require_identity(
         "campaign_id",
         options.campaign_id.clone(),
         request_payload,
         payload,
         &trial,
     )?;
-    let stage_manifest_digest = identity.required(
+    let stage_manifest_digest = require_identity(
         "stage_manifest_digest",
         options.stage_manifest_digest.clone(),
         request_payload,
         payload,
         &trial,
     )?;
-    let crucible_run_id = identity.required(
+    let crucible_run_id = require_identity(
         "crucible_run_id",
         options.crucible_run_id.clone(),
         request_payload,
         payload,
         &trial,
     )?;
-    let source_cluster = identity.required(
+    let source_cluster = require_identity(
         "source_cluster",
         options.source_cluster.clone(),
         request_payload,
@@ -262,28 +257,28 @@ pub(crate) fn prepare_harbor_ingest(
             }
         }
     }
-    let cell_kind = identity.required(
+    let cell_kind = require_identity(
         "cell_kind",
         options.cell_kind.clone(),
         request_payload,
         payload,
         &trial,
     )?;
-    let profile_digest = identity.required(
+    let profile_digest = require_identity(
         "profile_digest",
         options.profile_digest.clone(),
         request_payload,
         payload,
         &trial,
     )?;
-    let task_digest = identity.required(
+    let task_digest = require_identity(
         "task_digest",
         options.task_digest.clone(),
         request_payload,
         payload,
         &trial,
     )?;
-    let comparison_task_digest = identity.required(
+    let comparison_task_digest = require_identity(
         "comparison_task_digest",
         options.comparison_task_digest.clone(),
         request_payload,
@@ -291,10 +286,10 @@ pub(crate) fn prepare_harbor_ingest(
         &trial,
     )?;
     let dockerfile_digest =
-        identity.required("dockerfile_digest", None, request_payload, payload, &trial)?;
+        require_identity("dockerfile_digest", None, request_payload, payload, &trial)?;
     let gateway_digest =
-        identity.required("gateway_digest", None, request_payload, payload, &trial)?;
-    let gateway_dockerfile_digest = identity.required(
+        require_identity("gateway_digest", None, request_payload, payload, &trial)?;
+    let gateway_dockerfile_digest = require_identity(
         "gateway_dockerfile_digest",
         None,
         request_payload,
@@ -302,22 +297,22 @@ pub(crate) fn prepare_harbor_ingest(
         &trial,
     )?;
     let compose_digest =
-        identity.required("compose_digest", None, request_payload, payload, &trial)?;
-    let cell_id = identity.required(
+        require_identity("compose_digest", None, request_payload, payload, &trial)?;
+    let cell_id = require_identity(
         "cell_id",
         options.cell_id.clone(),
         request_payload,
         payload,
         &trial,
     )?;
-    let cell_run_id = identity.required(
+    let cell_run_id = require_identity(
         "cell_run_id",
         options.cell_run_id.clone(),
         request_payload,
         payload,
         &trial,
     )?;
-    let task_set_digest = identity.required(
+    let task_set_digest = require_identity(
         "task_set_digest",
         options.task_set_digest.clone(),
         request_payload,
@@ -335,7 +330,7 @@ pub(crate) fn prepare_harbor_ingest(
         |field| format!("Harbor identity field {field} is contradictory"),
     )?
     .context("Harbor ingest requires task_set_size")?;
-    let retry_policy_digest = identity.required(
+    let retry_policy_digest = require_identity(
         "retry_policy_digest",
         options.retry_policy_digest.clone(),
         request_payload,
@@ -348,7 +343,7 @@ pub(crate) fn prepare_harbor_ingest(
         .as_ref()
         .map(|m| format!("{}/{}", m.provider, m.name));
     let effort_requested = candidate.reasoning_effort.clone();
-    let composition_requested = identity.resolve(
+    let composition_requested = reconcile_identity(
         "composition",
         [
             options.composition.clone(),
@@ -379,7 +374,7 @@ pub(crate) fn prepare_harbor_ingest(
         ],
         |field| format!("Harbor payload field {field} is contradictory"),
     )?;
-    let declared_agent_kwargs_digest = identity.resolve(
+    let declared_agent_kwargs_digest = reconcile_identity(
         "agent_kwargs_digest",
         [
             checked_string(request_payload, "agent_kwargs_digest")?,
@@ -395,7 +390,7 @@ pub(crate) fn prepare_harbor_ingest(
         bail!("Harbor agent_kwargs digest does not match canonical request identity");
     }
     let agent_kwargs_digest = declared_agent_kwargs_digest.unwrap_or(computed_agent_kwargs_digest);
-    let declared_agent_allowed_hosts_digest = identity.resolve(
+    let declared_agent_allowed_hosts_digest = reconcile_identity(
         "agent_allowed_hosts_digest",
         [
             checked_string(request_payload, "agent_allowed_hosts_digest")?,
@@ -413,7 +408,7 @@ pub(crate) fn prepare_harbor_ingest(
     }
     let agent_allowed_hosts_digest =
         declared_agent_allowed_hosts_digest.unwrap_or(computed_agent_allowed_hosts_digest);
-    let declared_agent_kwargs_base_digest = identity.resolve(
+    let declared_agent_kwargs_base_digest = reconcile_identity(
         "agent_kwargs_base_digest",
         [
             options.agent_kwargs_base_digest.clone(),
@@ -432,14 +427,14 @@ pub(crate) fn prepare_harbor_ingest(
     }
     let agent_kwargs_base_digest =
         declared_agent_kwargs_base_digest.unwrap_or(computed_agent_kwargs_base_digest);
-    let provider_route_resolved = identity.resolve(
+    let provider_route_resolved = reconcile_identity(
         "provider_route_resolved",
         [
             checked_string(request_payload, "provider_route_resolved")?,
             checked_string(payload, "provider_route_resolved")?,
         ],
     )?;
-    let provider_effort_resolved = identity.resolve(
+    let provider_effort_resolved = reconcile_identity(
         "provider_effort_resolved",
         [
             checked_string(request_payload, "provider_effort_resolved")?,
@@ -472,49 +467,49 @@ pub(crate) fn prepare_harbor_ingest(
             .zip(provider_route_resolved.as_deref())
             .map(|(observed, resolved)| observed == resolved)
     };
-    let composition_digest = identity.required(
+    let composition_digest = require_identity(
         "composition_digest",
         options.composition_digest.clone(),
         request_payload,
         payload,
         &trial,
     )?;
-    let context_digest = identity.required(
+    let context_digest = require_identity(
         "context_digest",
         options.context_digest.clone(),
         request_payload,
         payload,
         &trial,
     )?;
-    let context_manifest_digest = identity.required(
+    let context_manifest_digest = require_identity(
         "context_manifest_digest",
         None,
         request_payload,
         payload,
         &trial,
     )?;
-    let context_pack_digest = identity.required(
+    let context_pack_digest = require_identity(
         "context_pack_digest",
         None,
         request_payload,
         payload,
         &trial,
     )?;
-    let skill_digest = identity.required(
+    let skill_digest = require_identity(
         "skill_digest",
         options.skill_digest.clone(),
         request_payload,
         payload,
         &trial,
     )?;
-    let mcp_digest = identity.required(
+    let mcp_digest = require_identity(
         "mcp_digest",
         options.mcp_digest.clone(),
         request_payload,
         payload,
         &trial,
     )?;
-    let tool_manifest_digest = identity.resolve(
+    let tool_manifest_digest = reconcile_identity(
         "tool_manifest_digest",
         [
             options.tool_manifest_digest.clone(),
@@ -523,22 +518,22 @@ pub(crate) fn prepare_harbor_ingest(
             checked_string(&trial, "tool_manifest_digest")?,
         ],
     )?;
-    let network_mode = identity.required("network_mode", None, request_payload, payload, &trial)?;
-    let transport_network_mode = identity.required(
+    let network_mode = require_identity("network_mode", None, request_payload, payload, &trial)?;
+    let transport_network_mode = require_identity(
         "transport_network_mode",
         None,
         request_payload,
         payload,
         &trial,
     )?;
-    let network_enforcement = identity.required(
+    let network_enforcement = require_identity(
         "network_enforcement",
         None,
         request_payload,
         payload,
         &trial,
     )?;
-    let task_network_enforcement = identity.required(
+    let task_network_enforcement = require_identity(
         "task_network_enforcement",
         None,
         request_payload,
@@ -711,14 +706,11 @@ pub(crate) fn prepare_harbor_ingest(
     let mut transcript_ref = options
         .transcript_ref
         .clone()
-        .map(|value| verified_content_ref(&options.root, "transcript_ref", value))
+        .map(|value| verified_content_ref(&options.root, db_path, "transcript_ref", value))
         .transpose()?;
     for evidence in &result.evidence {
-        let actual = content_ref(&options.root, &options.root.join(&evidence.path))?;
         let expected = format!("sha256:{}@{}", evidence.sha256, evidence.path);
-        if actual != expected {
-            bail!("Harbor evidence digest mismatch for {}", evidence.path);
-        }
+        let actual = verified_content_ref(&options.root, db_path, "evidence", expected)?;
         if evidence.kind == "transcript" {
             if transcript_ref
                 .as_deref()
@@ -730,7 +722,7 @@ pub(crate) fn prepare_harbor_ingest(
         }
         evidence_refs.push(actual);
     }
-    let row_id = identity.resolve(
+    let row_id = reconcile_identity(
         "row_id",
         [
             options.row_id.clone(),
@@ -740,7 +732,7 @@ pub(crate) fn prepare_harbor_ingest(
             grader_identity_string(grader.as_ref(), "row_id"),
         ],
     )?;
-    let cohort_id = identity.resolve(
+    let cohort_id = reconcile_identity(
         "cohort_id",
         [
             options.cohort_id.clone(),
@@ -750,7 +742,7 @@ pub(crate) fn prepare_harbor_ingest(
             grader_identity_string(grader.as_ref(), "cohort_id"),
         ],
     )?;
-    let baseline_id = identity.resolve(
+    let baseline_id = reconcile_identity(
         "baseline_id",
         [
             options.baseline_id.clone(),
@@ -792,7 +784,7 @@ pub(crate) fn prepare_harbor_ingest(
             trial_status == "reliability_failure",
         )?;
     }
-    let default_resolution_source = identity.resolve(
+    let default_resolution_source = reconcile_identity(
         "default_resolution_source",
         [
             options.default_resolution_source.clone(),
@@ -801,7 +793,7 @@ pub(crate) fn prepare_harbor_ingest(
             checked_string(&trial, "default_resolution_source")?,
         ],
     )?;
-    let system_identity = identity.resolve(
+    let system_identity = reconcile_identity(
         "system_identity",
         [
             checked_string(request_payload, "system_identity")?,
@@ -954,6 +946,7 @@ fn direct_harbor_artifacts(
     trial_path: &Path,
     grader_path: Option<&Path>,
     result: &RunnerExchangeResult,
+    receipt: &CanonicalTaskReceipt,
 ) -> Result<Vec<crate::run_store::ledger::ArtifactPath>> {
     use crate::run_store::ledger::ArtifactPath;
 
@@ -988,6 +981,37 @@ fn direct_harbor_artifacts(
             media_type: Some("application/json".to_string()),
             required: true,
         });
+    }
+    if let Some(reference) = receipt.failure_detail_ref.as_deref() {
+        let (sha256, relative) = reference
+            .strip_prefix("sha256:")
+            .and_then(|value| value.split_once('@'))
+            .context("Harbor failure_detail_ref is malformed")?;
+        artifacts.push(ArtifactPath {
+            kind: "failure_detail".to_string(),
+            path: PathBuf::from(relative),
+            expected_sha256: Some(sha256.to_string()),
+            media_type: None,
+            required: true,
+        });
+    }
+    if let Some(reference) = receipt.transcript_ref.as_deref() {
+        let (sha256, relative) = reference
+            .strip_prefix("sha256:")
+            .and_then(|value| value.split_once('@'))
+            .context("Harbor transcript_ref is malformed")?;
+        let already_staged = result.evidence.iter().any(|evidence| {
+            evidence.kind == "transcript" && evidence.sha256 == sha256 && evidence.path == relative
+        });
+        if !already_staged {
+            artifacts.push(ArtifactPath {
+                kind: "transcript".to_string(),
+                path: PathBuf::from(relative),
+                expected_sha256: Some(sha256.to_string()),
+                media_type: None,
+                required: true,
+            });
+        }
     }
     for evidence in &result.evidence {
         artifacts.push(ArtifactPath {
@@ -1036,28 +1060,25 @@ fn direct_harbor_registration(
         harness_version: Some(request.candidate.harness_version.clone()),
         composition: composition.clone(),
         requested: json!({
-            "model": model,
-            "harness": request.candidate.harness,
+            "model_provider": model.map(|value| value.provider.clone()),
+            "model_name": model.map(|value| value.name.clone()),
+            "harness_name": request.candidate.harness,
             "harness_version": request.candidate.harness_version,
             "composition": composition,
         }),
     };
     let identity_digest = canonical_json_sha256(
-        &json!({
-            "crucible_run_id": receipt.crucible_run_id,
-            "source": "direct_harbor",
-            "definition": definition.definition.clone(),
-            "treatment": treatment.requested.clone(),
-        }),
+        &json!(["direct_harbor", receipt.crucible_run_id, receipt.trial_id]),
         "direct Harbor attempt identity",
     )?;
     let identity_hex = identity_digest
         .strip_prefix("sha256:")
         .unwrap_or(&identity_digest);
+    let canonical_identity = format!("direct_harbor:{identity_hex}");
     Ok(AttemptRegistration {
         identity: AttemptIdentity {
-            attempt_id: format!("direct_harbor:{}:{}", receipt.crucible_run_id, identity_hex),
-            idempotency_key: format!("direct_harbor:{}", identity_hex),
+            attempt_id: canonical_identity.clone(),
+            idempotency_key: canonical_identity,
             source: "direct_harbor".to_string(),
             benchmark_id: receipt.campaign_id.clone(),
             task_id: Some(receipt.task_id.clone()),
@@ -1065,6 +1086,15 @@ fn direct_harbor_registration(
         definition,
         treatment,
     })
+}
+
+pub(super) fn observed_harbor_reasoning_effort(
+    response_effort_attestation: Option<&str>,
+    provider_effort_resolved: Option<&str>,
+) -> Option<String> {
+    response_effort_attestation
+        .or(provider_effort_resolved)
+        .map(str::to_owned)
 }
 
 fn direct_harbor_outcome(
@@ -1095,16 +1125,31 @@ fn direct_harbor_outcome(
                     (Some(model.provider.clone()), Some(model.name.clone()))
                 })
         });
-    let usage = result
+    let cost_usd = match (
+        result.usage.as_ref().and_then(|value| value.cost_usd),
+        receipt.grader_cost_usd,
+    ) {
+        (Some(provider), Some(grader)) => Some(provider + grader),
+        (Some(provider), None) => Some(provider),
+        (None, Some(grader)) => Some(grader),
+        (None, None) => None,
+    };
+    let mut usage = result
         .usage
         .as_ref()
-        .map_or_else(UsageFields::default, |value| UsageFields {
-            input_tokens: value.input_tokens,
-            cache_tokens: value.cache_tokens,
-            output_tokens: value.output_tokens,
-            cost_usd: value.cost_usd,
-            latency_ms: Some(value.latency_ms),
+        .map_or_else(UsageFields::default, |value| {
+            let input = value.input_tokens;
+            let cache = value.cache_tokens;
+            let output = value.output_tokens;
+            UsageFields {
+                input_tokens: input,
+                cache_tokens: cache,
+                output_tokens: output,
+                latency_ms: Some(value.latency_ms),
+                ..UsageFields::default()
+            }
         });
+    usage.cost_usd = cost_usd;
     if receipt.trial_status == "reliability_failure" {
         return TerminalOutcome {
             status: "invalid".to_string(),
@@ -1115,7 +1160,10 @@ fn direct_harbor_outcome(
             retryable: result.error.as_ref().map(|error| error.retryable),
             observed_model_provider,
             observed_model_name,
-            observed_reasoning_effort: request.candidate.reasoning_effort.clone(),
+            observed_reasoning_effort: observed_harbor_reasoning_effort(
+                receipt.response_effort_attestation.as_deref(),
+                receipt.provider_effort_resolved.as_deref(),
+            ),
             observed_harness_name: Some(request.candidate.harness.clone()),
             observed_harness_version: Some(request.candidate.harness_version.clone()),
             observed_composition: Some(receipt.composition.clone()),
@@ -1133,7 +1181,10 @@ fn direct_harbor_outcome(
         quality_eligible: true,
         observed_model_provider,
         observed_model_name,
-        observed_reasoning_effort: request.candidate.reasoning_effort.clone(),
+        observed_reasoning_effort: observed_harbor_reasoning_effort(
+            receipt.response_effort_attestation.as_deref(),
+            receipt.provider_effort_resolved.as_deref(),
+        ),
         observed_harness_name: Some(request.candidate.harness.clone()),
         observed_harness_version: Some(request.candidate.harness_version.clone()),
         observed_composition: Some(receipt.composition.clone()),
@@ -1160,15 +1211,13 @@ pub(crate) fn ingest_harbor_files(
     options: &HarborIngestOptions,
     db_path: &Path,
 ) -> Result<Value> {
-    let (request, result, prepared) =
-        prepare_harbor_ingest(request_path, result_path, trial_path, grader_path, options)?;
-    let persisted = crate::run_store::persist_harbor_trial(
+    let (request, result, prepared) = prepare_harbor_ingest(
+        request_path,
+        result_path,
+        trial_path,
+        grader_path,
+        options,
         db_path,
-        &options.root,
-        &request,
-        &result,
-        &prepared.receipt,
-        &prepared.trial,
     )?;
     let registration = direct_harbor_registration(&request, &prepared.receipt, &prepared.trial)?;
     let artifacts = direct_harbor_artifacts(
@@ -1178,16 +1227,37 @@ pub(crate) fn ingest_harbor_files(
         trial_path,
         grader_path,
         &result,
+        &prepared.receipt,
     )?;
     let outcome = direct_harbor_outcome(&request, &result, &prepared.receipt, artifacts);
     crate::run_store::ledger::register_attempt(db_path, &registration)?;
-    let finalized = crate::run_store::ledger::finalize_attempt(
+    let mut persisted = None;
+    let finalized = match crate::run_store::ledger::finalize_attempt_with(
         db_path,
         &registration,
         &outcome,
         &options.root,
-        &crate::run_store::ledger::artifacts_root(db_path),
-    )?;
+        |tx| {
+            let staged = crate::run_store::ledger::query_artifact_references(
+                tx,
+                &registration.identity.attempt_id,
+            )?;
+            persisted = Some(crate::run_store::persist_harbor_trial_tx(
+                tx,
+                &options.root,
+                &staged,
+                &request,
+                &result,
+                &prepared.receipt,
+                &prepared.trial,
+            )?);
+            Ok(())
+        },
+    ) {
+        Ok(finalized) => finalized,
+        Err(error) => return Err(error.context("persisting direct Harbor result failed")),
+    };
+    let persisted = persisted.context("Harbor projection callback returned no result")?;
     let mut value = serde_json::to_value(persisted).context("serializing Harbor ingest receipt")?;
     value["attempt_id"] = Value::String(finalized.attempt_id);
     value["attempt_status"] = Value::String(finalized.status);
@@ -1411,14 +1481,31 @@ pub(super) fn content_ref(root: &Path, path: &Path) -> Result<String> {
     let relative = relative.to_string_lossy().replace('\\', "/");
     Ok(format!("sha256:{digest}@{relative}"))
 }
-fn verified_content_ref(root: &Path, field: &str, value: String) -> Result<String> {
+
+fn verified_content_ref(root: &Path, db_path: &Path, field: &str, value: String) -> Result<String> {
     validate_content_ref(field, &value)?;
     let (_, relative) = value
         .split_once('@')
         .context("content reference is missing its relative path")?;
-    let actual = content_ref(root, &root.join(relative))?;
-    if actual != value {
-        bail!("Harbor {field} does not match the referenced file digest");
+    let source = root.join(relative);
+    if source.exists() {
+        let actual = content_ref(root, &source)?;
+        if actual != value {
+            bail!("Harbor {field} does not match the referenced file digest");
+        }
+        return Ok(value);
     }
+    let digest = value
+        .strip_prefix("sha256:")
+        .and_then(|value| value.split_once('@'))
+        .map(|(digest, _)| digest)
+        .context("content reference is missing its digest")?;
+    let uri = format!("cas://sha256/{digest}");
+    crate::run_store::ledger::resolve_artifact_uri(
+        db_path,
+        &crate::run_store::ledger::artifacts_root(db_path),
+        &uri,
+    )
+    .with_context(|| format!("Harbor {field} source is absent and indexed CAS is unavailable"))?;
     Ok(value)
 }

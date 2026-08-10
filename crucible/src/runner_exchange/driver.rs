@@ -475,12 +475,8 @@ pub(super) fn execute_request(
             ));
         }
     };
-    result.provenance.started_at = started_at
-        .format(&Rfc3339)
-        .context("formatting process start")?;
-    result.provenance.finished_at = finished_at
-        .format(&Rfc3339)
-        .context("formatting process finish")?;
+    result.provenance.started_at = crate::run_store::rfc3339_millis(started_at);
+    result.provenance.finished_at = crate::run_store::rfc3339_millis(finished_at);
     if let Some(usage) = result.usage.as_mut() {
         usage.latency_ms = elapsed;
     }

@@ -1,6 +1,7 @@
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 /// Execute one stdin request with durable registration before provider work.
 ///
 /// `begin` commits the normalized registration. `finish` commits every result
@@ -109,6 +110,20 @@ fn finish_and_emit<F>(
 where
     F: FnMut(&RunnerExchangeRequest, &RunnerExchangeResult) -> Result<()>,
 {
+    let mut stdout = std::io::stdout();
+    finish_and_emit_to(&mut stdout, request, result, finish)
+}
+
+pub(super) fn finish_and_emit_to<W, F>(
+    writer: &mut W,
+    request: &RunnerExchangeRequest,
+    result: RunnerExchangeResult,
+    finish: &mut F,
+) -> Result<()>
+where
+    W: Write,
+    F: FnMut(&RunnerExchangeRequest, &RunnerExchangeResult) -> Result<()>,
+{
     if let Err(error) = finish(request, &result) {
         let failure = refusal_result(
             request,
@@ -120,10 +135,9 @@ where
         finish(request, &failure)
             .context("persisting runner exchange failure receipt")
             .with_context(|| format!("original ledger persistence failed: {error:#}"))?;
-        return emit_result(failure)
-            .with_context(|| format!("original ledger persistence failed: {error:#}"));
+        return Err(error.context("runner exchange result could not be persisted"));
     }
-    emit_result(result)
+    emit_result_to(writer, result)
 }
 
 /// Normalize a Runner Exchange request for the durable attempt ledger.
@@ -218,11 +232,10 @@ pub(crate) fn ledger_outcome(
 ) -> Result<crate::run_store::ledger::TerminalOutcome> {
     use crate::run_store::ledger::{ArtifactPath, ScoreFields, TerminalOutcome, UsageFields};
 
-    let success = result.status == ExchangeStatus::Success;
-    let (status, outcome, quality_eligible) = if success {
-        ("completed", "unknown", false)
-    } else {
-        ("invalid", "unknown", false)
+    let (status, outcome, quality_eligible) = match result.status {
+        ExchangeStatus::Success => ("completed", "unknown", false),
+        ExchangeStatus::Timeout | ExchangeStatus::ExecutionError => ("failed", "unknown", false),
+        ExchangeStatus::Refused | ExchangeStatus::MalformedOutput => ("invalid", "unknown", false),
     };
     let (failure_class, failure_code, retryable) =
         result.error.as_ref().map_or((None, None, None), |error| {
@@ -281,12 +294,17 @@ pub(crate) fn ledger_outcome(
         usage: result
             .usage
             .as_ref()
-            .map_or_else(UsageFields::default, |usage| UsageFields {
-                input_tokens: usage.input_tokens,
-                cache_tokens: usage.cache_tokens,
-                output_tokens: usage.output_tokens,
-                cost_usd: usage.cost_usd,
-                latency_ms: Some(usage.latency_ms),
+            .map_or_else(UsageFields::default, |usage| {
+                let input = usage.input_tokens;
+                let cache = usage.cache_tokens;
+                let output = usage.output_tokens;
+                UsageFields {
+                    input_tokens: input,
+                    cache_tokens: cache,
+                    output_tokens: output,
+                    cost_usd: usage.cost_usd,
+                    latency_ms: Some(usage.latency_ms),
+                }
             }),
         decision: None,
         started_at: Some(result.provenance.started_at.clone()),
@@ -305,16 +323,47 @@ pub(crate) fn ledger_outcome(
         missing_artifacts: Vec::new(),
     })
 }
+/// Finalize the normalized attempt and compatibility envelope atomically.
+pub(crate) fn finalize_and_project(
+    db_path: &Path,
+    root: &Path,
+    request: &RunnerExchangeRequest,
+    result: &RunnerExchangeResult,
+) -> Result<()> {
+    let registration = ledger_registration(request)?;
+    let outcome = ledger_outcome(result)?;
+    crate::run_store::ledger::finalize_attempt_with(
+        db_path,
+        &registration,
+        &outcome,
+        root,
+        |tx| {
+            crate::run_store::persist_runner_exchange_projection_tx(
+                tx,
+                &registration,
+                request,
+                result,
+            )?;
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
 
-fn emit_result(result: RunnerExchangeResult) -> Result<()> {
-    serde_json::to_writer_pretty(std::io::stdout(), &result)
+fn emit_result_to<W: Write>(writer: &mut W, result: RunnerExchangeResult) -> Result<()> {
+    serde_json::to_writer_pretty(&mut *writer, &result)
         .context("serializing runner exchange result")?;
-    println!();
+    writeln!(writer).context("writing runner exchange result")?;
     if result.status == ExchangeStatus::Success {
         Ok(())
     } else {
         bail!("runner exchange finished with status {:?}", result.status)
     }
+}
+
+fn emit_result(result: RunnerExchangeResult) -> Result<()> {
+    let mut stdout = std::io::stdout();
+    emit_result_to(&mut stdout, result)
 }
 
 fn fallback_request(seed: Option<&[u8]>) -> RunnerExchangeRequest {

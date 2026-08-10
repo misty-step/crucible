@@ -1,0 +1,1076 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rusqlite::{params, Connection};
+use serde_json::{Map, Value};
+
+use super::artifacts::{cas_path, copy_cas_object, hash_file};
+use super::maintenance::{install_restore_targets_selected, load_backup, BackupManifest};
+use super::model::{definition_material, validate_terminal};
+use super::*;
+
+fn scratch(tag: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("crucible-ledger-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn registration(_root: &Path) -> AttemptRegistration {
+    AttemptRegistration {
+        identity: AttemptIdentity {
+            attempt_id: "attempt-1".to_string(),
+            idempotency_key: "key-1".to_string(),
+            source: "test".to_string(),
+            benchmark_id: "bench".to_string(),
+            task_id: Some("task".to_string()),
+        },
+        definition: NormalizedDefinition {
+            eval_id: "eval".to_string(),
+            schema_version: Some("v1".to_string()),
+            definition: serde_json::json!({"b": 2, "a": 1}),
+            source_repo: Some("misty-step/crucible".to_string()),
+            source_revision: Some("0123456789abcdef".to_string()),
+        },
+        treatment: RequestedTreatment {
+            model_provider: Some("provider".to_string()),
+            model_name: Some("model".to_string()),
+            reasoning_effort: None,
+            harness_name: Some("harness".to_string()),
+            harness_version: None,
+            composition: Some("full".to_string()),
+            requested: serde_json::json!({"model_name":"model"}),
+        },
+    }
+}
+
+fn completed(root: &Path) -> TerminalOutcome {
+    let artifact = root.join("evidence.txt");
+    fs::write(&artifact, b"durable evidence").unwrap();
+    TerminalOutcome {
+        status: "completed".to_string(),
+        outcome: "pass".to_string(),
+        quality_eligible: true,
+        observed_composition: Some("full".to_string()),
+        judge_calibration_status: Some("unlocked".to_string()),
+        score: ScoreFields {
+            metric: Some("pass_rate".to_string()),
+            successes: Some(1),
+            sample_size: Some(1),
+            point: Some(1.0),
+            lower: Some(0.2),
+            upper: Some(1.0),
+            confidence: Some(0.95),
+            interval_method: Some("wilson".to_string()),
+        },
+        usage: UsageFields {
+            input_tokens: Some(10),
+            cache_tokens: Some(2),
+            output_tokens: Some(3),
+            cost_usd: Some(0.25),
+            latency_ms: Some(100),
+        },
+        decision: Some("ship".to_string()),
+        artifacts: vec![ArtifactPath {
+            kind: "evidence".to_string(),
+            path: PathBuf::from("evidence.txt"),
+            expected_sha256: None,
+            media_type: Some("text/plain".to_string()),
+            required: true,
+        }],
+        ..TerminalOutcome::default()
+    }
+}
+fn manifest_replay_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+    let root = scratch(tag);
+    let db = root.join("ledger.sqlite");
+    let source_root = root.join("source");
+    fs::create_dir_all(&source_root).unwrap();
+    let evidence = source_root.join("evidence.txt");
+    fs::write(&evidence, b"replay evidence").unwrap();
+    let (hash, _) = hash_file(&evidence).unwrap();
+    let manifest = serde_json::json!({
+        "schema_version": IMPORT_SCHEMA,
+        "definitions": [{"eval_id":"eval","definition":{"x":1}}],
+        "treatments": [{"name":"default","requested":{"model_name":"model"}}],
+        "attempts": [{
+            "attempt_id":"replay-attempt",
+            "idempotency_key":"replay-key",
+            "definition":"eval",
+            "treatment":"default",
+            "source":"test",
+            "benchmark_id":"bench",
+            "status":"completed",
+            "outcome":"pass",
+            "quality_eligible":true,
+            "score":{"successes":1,"sample_size":1,"point":1.0},
+            "artifacts":[{"kind":"evidence","path":"evidence.txt","sha256":format!("sha256:{hash}"),"media_type":"text/plain"}]
+        }]
+    });
+    let manifest_path = root.join("manifest.json");
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    import_manifest(&db, &manifest_path, &source_root).unwrap();
+    let cas_object = cas_path(&artifacts_root(&db), &hash).unwrap();
+    (root, db, source_root, manifest_path, cas_object)
+}
+
+#[test]
+fn registration_commits_and_terminal_retry_is_idempotent() {
+    let root = scratch("retry");
+    let db = root.join("ledger.sqlite");
+    let registration = registration(&root);
+    register_attempt(&db, &registration).unwrap();
+    let outcome = completed(&root);
+    let first = finalize_attempt(&db, &registration, &outcome, &root).unwrap();
+    let second = finalize_attempt(&db, &registration, &outcome, &root).unwrap();
+    assert!(!first.reused);
+    assert!(second.reused);
+    assert_eq!(first.record_digest, second.record_digest);
+}
+
+#[test]
+fn invalid_attempts_cannot_enter_quality_denominators() {
+    let root = scratch("invalid-quality");
+    let db = root.join("ledger.sqlite");
+    let registration = registration(&root);
+    register_attempt(&db, &registration).unwrap();
+    let invalid = TerminalOutcome {
+        status: "invalid".to_string(),
+        outcome: "unknown".to_string(),
+        quality_eligible: true,
+        failure_class: Some("infrastructure".to_string()),
+        failure_code: Some("provider_timeout".to_string()),
+        retryable: Some(true),
+        score: ScoreFields {
+            sample_size: Some(1),
+            point: Some(1.0),
+            ..ScoreFields::default()
+        },
+        ..TerminalOutcome::default()
+    };
+    let error = finalize_attempt(&db, &registration, &invalid, &root).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("failure metadata is incompatible with quality-eligible attempts"));
+}
+
+#[test]
+fn wrong_artifact_digest_rolls_back_import_without_rows() {
+    let root = scratch("digest");
+    let db = root.join("ledger.sqlite");
+    fs::write(root.join("evidence.txt"), b"evidence").unwrap();
+    let manifest = serde_json::json!({
+        "schema_version": IMPORT_SCHEMA,
+        "definitions": [{"eval_id":"eval","definition":{"x":1}}],
+        "treatments": [{"name":"default","requested":{"model_name":"model"}}],
+        "attempts": [{
+            "attempt_id":"a","idempotency_key":"k","definition":"eval","treatment":"default",
+            "source":"test","benchmark_id":"b","status":"completed","outcome":"pass","quality_eligible":true,
+            "artifacts":[{"kind":"evidence","path":"evidence.txt","sha256":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}]
+        }]
+    });
+    let path = root.join("manifest.json");
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert!(import_manifest(&db, &path, &root).is_err());
+    if db.exists() {
+        let conn = Connection::open(db).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM eval_attempts", [], |row| row.get(0))
+            .unwrap_or(0);
+        assert_eq!(count, 0);
+    }
+}
+#[test]
+fn failed_import_reports_orphaned_cas_artifacts() {
+    let root = scratch("failed-import-orphan");
+    let db = root.join("ledger.sqlite");
+    let evidence = root.join("evidence.txt");
+    fs::write(&evidence, b"orphan evidence").unwrap();
+    let (hash, _) = hash_file(&evidence).unwrap();
+    register_attempt(&db, &registration(&root)).unwrap();
+    let manifest = serde_json::json!({
+        "schema_version": IMPORT_SCHEMA,
+        "definitions": [{"eval_id":"eval","definition":{"x":1}}],
+        "treatments": [{"name":"default","requested":{"model_name":"model"}}],
+        "attempts": [
+            {
+                "attempt_id":"import-a","idempotency_key":"import-key-a","definition":"eval","treatment":"default",
+                "source":"test","benchmark_id":"bench","status":"completed","outcome":"pass","quality_eligible":true,
+                "score":{"successes":1,"sample_size":1,"point":1.0},
+                "artifacts":[{"kind":"evidence","path":"evidence.txt","sha256":format!("sha256:{hash}")}]
+            },
+            {
+                "attempt_id":"import-b","idempotency_key":"import-key-b","definition":"eval","treatment":"default",
+                "source":"test","benchmark_id":"bench","status":"invalid","outcome":"unknown","quality_eligible":false
+            }
+        ]
+    });
+    let manifest_path = root.join("manifest.json");
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert!(import_manifest(&db, &manifest_path, &root).is_err());
+    let report = verify(&db, Some(&artifacts_root(&db))).unwrap();
+    assert!(!report.ok);
+    assert_eq!(report.orphan_objects, vec![hash]);
+}
+
+#[test]
+fn list_filters_every_operational_attempt_dimension() {
+    let root = scratch("filters");
+    let db = root.join("ledger.sqlite");
+    let registration = registration(&root);
+    register_attempt(&db, &registration).unwrap();
+    finalize_attempt(&db, &registration, &completed(&root), &root).unwrap();
+
+    let mut failed_registration = registration.clone();
+    failed_registration.identity.attempt_id = "attempt-2".to_string();
+    failed_registration.identity.idempotency_key = "key-2".to_string();
+    register_attempt(&db, &failed_registration).unwrap();
+    let failed = TerminalOutcome {
+        status: "invalid".to_string(),
+        outcome: "unknown".to_string(),
+        quality_eligible: false,
+        failure_class: Some("infrastructure".to_string()),
+        failure_code: Some("provider_timeout".to_string()),
+        ..TerminalOutcome::default()
+    };
+    finalize_attempt(&db, &failed_registration, &failed, &root).unwrap();
+
+    let list = list_attempts(
+        &db,
+        &AttemptListFilter {
+            eval_id: Some("eval".to_string()),
+            benchmark_id: Some("bench".to_string()),
+            task_id: Some("task".to_string()),
+            model: Some("model".to_string()),
+            harness: Some("harness".to_string()),
+            composition: Some("full".to_string()),
+            source: Some("test".to_string()),
+            status: Some("completed".to_string()),
+            outcome: Some("pass".to_string()),
+            judge_calibration_status: Some("unlocked".to_string()),
+            min_score: Some(0.9),
+            max_score: Some(1.0),
+            decision: Some("shi".to_string()),
+            min_cost_usd: Some(0.2),
+            max_cost_usd: Some(0.3),
+            source_repo: Some("misty-step/crucible".to_string()),
+            source_revision: Some("0123456789abcdef".to_string()),
+            quality_eligible: Some(true),
+            ..AttemptListFilter::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(list.attempts.len(), 1);
+    let attempt = &list.attempts[0];
+    assert_eq!(attempt.composition.as_deref(), Some("full"));
+    assert_eq!(
+        attempt.judge_calibration_status.as_deref(),
+        Some("unlocked")
+    );
+    assert_eq!(attempt.score, Some(1.0));
+    assert_eq!(attempt.cost_usd, Some(0.25));
+    assert_eq!(attempt.decision.as_deref(), Some("ship"));
+    assert_eq!(attempt.source_repo.as_deref(), Some("misty-step/crucible"));
+
+    let failures = list_attempts(
+        &db,
+        &AttemptListFilter {
+            failure_class: Some("infrastructure".to_string()),
+            ..AttemptListFilter::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(failures.attempts.len(), 1);
+    assert_eq!(
+        failures.attempts[0].failure_code.as_deref(),
+        Some("provider_timeout")
+    );
+}
+
+#[test]
+fn requested_and_observed_identity_filters_do_not_alias() {
+    let root = scratch("identity-attribution");
+    let db = root.join("ledger.sqlite");
+    let mut registration = registration(&root);
+    registration.treatment.model_name = Some("requested-model".to_string());
+    registration.treatment.harness_name = Some("requested-harness".to_string());
+    registration.treatment.composition = Some("requested-composition".to_string());
+    register_attempt(&db, &registration).unwrap();
+    let mut outcome = completed(&root);
+    outcome.observed_model_name = Some("observed-model".to_string());
+    outcome.observed_harness_name = Some("observed-harness".to_string());
+    outcome.observed_composition = Some("observed-composition".to_string());
+    finalize_attempt(&db, &registration, &outcome, &root).unwrap();
+
+    let all = list_attempts(&db, &AttemptListFilter::default()).unwrap();
+    assert_eq!(all.attempts.len(), 1);
+    let row = &all.attempts[0];
+    assert_eq!(row.model.as_deref(), Some("requested-model"));
+    assert_eq!(row.harness.as_deref(), Some("requested-harness"));
+    assert_eq!(row.composition.as_deref(), Some("requested-composition"));
+    assert_eq!(row.observed_model.as_deref(), Some("observed-model"));
+    assert_eq!(row.observed_harness.as_deref(), Some("observed-harness"));
+    assert_eq!(
+        row.observed_composition.as_deref(),
+        Some("observed-composition")
+    );
+
+    assert_eq!(
+        list_attempts(
+            &db,
+            &AttemptListFilter {
+                model: Some("requested-model".to_string()),
+                ..AttemptListFilter::default()
+            }
+        )
+        .unwrap()
+        .attempts
+        .len(),
+        1
+    );
+    assert_eq!(
+        list_attempts(
+            &db,
+            &AttemptListFilter {
+                model: Some("observed-model".to_string()),
+                ..AttemptListFilter::default()
+            }
+        )
+        .unwrap()
+        .attempts
+        .len(),
+        0
+    );
+    assert_eq!(
+        list_attempts(
+            &db,
+            &AttemptListFilter {
+                observed_model: Some("observed-model".to_string()),
+                observed_harness: Some("observed-harness".to_string()),
+                observed_composition: Some("observed-composition".to_string()),
+                ..AttemptListFilter::default()
+            }
+        )
+        .unwrap()
+        .attempts
+        .len(),
+        1
+    );
+}
+#[test]
+fn list_preserves_fractional_millisecond_bounds_and_order() {
+    let root = scratch("fractional-time");
+    let db = root.join("ledger.sqlite");
+    for millis in ["900", "500", "100"] {
+        let mut registration = registration(&root);
+        registration.identity.attempt_id = format!("attempt-{millis}");
+        registration.identity.idempotency_key = format!("key-{millis}");
+        register_attempt(&db, &registration).unwrap();
+        let mut outcome = completed(&root);
+        outcome.started_at = Some(format!("1970-01-01T00:00:00.{millis}Z"));
+        finalize_attempt(&db, &registration, &outcome, &root).unwrap();
+    }
+    let bounded = list_attempts(
+        &db,
+        &AttemptListFilter {
+            from_unix_ms: Some(500),
+            until_unix_ms: Some(900),
+            ..AttemptListFilter::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        bounded
+            .attempts
+            .iter()
+            .map(|attempt| attempt.attempt_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["attempt-900", "attempt-500"]
+    );
+    let exact = list_attempts(
+        &db,
+        &AttemptListFilter {
+            from_unix_ms: Some(900),
+            until_unix_ms: Some(900),
+            ..AttemptListFilter::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(exact.attempts[0].attempt_id, "attempt-900");
+    let lower = list_attempts(
+        &db,
+        &AttemptListFilter {
+            until_unix_ms: Some(100),
+            ..AttemptListFilter::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(lower.attempts[0].attempt_id, "attempt-100");
+}
+
+#[test]
+fn sanitized_identity_digests_match_and_storage_redacts_named_credentials() {
+    let root = scratch("secret-identity");
+    let db = root.join("ledger.sqlite");
+    let keys = [
+        "OPENROUTER_API_KEY",
+        "x-api-key",
+        "api-key",
+        "access-token",
+        "auth-token",
+        "client_secret",
+        "private_key",
+        "cookie",
+        "authorization",
+        "password",
+        "secret",
+        "token",
+    ];
+    let first_values = keys
+        .iter()
+        .map(|key| ((*key).to_string(), Value::String(format!("alpha-{key}"))))
+        .collect::<Map<_, _>>();
+    let second_values = keys
+        .iter()
+        .map(|key| ((*key).to_string(), Value::String(format!("beta-{key}"))))
+        .collect::<Map<_, _>>();
+    let mut first = registration(&root);
+    first.definition.definition = Value::Object(first_values);
+    first.treatment.requested = Value::Object(
+        keys.iter()
+            .map(|key| ((*key).to_string(), Value::String(format!("alpha-{key}"))))
+            .collect(),
+    );
+    let mut second = first.clone();
+    second.identity.attempt_id = "attempt-2".to_string();
+    second.identity.idempotency_key = "key-2".to_string();
+    second.definition.definition = Value::Object(second_values);
+    second.treatment.requested = Value::Object(
+        keys.iter()
+            .map(|key| ((*key).to_string(), Value::String(format!("beta-{key}"))))
+            .collect(),
+    );
+    let first_row = register_attempt(&db, &first).unwrap();
+    let second_row = register_attempt(&db, &second).unwrap();
+    assert_eq!(first_row.definition_digest, second_row.definition_digest);
+    assert_eq!(first_row.treatment_digest, second_row.treatment_digest);
+    let conn = Connection::open(&db).unwrap();
+    let definition_json: String = conn
+        .query_row(
+            "SELECT definition_json FROM eval_definitions WHERE definition_digest = ?1",
+            params![first_row.definition_digest],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let treatment_json: String = conn
+        .query_row(
+            "SELECT requested_json FROM eval_treatments WHERE treatment_digest = ?1",
+            params![first_row.treatment_digest],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!definition_json.contains("alpha-") && !definition_json.contains("beta-"));
+    assert!(!treatment_json.contains("alpha-") && !treatment_json.contains("beta-"));
+    for raw in [definition_json, treatment_json] {
+        let value: Value = serde_json::from_str(&raw).unwrap();
+        for key in keys {
+            assert_eq!(
+                value.get(key),
+                Some(&Value::String("[REDACTED]".to_string()))
+            );
+        }
+    }
+}
+
+#[test]
+fn system_prompt_changes_definition_digest() {
+    let root = scratch("system-prompt-identity");
+    let mut first = registration(&root).definition;
+    first.definition = serde_json::json!({"system_prompt": "prompt-one"});
+    let mut second = first.clone();
+    second.definition = serde_json::json!({"system_prompt": "prompt-two"});
+    assert_ne!(
+        definition_material(&first).unwrap().0,
+        definition_material(&second).unwrap().0
+    );
+}
+
+#[test]
+fn reconciled_lost_record_matches_failure_columns() {
+    let root = scratch("reconcile-record");
+    let db = root.join("ledger.sqlite");
+    register_attempt(&db, &registration(&root)).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE eval_attempts SET updated_at_unix_ms = 0 WHERE attempt_id = 'attempt-1'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    assert_eq!(reconcile_stale_attempts(&db, 1).unwrap(), 1);
+    let conn = Connection::open(&db).unwrap();
+    let (status, outcome, quality_eligible, failure_class, failure_code, retryable, raw): (
+        String,
+        String,
+        i64,
+        String,
+        String,
+        i64,
+        String,
+    ) = conn
+        .query_row(
+            "SELECT status, outcome, quality_eligible, failure_class,
+                        failure_code, retryable, record_json
+                 FROM eval_attempts WHERE attempt_id = 'attempt-1'",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .unwrap();
+    let record: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(status, "lost");
+    assert_eq!(outcome, "unknown");
+    assert_eq!(quality_eligible, 0);
+    assert_eq!(failure_class, "infrastructure");
+    assert_eq!(failure_code, "stale_attempt");
+    assert_eq!(retryable, 1);
+    assert_eq!(record["status"], "lost");
+    assert_eq!(record["outcome"], "unknown");
+    assert_eq!(record["quality_eligible"], false);
+    assert_eq!(record["failure_class"], "infrastructure");
+    assert_eq!(record["failure_code"], "stale_attempt");
+    assert_eq!(record["retryable"], true);
+}
+
+#[test]
+fn stale_reconciliation_skips_row_when_conditional_update_changes_nothing() {
+    let root = scratch("reconcile-concurrent-terminal");
+    let db = root.join("ledger.sqlite");
+    register_attempt(&db, &registration(&root)).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reconcile_race BEFORE UPDATE OF record_digest ON eval_attempts
+         WHEN OLD.attempt_id = 'attempt-1' AND OLD.status = 'registered'
+         BEGIN
+             SELECT RAISE(IGNORE);
+         END;",
+    )
+    .unwrap();
+    drop(conn);
+
+    assert_eq!(reconcile_stale_attempts(&db, 1).unwrap(), 0);
+    let conn = Connection::open(&db).unwrap();
+    let (status, event_count, lost_events): (String, i64, i64) = conn
+        .query_row(
+            "SELECT status,
+                    (SELECT COUNT(*) FROM eval_attempt_events
+                     WHERE attempt_id = 'attempt-1'),
+                    (SELECT COUNT(*) FROM eval_attempt_events
+                     WHERE attempt_id = 'attempt-1' AND status = 'lost')
+             FROM eval_attempts WHERE attempt_id = 'attempt-1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(status, "registered");
+    assert_eq!(event_count, 1);
+    assert_eq!(lost_events, 0);
+}
+#[test]
+fn terminal_validation_rejects_missing_failures_and_invalid_scores() {
+    let missing_failure = TerminalOutcome {
+        status: "failed".to_string(),
+        outcome: "unknown".to_string(),
+        ..TerminalOutcome::default()
+    };
+    assert!(validate_terminal(&missing_failure)
+        .unwrap_err()
+        .to_string()
+        .contains("failure class and code"));
+    let mut denominator = missing_failure.clone();
+    denominator.failure_class = Some("provider".to_string());
+    denominator.failure_code = Some("timeout".to_string());
+    denominator.score.successes = Some(1);
+    denominator.score.sample_size = Some(1);
+    assert!(validate_terminal(&denominator)
+        .unwrap_err()
+        .to_string()
+        .contains("must not carry score fields"));
+    let mut failure_metadata = TerminalOutcome {
+        status: "completed".to_string(),
+        outcome: "pass".to_string(),
+        quality_eligible: true,
+        score: ScoreFields {
+            successes: Some(1),
+            sample_size: Some(1),
+            point: Some(1.0),
+            ..ScoreFields::default()
+        },
+        ..TerminalOutcome::default()
+    };
+    failure_metadata.failure_class = Some("provider".to_string());
+    assert!(validate_terminal(&failure_metadata)
+        .unwrap_err()
+        .to_string()
+        .contains("failure metadata"));
+    let mut bad_score = TerminalOutcome {
+        status: "completed".to_string(),
+        outcome: "fail".to_string(),
+        score: ScoreFields {
+            successes: Some(2),
+            sample_size: Some(1),
+            point: Some(1.0),
+            ..ScoreFields::default()
+        },
+        ..TerminalOutcome::default()
+    };
+    assert!(validate_terminal(&bad_score)
+        .unwrap_err()
+        .to_string()
+        .contains("must not exceed"));
+    bad_score.score.successes = Some(1);
+    bad_score.score.lower = Some(0.9);
+    bad_score.score.upper = Some(0.8);
+    bad_score.score.confidence = Some(0.95);
+    bad_score.score.interval_method = Some("wilson".to_string());
+    assert!(validate_terminal(&bad_score)
+        .unwrap_err()
+        .to_string()
+        .contains("lower bound"));
+    bad_score.score.lower = Some(0.0);
+    bad_score.score.upper = Some(1.0);
+    bad_score.usage.cost_usd = Some(-0.1);
+    assert!(validate_terminal(&bad_score)
+        .unwrap_err()
+        .to_string()
+        .contains("cost_usd"));
+}
+
+#[test]
+fn duplicate_artifact_links_deduplicate_and_conflicts_fail() {
+    let root = scratch("artifact-dedupe");
+    let db = root.join("ledger.sqlite");
+    let registration = registration(&root);
+    register_attempt(&db, &registration).unwrap();
+    let mut outcome = completed(&root);
+    outcome.artifacts.push(outcome.artifacts[0].clone());
+    let finalized = finalize_attempt(&db, &registration, &outcome, &root).unwrap();
+    assert_eq!(finalized.artifacts.len(), 1);
+
+    let mut conflicting_registration = registration.clone();
+    conflicting_registration.identity.attempt_id = "attempt-2".to_string();
+    conflicting_registration.identity.idempotency_key = "key-2".to_string();
+    register_attempt(&db, &conflicting_registration).unwrap();
+    let mut conflicting = completed(&root);
+    let mut conflicting_artifact = conflicting.artifacts[0].clone();
+    conflicting_artifact.media_type = Some("application/json".to_string());
+    conflicting.artifacts.push(conflicting_artifact);
+    assert!(
+        finalize_attempt(&db, &conflicting_registration, &conflicting, &root)
+            .unwrap_err()
+            .to_string()
+            .contains("conflicting duplicate metadata")
+    );
+}
+
+#[test]
+fn cas_writer_does_not_remove_another_temporary_object() {
+    let root = scratch("cas-temp");
+    let source = root.join("source.txt");
+    let cas = root.join("cas");
+    fs::write(&source, b"cas bytes").unwrap();
+    let (hash, _) = hash_file(&source).unwrap();
+    let object = cas_path(&cas, &hash).unwrap();
+    fs::create_dir_all(object.parent().unwrap()).unwrap();
+    let other_writer = object.with_file_name(format!(".{}.tmp-{}", &hash[2..], std::process::id()));
+    fs::write(&other_writer, b"other writer").unwrap();
+    copy_cas_object(&source, &cas, None, None).unwrap();
+    assert_eq!(fs::read(&other_writer).unwrap(), b"other writer");
+}
+
+#[test]
+fn zero_artifact_finalization_does_not_require_source_root() {
+    let root = scratch("zero-artifacts");
+    let db = root.join("ledger.sqlite");
+    let registration = registration(&root);
+    register_attempt(&db, &registration).unwrap();
+    let mut outcome = completed(&root);
+    outcome.artifacts.clear();
+    let source_root = root.join("deleted-source-root");
+    let finalized = finalize_attempt(&db, &registration, &outcome, &source_root).unwrap();
+    assert!(!finalized.reused);
+    assert!(finalized.artifacts.is_empty());
+}
+
+#[test]
+fn terminal_replay_uses_persisted_artifacts_after_source_deletion() {
+    let root = scratch("terminal-replay");
+    let db = root.join("ledger.sqlite");
+    let registration = registration(&root);
+    register_attempt(&db, &registration).unwrap();
+    let outcome = completed(&root);
+    let first = finalize_attempt(&db, &registration, &outcome, &root).unwrap();
+    fs::remove_file(root.join("evidence.txt")).unwrap();
+    let second = finalize_attempt(&db, &registration, &outcome, &root).unwrap();
+    assert!(second.reused);
+    assert_eq!(second.record_digest, first.record_digest);
+    assert_eq!(second.artifacts, first.artifacts);
+    let mut conflict = outcome;
+    conflict.outcome = "fail".to_string();
+    conflict.score.point = Some(0.0);
+    assert!(finalize_attempt(&db, &registration, &conflict, &root).is_err());
+}
+#[test]
+fn terminal_replay_rejects_deleted_cas_object() {
+    let root = scratch("terminal-replay-missing-cas");
+    let db = root.join("ledger.sqlite");
+    let registration = registration(&root);
+    register_attempt(&db, &registration).unwrap();
+    let outcome = completed(&root);
+    let finalized = finalize_attempt(&db, &registration, &outcome, &root).unwrap();
+    let cas_object = cas_path(&artifacts_root(&db), &finalized.artifacts[0].sha256).unwrap();
+    fs::remove_file(root.join("evidence.txt")).unwrap();
+    fs::remove_file(&cas_object).unwrap();
+    let error = finalize_attempt(&db, &registration, &outcome, &root).unwrap_err();
+    assert!(error.to_string().contains("verifying stored artifact"));
+}
+
+#[test]
+fn terminal_replay_rejects_corrupt_cas_object() {
+    let root = scratch("terminal-replay-corrupt-cas");
+    let db = root.join("ledger.sqlite");
+    let registration = registration(&root);
+    register_attempt(&db, &registration).unwrap();
+    let outcome = completed(&root);
+    let finalized = finalize_attempt(&db, &registration, &outcome, &root).unwrap();
+    let cas_object = cas_path(&artifacts_root(&db), &finalized.artifacts[0].sha256).unwrap();
+    fs::remove_file(root.join("evidence.txt")).unwrap();
+    fs::write(&cas_object, b"corrupt terminal replay").unwrap();
+    let error = finalize_attempt(&db, &registration, &outcome, &root).unwrap_err();
+    assert!(error.to_string().contains("verifying stored artifact"));
+    assert!(error.to_string().contains("corrupt"));
+}
+
+#[test]
+fn manifest_replay_reuses_verified_cas_when_source_is_deleted() {
+    let (_root, db, source_root, manifest_path, cas_object) =
+        manifest_replay_fixture("manifest-replay");
+    fs::remove_dir_all(&source_root).unwrap();
+    let report = import_manifest(&db, &manifest_path, &source_root).unwrap();
+    assert_eq!(report.reused, 1);
+    assert!(cas_object.exists());
+}
+
+#[test]
+fn manifest_replay_rejects_corrupt_cas_when_source_is_deleted() {
+    let (_root, db, source_root, manifest_path, cas_object) =
+        manifest_replay_fixture("manifest-replay-corrupt");
+    fs::remove_dir_all(&source_root).unwrap();
+    fs::write(&cas_object, b"corrupt replay evidence").unwrap();
+    let error = import_manifest(&db, &manifest_path, &source_root).unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("CAS object"), "{message}");
+    assert!(message.contains("corrupt"), "{message}");
+}
+
+#[test]
+fn manifest_replay_rejects_missing_cas_when_source_is_deleted() {
+    let (_root, db, source_root, manifest_path, cas_object) =
+        manifest_replay_fixture("manifest-replay-missing");
+    fs::remove_dir_all(&source_root).unwrap();
+    fs::remove_file(&cas_object).unwrap();
+    let error = import_manifest(&db, &manifest_path, &source_root).unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("canonical CAS object"), "{message}");
+}
+
+#[test]
+fn malformed_sqlite_cas_digest_is_reported_without_path_panic() {
+    let root = scratch("malformed-cas");
+    let db = root.join("ledger.sqlite");
+    let cas = root.join("cas");
+    register_attempt(&db, &registration(&root)).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "INSERT INTO eval_artifacts(sha256, size_bytes, media_type, cas_uri, created_at_unix_ms)
+             VALUES ('not-a-digest', 0, 'text/plain', 'cas://sha256/not-a-digest', 0)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let report = verify(&db, Some(&cas)).unwrap();
+    assert!(!report.ok);
+    assert!(report
+        .corrupt_objects
+        .iter()
+        .any(|entry| entry.contains("not-a-digest")));
+    assert!(backup(&db, &cas, &root.join("backup")).is_err());
+}
+
+#[test]
+fn manifest_treatment_aliases_and_definition_metadata_are_unambiguous() {
+    let root = scratch("manifest-identity");
+    let db = root.join("ledger.sqlite");
+    fs::write(root.join("evidence.txt"), b"evidence").unwrap();
+    let manifest = serde_json::json!({
+        "schema_version": IMPORT_SCHEMA,
+        "definitions": [
+            {"eval_id":"eval-a","definition":{"x":1}},
+            {"eval_id":"eval-b","definition":{"x":1}}
+        ],
+        "treatments": [
+            {"name":"alias-a","requested":{"model_name":"model"}},
+            {"name":"alias-b","requested":{"model_name":"model"}}
+        ],
+        "attempts": [
+            {"attempt_id":"a","idempotency_key":"ka","definition":"eval-a","treatment":"alias-a","source":"test","benchmark_id":"b","status":"completed","outcome":"pass","quality_eligible":true,"score":{"successes":1,"sample_size":1,"point":1.0},"artifacts":[{"kind":"evidence","path":"evidence.txt"}]},
+            {"attempt_id":"b","idempotency_key":"kb","definition":"eval-b","treatment":"alias-b","source":"test","benchmark_id":"b","status":"completed","outcome":"pass","quality_eligible":true,"score":{"successes":1,"sample_size":1,"point":1.0},"artifacts":[{"kind":"evidence","path":"evidence.txt"}]}
+        ]
+    });
+    let manifest_path = root.join("manifest.json");
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let report = import_manifest(&db, &manifest_path, &root).unwrap();
+    assert_eq!(report.imported, 2);
+    let conn = Connection::open(&db).unwrap();
+    let treatment_count: i64 = conn
+        .query_row("SELECT count(*) FROM eval_treatments", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(treatment_count, 1);
+}
+
+#[test]
+fn restore_rejects_overlapping_targets_before_staging() {
+    let root = scratch("restore-overlap");
+    let db = root.join("ledger.sqlite");
+    let cas = artifacts_root(&db);
+    let registration = registration(&root);
+    register_attempt(&db, &registration).unwrap();
+    finalize_attempt(&db, &registration, &completed(&root), &root).unwrap();
+    let backup_dir = root.join("backup");
+    backup(&db, &cas, &backup_dir).unwrap();
+
+    let equal = root.join("equal");
+    assert!(restore(&backup_dir, &equal, &equal).is_err());
+    assert!(!equal.exists());
+    let nested = root.join("nested");
+    assert!(restore(&backup_dir, &nested.join("ledger.sqlite"), &nested).is_err());
+    assert!(!nested.exists());
+}
+
+#[test]
+fn restore_rolls_back_first_install_when_database_install_fails() {
+    let root = scratch("restore-rollback");
+    let db_stage = root.join("db-stage");
+    let artifacts_stage = root.join("artifacts-stage");
+    let staged_artifacts = artifacts_stage.join("artifacts");
+    let staged_db = db_stage.join("ledger.sqlite");
+    fs::create_dir_all(&staged_artifacts).unwrap();
+    fs::create_dir_all(&db_stage).unwrap();
+    fs::write(staged_artifacts.join("object"), b"bytes").unwrap();
+    fs::write(&staged_db, b"database").unwrap();
+    let artifacts = root.join("artifacts");
+    let db_target = root.join("db-target");
+    fs::create_dir_all(&db_target).unwrap();
+    let error = install_restore_targets_selected(
+        &staged_db,
+        &staged_artifacts,
+        &db_target,
+        &artifacts,
+        true,
+        true,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("installing restored database"));
+    assert!(!artifacts.exists());
+    assert!(db_target.is_dir());
+    assert!(!db_stage.exists());
+    assert!(!artifacts_stage.exists());
+}
+
+#[test]
+fn identical_manifest_import_reuses_terminal_attempt() {
+    let root = scratch("import-reuse");
+    let db = root.join("ledger.sqlite");
+    fs::write(root.join("evidence.txt"), b"evidence").unwrap();
+    let manifest = serde_json::json!({
+        "schema_version": IMPORT_SCHEMA,
+        "definitions": [{"eval_id":"eval","definition":{"x":1}}],
+        "treatments": [{"name":"default","requested":{"model_name":"model","harness_name":"harness"}}],
+        "attempts": [{
+            "attempt_id":"a","idempotency_key":"k","definition":"eval","treatment":"default",
+            "source":"test","benchmark_id":"b","status":"completed","outcome":"pass","quality_eligible":true,
+            "score":{"metric":"pass_rate","successes":1,"sample_size":1,"point":1.0},
+            "artifacts":[{"kind":"evidence","path":"evidence.txt","media_type":"text/plain"}]
+        }]
+    });
+    let path = root.join("manifest.json");
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let first = import_manifest(&db, &path, &root).unwrap();
+    let second = import_manifest(&db, &path, &root).unwrap();
+    assert_eq!(first.imported, 1);
+    assert_eq!(second.reused, 1);
+}
+
+#[test]
+fn conflicting_terminal_retry_is_rejected() {
+    let root = scratch("conflict");
+    let db = root.join("ledger.sqlite");
+    let registration = registration(&root);
+    register_attempt(&db, &registration).unwrap();
+    let first = completed(&root);
+    finalize_attempt(&db, &registration, &first, &root).unwrap();
+    let mut conflict = first;
+    conflict.outcome = "fail".to_string();
+    assert!(finalize_attempt(&db, &registration, &conflict, &root).is_err());
+}
+
+#[test]
+fn cas_uri_lookup_and_corruption_are_visible_to_verify() {
+    let root = scratch("cas-verify");
+    let db = root.join("ledger.sqlite");
+    let cas = artifacts_root(&db);
+    let registration = registration(&root);
+    register_attempt(&db, &registration).unwrap();
+    let finalized = finalize_attempt(&db, &registration, &completed(&root), &root).unwrap();
+    let uri = finalized.artifacts[0].cas_uri.clone();
+    let resolved = resolve_artifact_uri(&db, &cas, &uri).unwrap();
+    assert!(resolved.exists());
+    fs::write(&resolved, b"corrupted").unwrap();
+    let report = verify(&db, Some(&cas)).unwrap();
+    assert!(!report.ok);
+    assert_eq!(report.corrupt_objects.len(), 1);
+}
+
+#[test]
+fn online_backup_and_clean_restore_preserve_attempts() {
+    let root = scratch("backup-restore");
+    let db = root.join("ledger.sqlite");
+    let cas = artifacts_root(&db);
+    let registration = registration(&root);
+    register_attempt(&db, &registration).unwrap();
+    finalize_attempt(&db, &registration, &completed(&root), &root).unwrap();
+    let mut writer = Connection::open(&db).unwrap();
+    writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+    let pending = writer.transaction().unwrap();
+    pending
+            .execute(
+                "UPDATE eval_attempts SET updated_at_unix_ms = updated_at_unix_ms + 1 WHERE attempt_id = ?1",
+                params!["attempt-1"],
+            )
+            .unwrap();
+    let backup_dir = root.join("backup");
+    backup(&db, &cas, &backup_dir).unwrap();
+    pending.commit().unwrap();
+    let restored = root.join("restored");
+    let report = restore(
+        &backup_dir,
+        &restored.join("ledger.sqlite"),
+        &restored.join("artifacts"),
+    )
+    .unwrap();
+    assert_eq!(report.attempts, 1);
+    assert_eq!(
+        show_attempt(&restored.join("ledger.sqlite"), "attempt-1")
+            .unwrap()
+            .artifacts
+            .len(),
+        1
+    );
+}
+fn restore_fixture(name: &str) -> (PathBuf, PathBuf, BackupManifest) {
+    let root = scratch(name);
+    let db = root.join("source.sqlite");
+    let cas = artifacts_root(&db);
+    let registration = registration(&root);
+    register_attempt(&db, &registration).unwrap();
+    finalize_attempt(&db, &registration, &completed(&root), &root).unwrap();
+    let backup_dir = root.join("backup");
+    backup(&db, &cas, &backup_dir).unwrap();
+    let (manifest, _) = load_backup(&backup_dir).unwrap();
+    (root, backup_dir, manifest)
+}
+#[test]
+fn restore_staging_roots_follow_their_destination_parents() {
+    let root = scratch("restore-stage-parents");
+    let db_parent = root.join("db-parent");
+    let artifacts_parent = root.join("artifacts-parent");
+    fs::create_dir_all(&db_parent).unwrap();
+    fs::create_dir_all(&artifacts_parent).unwrap();
+    let (db_stage, artifacts_stage) =
+        super::maintenance::restore_stage_paths(&db_parent, &artifacts_parent);
+    assert_eq!(db_stage.parent(), Some(db_parent.as_path()));
+    assert_eq!(artifacts_stage.parent(), Some(artifacts_parent.as_path()));
+    assert_ne!(db_stage.parent(), artifacts_stage.parent());
+}
+
+#[test]
+fn restore_retry_installs_missing_database_after_partial_artifacts() {
+    let (root, backup_dir, manifest) = restore_fixture("restore-partial-artifacts");
+    let restored = root.join("restored");
+    let target_artifacts = restored.join("artifacts");
+    for artifact in &manifest.artifacts {
+        let hash =
+            super::model::normalize_digest(&artifact.sha256, "test artifact sha256").unwrap();
+        let source = cas_path(&backup_dir.join("artifacts"), &hash).unwrap();
+        copy_cas_object(
+            &source,
+            &target_artifacts,
+            Some(&hash),
+            Some(artifact.size_bytes),
+        )
+        .unwrap();
+    }
+    let report = restore(
+        &backup_dir,
+        &restored.join("ledger.sqlite"),
+        &target_artifacts,
+    )
+    .unwrap();
+    assert_eq!(report.attempts, 1);
+    assert!(restored.join("ledger.sqlite").is_file());
+}
+
+#[test]
+fn restore_retry_installs_missing_artifacts_after_partial_database() {
+    let (root, backup_dir, _manifest) = restore_fixture("restore-partial-database");
+    let restored = root.join("restored");
+    fs::create_dir_all(&restored).unwrap();
+    fs::copy(
+        backup_dir.join("ledger.sqlite"),
+        restored.join("ledger.sqlite"),
+    )
+    .unwrap();
+    let report = restore(
+        &backup_dir,
+        &restored.join("ledger.sqlite"),
+        &restored.join("artifacts"),
+    )
+    .unwrap();
+    assert_eq!(report.artifacts, 1);
+    assert!(restored.join("artifacts").is_dir());
+}
+
+#[test]
+fn restore_retry_rejects_unrelated_existing_database() {
+    let (root, backup_dir, _manifest) = restore_fixture("restore-mismatch");
+    let restored = root.join("restored");
+    fs::create_dir_all(&restored).unwrap();
+    fs::write(restored.join("ledger.sqlite"), b"unrelated target").unwrap();
+    let error = restore(
+        &backup_dir,
+        &restored.join("ledger.sqlite"),
+        &restored.join("artifacts"),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("does not match backup"));
+    assert!(!restored.join("artifacts").exists());
+}

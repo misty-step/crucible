@@ -1,0 +1,658 @@
+use std::collections::BTreeSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use rusqlite::{params, Connection};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use super::artifacts::{artifacts_root, cas_path, copy_cas_object, hash_file, verify_object};
+use super::attempts::next_event_sequence;
+use super::model::{
+    canonical_digest, canonical_json, canonical_value, digest_uri, normalize_digest, parse_json,
+    VerifyReport,
+};
+use super::{BACKUP_SCHEMA, CAS_TEMP_COUNTER, SCHEMA_VERSION};
+use crate::run_store::{now_unix_ms, open_initialized};
+use serde::{Deserialize, Serialize};
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BackupDatabase {
+    sha256: String,
+    size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct BackupArtifact {
+    pub(super) sha256: String,
+    pub(super) size_bytes: u64,
+    media_type: String,
+    cas_uri: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct BackupManifest {
+    schema_version: String,
+    database: BackupDatabase,
+    pub(super) artifacts: Vec<BackupArtifact>,
+    manifest_digest: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupReport {
+    pub schema_version: &'static str,
+    pub backup: String,
+    pub database_sha256: String,
+    pub artifacts: usize,
+    pub manifest_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RestoreReport {
+    pub schema_version: &'static str,
+    pub backup: String,
+    pub db: String,
+    pub artifacts_root: String,
+    pub attempts: usize,
+    pub artifacts: usize,
+}
+/// Mark stale registered attempts as lost without deleting evidence.
+pub(crate) fn reconcile_stale_attempts(db_path: &Path, cutoff_unix_ms: i64) -> Result<usize> {
+    let mut conn = open_initialized(db_path)?;
+    let tx = conn
+        .transaction()
+        .context("begin stale-attempt reconciliation")?;
+    let mut changed_rows = 0usize;
+    let mut statement = tx.prepare(
+        "SELECT attempt_id, record_json FROM eval_attempts
+         WHERE status = 'registered' AND updated_at_unix_ms <= ?1
+         ORDER BY attempt_id",
+    )?;
+    let rows = statement
+        .query_map(params![cutoff_unix_ms], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    let now = now_unix_ms()?;
+    for (attempt_id, raw) in &rows {
+        let mut value = parse_json(raw, "registered attempt record")?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert("status".to_string(), Value::String("lost".to_string()));
+            object.insert("outcome".to_string(), Value::String("unknown".to_string()));
+            object.insert("quality_eligible".to_string(), Value::Bool(false));
+            object.insert(
+                "failure_class".to_string(),
+                Value::String("infrastructure".to_string()),
+            );
+            object.insert(
+                "failure_code".to_string(),
+                Value::String("stale_attempt".to_string()),
+            );
+            object.insert("retryable".to_string(), Value::Bool(true));
+        }
+        let (value, digest) = canonical_json(&value, "lost attempt record")?;
+        let changed = tx.execute(
+            "UPDATE eval_attempts SET record_digest=?1, status='lost', outcome='unknown',
+                 quality_eligible=0, failure_class='infrastructure',
+                 failure_code='stale_attempt', retryable=1, record_json=?2,
+                 updated_at_unix_ms=?3 WHERE attempt_id=?4
+                 AND status = 'registered'",
+            params![digest, serde_json::to_string(&value)?, now, attempt_id],
+        )?;
+        if changed == 0 {
+            continue;
+        }
+        let sequence = next_event_sequence(&tx, attempt_id)?;
+        tx.execute(
+            "INSERT INTO eval_attempt_events(
+                 attempt_id, sequence, status, detail_json, created_at_unix_ms
+             ) VALUES (?1,?2,'lost',?3,?4)",
+            params![
+                attempt_id,
+                sequence,
+                serde_json::to_string(&serde_json::json!({
+                    "reason": "stale_attempt",
+                    "record_digest": digest,
+                }))?,
+                now
+            ],
+        )?;
+        changed_rows += changed;
+    }
+    tx.commit().context("commit stale-attempt reconciliation")?;
+    Ok(changed_rows)
+}
+fn database_integrity(conn: &Connection) -> Result<String> {
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .context("checking SQLite integrity")
+}
+
+fn referenced_hashes(conn: &Connection) -> Result<BTreeSet<String>> {
+    let mut statement = conn.prepare("SELECT sha256 FROM eval_artifacts ORDER BY sha256")?;
+    let hashes = statement
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    Ok(hashes)
+}
+
+fn scan_cas_objects(root: &Path) -> Result<BTreeSet<String>> {
+    let mut found = BTreeSet::new();
+    let sha_root = root.join("sha256");
+    if !sha_root.exists() {
+        return Ok(found);
+    }
+    for prefix in fs::read_dir(&sha_root)? {
+        let prefix = prefix?;
+        if !prefix.file_type()?.is_dir() {
+            continue;
+        }
+        let prefix_name = prefix.file_name().to_string_lossy().into_owned();
+        if prefix_name.len() != 2 || !prefix_name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        for object in fs::read_dir(prefix.path())? {
+            let object = object?;
+            if !object.file_type()?.is_file() {
+                continue;
+            }
+            let suffix = object.file_name().to_string_lossy().into_owned();
+            let hex = format!("{prefix_name}{suffix}").to_ascii_lowercase();
+            if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                found.insert(hex);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Verify SQLite integrity and every referenced CAS object.
+pub(crate) fn verify(db_path: &Path, artifact_root: Option<&Path>) -> Result<VerifyReport> {
+    let root = artifact_root
+        .map(PathBuf::from)
+        .unwrap_or_else(|| artifacts_root(db_path));
+    let conn = Connection::open(db_path)
+        .with_context(|| format!("opening ledger {}", db_path.display()))?;
+    let integrity = database_integrity(&conn)?;
+    let hashes = referenced_hashes(&conn)?;
+    let mut missing = Vec::new();
+    let mut corrupt = Vec::new();
+    for hash in &hashes {
+        let object = match cas_path(&root, hash) {
+            Ok(path) => path,
+            Err(error) => {
+                corrupt.push(format!("{hash}: {error:#}"));
+                continue;
+            }
+        };
+        if !object.exists() {
+            missing.push(hash.clone());
+            continue;
+        }
+        let (expected_size, expected_uri): (i64, String) = conn.query_row(
+            "SELECT size_bytes, cas_uri FROM eval_artifacts WHERE sha256 = ?1",
+            params![hash],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if expected_uri != digest_uri(hash) {
+            corrupt.push(format!("{hash}: CAS URI does not match digest"));
+            continue;
+        }
+        if let Err(error) = verify_object(&object, hash, u64::try_from(expected_size).unwrap_or(0))
+        {
+            corrupt.push(format!("{hash}: {error}"));
+        }
+    }
+    let found = scan_cas_objects(&root)?;
+    let orphan_objects = found.difference(&hashes).cloned().collect::<Vec<_>>();
+    let ok =
+        integrity == "ok" && missing.is_empty() && corrupt.is_empty() && orphan_objects.is_empty();
+    Ok(VerifyReport {
+        schema_version: SCHEMA_VERSION,
+        db: db_path.display().to_string(),
+        artifacts_root: root.display().to_string(),
+        database_integrity: integrity,
+        checked_artifacts: hashes.len(),
+        missing_objects: missing,
+        corrupt_objects: corrupt,
+        orphan_objects,
+        ok,
+    })
+}
+fn fsync_parent(path: &Path) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    OpenOptions::new()
+        .read(true)
+        .open(parent)
+        .with_context(|| format!("opening parent directory {} for sync", parent.display()))?
+        .sync_all()
+        .with_context(|| format!("syncing parent directory {}", parent.display()))
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let tmp = path.with_file_name(format!(
+        ".{}.tmp-{}",
+        path.file_name().and_then(|v| v.to_str()).unwrap_or("file"),
+        std::process::id()
+    ));
+    if tmp.exists() {
+        let _ = fs::remove_file(&tmp);
+    }
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(tmp, path)?;
+    fsync_parent(path)?;
+    Ok(())
+}
+
+fn backup_manifest_value(manifest: &BackupManifest) -> Result<Value> {
+    let mut value = serde_json::to_value(manifest)?;
+    value
+        .as_object_mut()
+        .expect("backup manifest serializes as object")
+        .remove("manifest_digest");
+    Ok(canonical_value(value))
+}
+
+fn backup_manifest_digest(manifest: &BackupManifest) -> Result<String> {
+    canonical_digest(&backup_manifest_value(manifest)?, "backup manifest")
+}
+
+/// Create an immutable backup directory using SQLite's online backup API.
+pub(crate) fn backup(db_path: &Path, artifacts_root: &Path, out: &Path) -> Result<BackupReport> {
+    if out.exists() {
+        bail!("backup target {} already exists", out.display())
+    }
+    let parent = out.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let stage = parent.join(format!(
+        ".{}.staging-{}",
+        out.file_name().and_then(|v| v.to_str()).unwrap_or("backup"),
+        std::process::id()
+    ));
+    if stage.exists() {
+        let _ = fs::remove_dir_all(&stage);
+    }
+    fs::create_dir_all(stage.join("artifacts"))?;
+    let staged_db = stage.join("ledger.sqlite");
+    let source = Connection::open(db_path)
+        .with_context(|| format!("opening source ledger {}", db_path.display()))?;
+    let mut destination =
+        Connection::open(&staged_db).context("opening SQLite backup destination")?;
+    let backup = rusqlite::backup::Backup::new(&source, &mut destination)
+        .context("initializing SQLite online backup")?;
+    backup
+        .run_to_completion(100, Duration::from_millis(50), None)
+        .context("running SQLite online backup")?;
+    drop(backup);
+    drop(destination);
+    let staged_conn = Connection::open(&staged_db)?;
+    if database_integrity(&staged_conn)? != "ok" {
+        bail!("SQLite backup failed integrity check")
+    }
+    let hashes = referenced_hashes(&staged_conn)?;
+    let mut artifacts = Vec::new();
+    for hash in hashes {
+        let (size, media_type, cas_uri): (i64, String, String) = staged_conn.query_row(
+            "SELECT size_bytes, media_type, cas_uri FROM eval_artifacts WHERE sha256 = ?1",
+            params![hash],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let size = u64::try_from(size).context("backup artifact size is negative")?;
+        let source = cas_path(artifacts_root, &hash)?;
+        copy_cas_object(&source, &stage.join("artifacts"), Some(&hash), Some(size))?;
+        artifacts.push(BackupArtifact {
+            sha256: hash,
+            size_bytes: size,
+            media_type,
+            cas_uri,
+        });
+    }
+    artifacts.sort_by(|left, right| left.sha256.cmp(&right.sha256));
+    let (db_sha256, db_size) = hash_file(&staged_db)?;
+    let mut manifest = BackupManifest {
+        schema_version: BACKUP_SCHEMA.to_string(),
+        database: BackupDatabase {
+            sha256: format!("sha256:{db_sha256}"),
+            size_bytes: db_size,
+        },
+        artifacts,
+        manifest_digest: String::new(),
+    };
+    manifest.manifest_digest = backup_manifest_digest(&manifest)?;
+    let manifest_json = serde_json::to_vec_pretty(&manifest)?;
+    write_file_atomic(&stage.join("manifest.json"), &manifest_json)?;
+    let manifest_sha256 = format!("sha256:{:x}", Sha256::digest(&manifest_json));
+    drop(staged_conn);
+    drop(source);
+    fs::rename(&stage, out).context("installing immutable backup directory")?;
+    fsync_parent(out)?;
+    Ok(BackupReport {
+        schema_version: BACKUP_SCHEMA,
+        backup: out.display().to_string(),
+        database_sha256: manifest.database.sha256,
+        artifacts: manifest.artifacts.len(),
+        manifest_sha256,
+    })
+}
+
+pub(super) fn load_backup(backup: &Path) -> Result<(BackupManifest, PathBuf)> {
+    let manifest_path = backup.join("manifest.json");
+    let bytes =
+        fs::read(&manifest_path).with_context(|| format!("reading {}", manifest_path.display()))?;
+    let manifest: BackupManifest =
+        serde_json::from_slice(&bytes).context("parsing backup manifest")?;
+    if manifest.schema_version != BACKUP_SCHEMA {
+        bail!("unsupported backup schema {:?}", manifest.schema_version)
+    }
+    if backup_manifest_digest(&manifest)? != manifest.manifest_digest {
+        bail!("backup manifest digest mismatch")
+    }
+    Ok((manifest, backup.join("ledger.sqlite")))
+}
+fn manifest_artifact_hashes(manifest: &BackupManifest) -> Result<BTreeSet<String>> {
+    manifest
+        .artifacts
+        .iter()
+        .map(|artifact| normalize_digest(&artifact.sha256, "backup artifact sha256"))
+        .collect()
+}
+
+fn validate_database_against_manifest(db_path: &Path, manifest: &BackupManifest) -> Result<()> {
+    let (actual_hash, actual_size) = hash_file(db_path)?;
+    let expected_hash = normalize_digest(&manifest.database.sha256, "backup database sha256")?;
+    if actual_hash != expected_hash || actual_size != manifest.database.size_bytes {
+        bail!("database bytes do not match backup manifest")
+    }
+    let conn = Connection::open(db_path)?;
+    if database_integrity(&conn)? != "ok" {
+        bail!("database failed integrity verification")
+    }
+    if referenced_hashes(&conn)? != manifest_artifact_hashes(manifest)? {
+        bail!("database artifact references do not match backup manifest")
+    }
+    for artifact in &manifest.artifacts {
+        let hash = normalize_digest(&artifact.sha256, "backup artifact sha256")?;
+        let (size, media_type, cas_uri): (i64, String, String) = conn.query_row(
+            "SELECT size_bytes, media_type, cas_uri FROM eval_artifacts WHERE sha256 = ?1",
+            params![hash],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        if u64::try_from(size).unwrap_or(0) != artifact.size_bytes
+            || media_type != artifact.media_type
+            || cas_uri != artifact.cas_uri
+        {
+            bail!("database artifact metadata does not match backup manifest")
+        }
+    }
+    Ok(())
+}
+
+fn validate_artifacts_against_manifest(
+    artifacts_root: &Path,
+    manifest: &BackupManifest,
+) -> Result<()> {
+    if fs::symlink_metadata(artifacts_root)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        bail!("restore artifact target must not be a symlink")
+    }
+    if !artifacts_root.is_dir() {
+        bail!("restore artifact target is not a directory")
+    }
+    for entry in fs::read_dir(artifacts_root)? {
+        let entry = entry?;
+        if entry.file_name() != "sha256" {
+            bail!("existing artifacts contain an unrelated target")
+        }
+    }
+    if scan_cas_objects(artifacts_root)? != manifest_artifact_hashes(manifest)? {
+        bail!("existing artifacts do not match backup manifest")
+    }
+    for artifact in &manifest.artifacts {
+        let hash = normalize_digest(&artifact.sha256, "backup artifact sha256")?;
+        verify_object(
+            &cas_path(artifacts_root, &hash)?,
+            &hash,
+            artifact.size_bytes,
+        )?;
+    }
+    Ok(())
+}
+
+fn restore_report(
+    backup: &Path,
+    db_path: &Path,
+    artifacts_root: &Path,
+    manifest: &BackupManifest,
+) -> Result<RestoreReport> {
+    let attempts =
+        Connection::open(db_path)?.query_row("SELECT count(*) FROM eval_attempts", [], |row| {
+            row.get::<_, i64>(0)
+        })?;
+    Ok(RestoreReport {
+        schema_version: BACKUP_SCHEMA,
+        backup: backup.display().to_string(),
+        db: db_path.display().to_string(),
+        artifacts_root: artifacts_root.display().to_string(),
+        attempts: usize::try_from(attempts).context("restored attempt count exceeds usize")?,
+        artifacts: manifest.artifacts.len(),
+    })
+}
+
+/// Restore a verified backup into absent targets, or complete a matching partial install.
+fn normalized_target_path(path: &Path) -> Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut probe = absolute.clone();
+    let mut missing = Vec::new();
+    while !probe.exists() {
+        let name = probe.file_name().with_context(|| {
+            format!("restore target {} has no existing ancestor", path.display())
+        })?;
+        missing.push(name.to_os_string());
+        if !probe.pop() {
+            bail!("restore target {} has no existing ancestor", path.display())
+        }
+    }
+    let mut normalized = fs::canonicalize(&probe)?;
+    for name in missing.iter().rev() {
+        normalized.push(name);
+    }
+    Ok(normalized)
+}
+
+pub(super) fn install_restore_targets_selected(
+    staged_db: &Path,
+    staged_artifacts: &Path,
+    db_path: &Path,
+    artifacts_root: &Path,
+    install_db: bool,
+    install_artifacts: bool,
+) -> Result<()> {
+    let db_stage = staged_db
+        .parent()
+        .context("staged restore database has no parent")?;
+    let artifacts_stage = staged_artifacts
+        .parent()
+        .context("staged restore artifacts have no parent")?;
+    let mut installed_artifacts = false;
+    let mut installed_db = false;
+    let result = (|| -> Result<()> {
+        if install_artifacts {
+            fs::rename(staged_artifacts, artifacts_root)
+                .context("installing restored artifact root")?;
+            fsync_parent(artifacts_root)?;
+            installed_artifacts = true;
+        }
+        if install_db {
+            fs::rename(staged_db, db_path).context("installing restored database")?;
+            fsync_parent(db_path)?;
+            installed_db = true;
+        }
+        fs::remove_dir_all(db_stage).context("removing database restore staging")?;
+        if artifacts_stage != db_stage {
+            fs::remove_dir_all(artifacts_stage).context("removing artifact restore staging")?;
+        }
+        fsync_parent(db_stage)?;
+        if artifacts_stage != db_stage {
+            fsync_parent(artifacts_stage)?;
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if installed_db {
+                let _ = fs::remove_file(db_path);
+                let _ = fsync_parent(db_path);
+            }
+            if installed_artifacts {
+                let _ = fs::remove_dir_all(artifacts_root);
+                let _ = fsync_parent(artifacts_root);
+            }
+            let _ = fs::remove_dir_all(db_stage);
+            let _ = fs::remove_dir_all(artifacts_stage);
+            let _ = fsync_parent(db_stage);
+            if artifacts_stage != db_stage {
+                let _ = fsync_parent(artifacts_stage);
+            }
+            Err(error)
+        }
+    }
+}
+pub(super) fn restore_stage_paths(db_parent: &Path, artifacts_parent: &Path) -> (PathBuf, PathBuf) {
+    let nonce = CAS_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    (
+        db_parent.join(format!(
+            ".restore-db-staging-{}-{nonce}",
+            std::process::id()
+        )),
+        artifacts_parent.join(format!(
+            ".restore-artifacts-staging-{}-{nonce}",
+            std::process::id()
+        )),
+    )
+}
+pub(crate) fn restore(
+    backup: &Path,
+    db_path: &Path,
+    artifacts_root: &Path,
+) -> Result<RestoreReport> {
+    let db_target = normalized_target_path(db_path)?;
+    let artifacts_target = normalized_target_path(artifacts_root)?;
+    if db_target == artifacts_target
+        || db_target.starts_with(&artifacts_target)
+        || artifacts_target.starts_with(&db_target)
+    {
+        bail!(
+            "restore database and artifact targets overlap: {} and {}",
+            db_path.display(),
+            artifacts_root.display()
+        )
+    }
+    let db_meta = fs::symlink_metadata(db_path).ok();
+    let artifacts_meta = fs::symlink_metadata(artifacts_root).ok();
+    if db_meta
+        .as_ref()
+        .is_some_and(|meta| meta.file_type().is_symlink())
+        || artifacts_meta
+            .as_ref()
+            .is_some_and(|meta| meta.file_type().is_symlink())
+    {
+        bail!("restore targets must not be symlinks")
+    }
+    let (manifest, backup_db) = load_backup(backup)?;
+    validate_database_against_manifest(&backup_db, &manifest)?;
+    validate_artifacts_against_manifest(&backup.join("artifacts"), &manifest)?;
+
+    let db_exists = db_meta.is_some();
+    let artifacts_exist = artifacts_meta.is_some();
+    if db_exists {
+        validate_database_against_manifest(db_path, &manifest)
+            .context("existing restore database does not match backup")?;
+    }
+    if artifacts_exist {
+        validate_artifacts_against_manifest(artifacts_root, &manifest)
+            .context("existing restore artifacts do not match backup")?;
+    }
+    if db_exists && artifacts_exist {
+        return restore_report(backup, db_path, artifacts_root, &manifest);
+    }
+
+    let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let artifact_parent = artifacts_root.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(artifact_parent)?;
+    let (db_stage, artifacts_stage) = restore_stage_paths(parent, artifact_parent);
+    let install_db = !db_exists;
+    let install_artifacts = !artifacts_exist;
+    let result = (|| -> Result<RestoreReport> {
+        fs::create_dir_all(&db_stage)?;
+        let staged_artifacts = artifacts_stage.join("artifacts");
+        fs::create_dir_all(&staged_artifacts)?;
+        let staged_db = db_stage.join("ledger.sqlite");
+        fs::copy(&backup_db, &staged_db)?;
+        for artifact in &manifest.artifacts {
+            let hash = normalize_digest(&artifact.sha256, "backup artifact sha256")?;
+            let source = cas_path(&backup.join("artifacts"), &hash)?;
+            copy_cas_object(
+                &source,
+                &staged_artifacts,
+                Some(&hash),
+                Some(artifact.size_bytes),
+            )?;
+        }
+        let staged_report = verify(&staged_db, Some(&staged_artifacts))?;
+        if !staged_report.ok
+            || !staged_report.missing_objects.is_empty()
+            || !staged_report.corrupt_objects.is_empty()
+        {
+            bail!("staged restore failed integrity verification")
+        }
+        install_restore_targets_selected(
+            &staged_db,
+            &staged_artifacts,
+            db_path,
+            artifacts_root,
+            install_db,
+            install_artifacts,
+        )?;
+        let final_report = verify(db_path, Some(artifacts_root))?;
+        if !final_report.ok {
+            bail!("restored ledger failed final integrity verification")
+        }
+        restore_report(backup, db_path, artifacts_root, &manifest)
+    })();
+    match result {
+        Ok(report) => Ok(report),
+        Err(error) => {
+            if install_db {
+                let _ = fs::remove_file(db_path);
+                let _ = fsync_parent(db_path);
+            }
+            if install_artifacts {
+                let _ = fs::remove_dir_all(artifacts_root);
+                let _ = fsync_parent(artifacts_root);
+            }
+            let _ = fs::remove_dir_all(&db_stage);
+            let _ = fs::remove_dir_all(&artifacts_stage);
+            let _ = fsync_parent(&db_stage);
+            let _ = fsync_parent(&artifacts_stage);
+            Err(error)
+        }
+    }
+}

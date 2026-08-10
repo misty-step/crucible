@@ -27,7 +27,7 @@ use crucible_core::{
     TRACE_SCHEMA,
 };
 use serde::{Deserialize, Serialize};
-use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+use time::OffsetDateTime;
 
 use crate::eval_run::{write_json, EvalReport, PassAtKScore, RunReport, Score, RUN_REPORT_SCHEMA};
 use crate::run_store::stable_hash_bytes;
@@ -78,29 +78,188 @@ impl RunOptions {
         self
     }
 }
+static ORDINARY_EXECUTION_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-/// Execute a declared eval spec and write a `crucible.run_report.v1` plus
-/// runner-specific evidence under `out`.
-pub fn run(spec_path: &Path, out: Option<&Path>) -> anyhow::Result<RunReport> {
-    run_with_options(spec_path, out, &RunOptions::default())
+/// Register one ordinary key-recall or prompt-benchmark attempt before the
+/// runner performs any provider or corpus work. Harbor owns its per-task
+/// registrations separately.
+pub(crate) fn register_ordinary_attempt(
+    db_path: &Path,
+    spec: &EvalSpec,
+    spec_path: &Path,
+    options: &RunOptions,
+) -> anyhow::Result<Option<crate::run_store::ledger::AttemptRegistration>> {
+    let Some(runner) = spec.runner.as_ref() else {
+        return Ok(None);
+    };
+    if !matches!(
+        runner.kind,
+        RunnerKind::KeyRecall | RunnerKind::PromptBenchmark
+    ) {
+        return Ok(None);
+    }
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    let counter = ORDINARY_EXECUTION_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let attempt_id = format!(
+        "ordinary:{}-{}-{}:{}",
+        std::process::id(),
+        millis,
+        counter,
+        spec_id(spec, spec_path)
+    );
+    let registration = ordinary_registration(spec, spec_path, options, attempt_id)?;
+    crate::run_store::ledger::register_attempt(db_path, &registration)?;
+    Ok(Some(registration))
 }
 
-pub fn run_with_options(
-    spec_path: &Path,
-    out: Option<&Path>,
-    options: &RunOptions,
-) -> anyhow::Result<RunReport> {
-    run_with_options_and_harbor_tasks(spec_path, out, options, &[])
+/// Record a handled ordinary execution error while preserving the registered
+/// attempt for stale reconciliation when the process itself dies.
+pub(crate) fn finalize_ordinary_failure(
+    db_path: &Path,
+    out: &Path,
+    registration: &crate::run_store::ledger::AttemptRegistration,
+    error: &anyhow::Error,
+) -> anyhow::Result<()> {
+    let message = truncate_for_error(&error.to_string());
+    let outcome = crate::run_store::ledger::TerminalOutcome {
+        status: "failed".to_string(),
+        outcome: "unknown".to_string(),
+        quality_eligible: false,
+        failure_class: Some("execution".to_string()),
+        failure_code: Some("runner_execution_failed".to_string()),
+        retryable: Some(true),
+        finished_at: Some(now_rfc3339()),
+        missing_artifacts: vec![crate::run_store::ledger::MissingArtifact {
+            kind: "ordinary_execution_error".to_string(),
+            path: registration.identity.attempt_id.clone(),
+            reason: message,
+        }],
+        ..crate::run_store::ledger::TerminalOutcome::default()
+    };
+    crate::run_store::ledger::finalize_attempt(db_path, registration, &outcome, out)?;
+    Ok(())
 }
 
-pub(crate) fn run_with_options_and_harbor_tasks(
+/// Persist a registered ordinary report and close the registration on any
+/// handled persistence error, preserving both errors when finalization fails.
+pub(crate) fn persist_registered_report(
+    db_path: &Path,
+    report: &RunReport,
+    registration: &crate::run_store::ledger::AttemptRegistration,
+) -> anyhow::Result<crate::run_store::PersistedReport> {
+    let persistence_error =
+        match crate::run_store::persist_report_with_registration(db_path, report, registration) {
+            Ok(stored) => return Ok(stored),
+            Err(error) => error,
+        };
+    let message = truncate_for_error(&persistence_error.to_string());
+    let outcome = crate::run_store::ledger::TerminalOutcome {
+        status: "failed".to_string(),
+        outcome: "unknown".to_string(),
+        quality_eligible: false,
+        failure_class: Some("infrastructure".to_string()),
+        failure_code: Some("run_persistence_failed".to_string()),
+        retryable: Some(true),
+        finished_at: Some(now_rfc3339()),
+        missing_artifacts: vec![crate::run_store::ledger::MissingArtifact {
+            kind: "run_persistence_failed".to_string(),
+            path: Path::new(&report.output_dir)
+                .join("run-report.json")
+                .display()
+                .to_string(),
+            reason: message,
+        }],
+        ..crate::run_store::ledger::TerminalOutcome::default()
+    };
+    match crate::run_store::ledger::finalize_attempt(
+        db_path,
+        registration,
+        &outcome,
+        Path::new(&report.output_dir),
+    ) {
+        Ok(_) => Err(persistence_error),
+        Err(finalization_error) => Err(persistence_error.context(format!(
+            "terminal finalization failed: {finalization_error}"
+        ))),
+    }
+}
+
+fn ordinary_registration(
+    spec: &EvalSpec,
     spec_path: &Path,
-    out: Option<&Path>,
     options: &RunOptions,
-    harbor_task_ids: &[String],
-) -> anyhow::Result<RunReport> {
-    let spec = load_spec(spec_path)?;
-    run_loaded_spec_with_harbor_tasks(&spec, spec_path, out, options, harbor_task_ids)
+    attempt_id: String,
+) -> anyhow::Result<crate::run_store::ledger::AttemptRegistration> {
+    use crate::run_store::ledger::{AttemptIdentity, NormalizedDefinition, RequestedTreatment};
+
+    let runner = spec
+        .runner
+        .as_ref()
+        .context("ordinary registration requires a runner")?;
+    let benchmark_id = spec_id(spec, spec_path);
+    let mut definition = serde_json::to_value(spec)?;
+    if let Some(corpus) = definition
+        .pointer_mut("/runner/corpus")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        corpus.remove("config");
+    }
+    let (provider, model, requested) = match (&runner.kind, &runner.corpus) {
+        (RunnerKind::PromptBenchmark, CorpusSpec::PromptBenchmark { config, .. }) => {
+            let config = prompt_config_with_overrides(config, options);
+            let provider = serde_json::to_value(config.provider)?
+                .as_str()
+                .map(str::to_string);
+            let requested = serde_json::json!({
+                "runner_kind": "prompt_benchmark",
+                "model_provider": provider.clone(),
+                "model_name": config.model.clone(),
+                "system_prompt_hash": stable_hash_bytes([config.system_prompt.as_bytes()]),
+                "temperature": config.temperature,
+                "max_output_units": config.max_output_units,
+                "harness_name": config.harness.clone(),
+                "tool_allowlist": config.tool_allowlist.clone(),
+                "prompt_variant": options.prompt_variant.clone(),
+            });
+            (provider, Some(config.model), requested)
+        }
+        (RunnerKind::KeyRecall, _) => {
+            (None, None, serde_json::json!({"runner_kind": "key_recall"}))
+        }
+        _ => anyhow::bail!(
+            "ordinary registration does not support runner {:?}",
+            runner.kind
+        ),
+    };
+    let (source_revision, source_repo) = crate::run_store::git_provenance(spec_path.to_str());
+    Ok(crate::run_store::ledger::AttemptRegistration {
+        identity: AttemptIdentity {
+            attempt_id: attempt_id.clone(),
+            idempotency_key: attempt_id,
+            source: "crucible.spec_run".to_string(),
+            benchmark_id: benchmark_id.clone(),
+            task_id: None,
+        },
+        definition: NormalizedDefinition {
+            eval_id: benchmark_id,
+            schema_version: Some(spec.schema_version.clone()),
+            definition,
+            source_repo,
+            source_revision,
+        },
+        treatment: RequestedTreatment {
+            model_provider: provider,
+            model_name: model,
+            reasoning_effort: None,
+            harness_name: None,
+            harness_version: None,
+            composition: None,
+            requested,
+        },
+    })
 }
 
 /// Execute an already-loaded [`EvalSpec`] value, rather than reading it from
@@ -119,7 +278,7 @@ pub(crate) fn run_loaded_spec(
     run_loaded_spec_with_harbor_tasks(spec, spec_path, out, options, &[])
 }
 
-fn run_loaded_spec_with_harbor_tasks(
+pub(crate) fn run_loaded_spec_with_harbor_tasks(
     spec: &EvalSpec,
     spec_path: &Path,
     out: Option<&Path>,
@@ -2544,9 +2703,7 @@ fn expectation_value(expectation: &PromptExpectation) -> String {
 /// the runner, which already owns the run's non-reproducible side effects
 /// (the live model call), supplies it.
 fn now_rfc3339() -> String {
-    OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .unwrap_or_default()
+    crate::run_store::rfc3339_millis(OffsetDateTime::now_utc())
 }
 
 /// Append one ordered [`TraceStep`] to `steps`, stamping it with the next
@@ -6380,5 +6537,40 @@ mod tests {
             .expect("uniform trials report pass@k");
         assert_eq!(score.score.successes, 0);
         assert_eq!(score.score.n, 2);
+    }
+    #[test]
+    fn ordinary_registration_survives_handled_runner_failure() {
+        let root =
+            std::env::temp_dir().join(format!("crucible-ordinary-failure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("scratch root");
+        let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .join("evals/prompt-smoke-v0.json");
+        let spec = super::load_spec(&spec_path).expect("prompt fixture");
+        let db = root.join("ledger.sqlite");
+        let registration =
+            super::register_ordinary_attempt(&db, &spec, &spec_path, &super::RunOptions::default())
+                .expect("registration")
+                .expect("prompt registration");
+        super::finalize_ordinary_failure(
+            &db,
+            &root,
+            &registration,
+            &anyhow::anyhow!("synthetic provider failure"),
+        )
+        .expect("handled failure finalization");
+        let detail = crate::run_store::ledger::show_attempt(&db, &registration.identity.attempt_id)
+            .expect("durable failed attempt");
+        assert_eq!(detail.attempt.status, "failed");
+        assert_eq!(detail.attempt.outcome, "unknown");
+        assert_eq!(detail.attempt.failure_class.as_deref(), Some("execution"));
+        assert_eq!(
+            detail.attempt.failure_code.as_deref(),
+            Some("runner_execution_failed")
+        );
+        assert_eq!(detail.attempt.retryable, Some(true));
+        let _ = std::fs::remove_dir_all(root);
     }
 }

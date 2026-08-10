@@ -5,7 +5,7 @@ use anyhow::Context;
 use serde::Serialize;
 
 use crate::eval_run::{self, RunEval, RunReport};
-use crate::run_store::{self, PersistedReport};
+use crate::run_store::PersistedReport;
 use crate::spec_run;
 
 pub(crate) fn run(
@@ -63,8 +63,17 @@ fn run_one_model(
 ) -> anyhow::Result<ModelReceipt> {
     let model_out = base_out.join(output_dir);
     let options = spec_run::RunOptions::with_prompt_model(&model);
-    let report = spec_run::run_with_options(spec_path, Some(&model_out), &options)?;
-    let stored = run_store::persist_report(db, &report)?;
+    let spec = spec_run::load_spec(spec_path)?;
+    let registration = spec_run::register_ordinary_attempt(db, &spec, spec_path, &options)?
+        .context("prompt fanout registration unexpectedly missing")?;
+    let report = match spec_run::run_loaded_spec(&spec, spec_path, Some(&model_out), &options) {
+        Ok(report) => report,
+        Err(error) => {
+            spec_run::finalize_ordinary_failure(db, &model_out, &registration, &error)?;
+            return Err(error);
+        }
+    };
+    let stored = spec_run::persist_registered_report(db, &report, &registration)?;
     Ok(ModelReceipt {
         model,
         report,

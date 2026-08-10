@@ -560,9 +560,15 @@ struct LedgerListArgs {
     #[arg(long, value_name = "TEXT")]
     model: Option<String>,
     #[arg(long, value_name = "TEXT")]
+    observed_model: Option<String>,
+    #[arg(long, value_name = "TEXT")]
     harness: Option<String>,
     #[arg(long, value_name = "TEXT")]
+    observed_harness: Option<String>,
+    #[arg(long, value_name = "TEXT")]
     composition: Option<String>,
+    #[arg(long, value_name = "TEXT")]
+    observed_composition: Option<String>,
     #[arg(long, value_name = "TEXT")]
     source: Option<String>,
     #[arg(long, value_name = "STATUS")]
@@ -886,7 +892,6 @@ fn main() -> ExitCode {
                 let db = db.clone().unwrap_or_else(run_store::default_db_path);
                 let registration_db = db.clone();
                 let finish_db = db.clone();
-                let cas_root = run_store::ledger::artifacts_root(&db);
                 runner_exchange::execute_stdio_with(
                     root,
                     executable.as_deref(),
@@ -895,16 +900,7 @@ fn main() -> ExitCode {
                         run_store::ledger::register_attempt(&registration_db, &registration)
                     },
                     move |request, result| {
-                        let registration = runner_exchange::ledger_registration(request)?;
-                        let outcome = runner_exchange::ledger_outcome(result)?;
-                        run_store::ledger::finalize_attempt(
-                            &finish_db,
-                            &registration,
-                            &outcome,
-                            root,
-                            &cas_root,
-                        )?;
-                        Ok(())
+                        runner_exchange::finalize_and_project(&finish_db, root, request, result)
                     },
                 )
             }
@@ -1163,6 +1159,7 @@ fn run_eval(
     if let Some(models) = models {
         return run_fanout::run(spec, eval, out, json, strict_tracked, models, db);
     }
+    let mut ordinary_registration = None;
     let report = if let Some(spec_path) = spec {
         if eval != eval_run::RunEval::All {
             anyhow::bail!(
@@ -1174,7 +1171,25 @@ fn run_eval(
             None => spec_run::RunOptions::default(),
         }
         .with_ledger_db_path(db);
-        spec_run::run_with_options_and_harbor_tasks(spec_path, out, &options, task_ids)?
+        let loaded = spec_run::load_spec(spec_path)?;
+        ordinary_registration =
+            spec_run::register_ordinary_attempt(db, &loaded, spec_path, &options)?;
+        match spec_run::run_loaded_spec_with_harbor_tasks(
+            &loaded, spec_path, out, &options, task_ids,
+        ) {
+            Ok(report) => report,
+            Err(error) => {
+                if let Some(registration) = ordinary_registration.as_ref() {
+                    spec_run::finalize_ordinary_failure(
+                        db,
+                        out.unwrap_or(Path::new(".")),
+                        registration,
+                        &error,
+                    )?;
+                }
+                return Err(error);
+            }
+        }
     } else {
         if model.is_some() {
             anyhow::bail!("--model can only be used with a declared prompt_benchmark spec");
@@ -1182,7 +1197,10 @@ fn run_eval(
         let out = out.with_context(|| "built-in receipt runs require --out <DIR>")?;
         eval_run::run(eval, out)?
     };
-    let stored = run_store::persist_report(db, &report)?;
+    let stored = match ordinary_registration.as_ref() {
+        Some(registration) => spec_run::persist_registered_report(db, &report, registration)?,
+        None => run_store::persist_report(db, &report)?,
+    };
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -1314,7 +1332,7 @@ fn run_ledger(command: LedgerCommand) -> anyhow::Result<()> {
             db,
             json,
         } => {
-            let report = run_store::ledger::import_manifest(&db, &manifest, &root, None)?;
+            let report = run_store::ledger::import_manifest(&db, &manifest, &root)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -1339,8 +1357,11 @@ fn run_ledger(command: LedgerCommand) -> anyhow::Result<()> {
                 benchmark,
                 task,
                 model,
+                observed_model,
                 harness,
+                observed_harness,
                 composition,
+                observed_composition,
                 source,
                 status,
                 outcome,
@@ -1364,8 +1385,11 @@ fn run_ledger(command: LedgerCommand) -> anyhow::Result<()> {
                 benchmark_id: benchmark,
                 task_id: task,
                 model,
+                observed_model,
                 harness,
+                observed_harness,
                 composition,
+                observed_composition,
                 source,
                 status,
                 outcome,
@@ -1488,11 +1512,7 @@ fn run_ledger(command: LedgerCommand) -> anyhow::Result<()> {
             uri,
             json,
         } => {
-            let artifacts = artifacts.unwrap_or_else(|| {
-                db.parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join("crucible-artifacts")
-            });
+            let artifacts = artifacts.unwrap_or_else(|| run_store::ledger::artifacts_root(&db));
             let path = run_store::ledger::resolve_artifact_uri(&db, &artifacts, &uri)?;
             let size_bytes = std::fs::metadata(&path)?.len();
             if json {

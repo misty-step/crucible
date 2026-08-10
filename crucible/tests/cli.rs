@@ -41,7 +41,9 @@ fn crucible() -> Command {
     // CANARY_* creds happen to be set in the ambient shell (a developer's or
     // CI's env) before spawning the real binary, so no test can fire a REAL
     // check-in/error/panic report at production.
+    let isolated_db = temp_root("default-ledger").join("crucible-evals.sqlite");
     command
+        .env("CRUCIBLE_DB", isolated_db)
         .env_remove("CANARY_ENDPOINT")
         .env_remove("CANARY_API_KEY")
         .env_remove("CANARY_INGEST_KEY");
@@ -3693,7 +3695,7 @@ fn runner_exchange_cli_smokes_success_refusal_and_malformed_authority() {
             row.get(0)
         })
         .expect("count legacy exchange records");
-    assert_eq!(legacy_count, 0);
+    assert_eq!(legacy_count, 4);
 }
 
 #[test]
@@ -3747,7 +3749,7 @@ fn runner_exchange_cli_emits_structured_result_for_malformed_stdin() {
             row.get(0)
         })
         .expect("count legacy exchange records");
-    assert_eq!(legacy_count, 0);
+    assert_eq!(legacy_count, 1);
 }
 
 #[test]

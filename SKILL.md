@@ -533,7 +533,7 @@ crucible ledger list --db "$CRUCIBLE_DB" \
   --benchmark <ID> --model <MODEL> --harness <HARNESS> \
   --composition <COMPOSITION> --status <STATUS> --outcome <OUTCOME> \
   --failure-class <CLASS> --quality-eligible true \
-  --source-repo <REPOSITORY> --revision <SHA> \
+  --repo <REPOSITORY> --revision <SHA> \
   --from <RFC3339> --until <RFC3339> --json
 
 crucible ledger show --db "$CRUCIBLE_DB" <ATTEMPT_ID> --json

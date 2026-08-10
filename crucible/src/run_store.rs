@@ -271,8 +271,8 @@ pub struct StoredArtifact {
 }
 
 /// A per-task quality outcome that Crucible's paired comparison discipline
-/// ([`paired_mcnemar`]) can join on. `None` preserves a reliability trial
-/// without adding it to the quality denominator.
+/// ([`paired_mcnemar`]) can join on. `None` preserves an ineligible prompt
+/// task or reliability trial without adding it to the quality denominator.
 pub(crate) trait TaskOutcome {
     fn task_id(&self) -> &str;
     fn comparison_task_digest(&self) -> Option<&str> {
@@ -303,6 +303,8 @@ pub struct StoredPromptTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pass_k: Option<u64>,
     pub passed: bool,
+    #[serde(skip_serializing_if = "is_true")]
+    pub quality_eligible: bool,
     pub latency_ms: Option<u64>,
     pub response_id: Option<String>,
     pub requested_model: Option<String>,
@@ -333,7 +335,7 @@ impl TaskOutcome for StoredPromptTask {
         &self.task_id
     }
     fn passed(&self) -> Option<bool> {
-        Some(self.passed)
+        self.quality_eligible.then_some(self.passed)
     }
 }
 
@@ -671,6 +673,7 @@ struct PromptTaskInsert {
     pass_metric: Option<String>,
     pass_k: Option<u64>,
     passed: bool,
+    quality_eligible: bool,
     latency_ms: Option<u64>,
     response_id: Option<String>,
     requested_model: Option<String>,
@@ -705,14 +708,58 @@ struct HarborTaskInsert {
 
 /// Persist a run report and all recognized evidence into the SQLite ledger.
 pub fn persist_report(db_path: &Path, report: &RunReport) -> Result<PersistedReport> {
+    persist_report_with_registrations(db_path, report, &[])
+}
+
+/// Persist a report while reusing registrations committed before execution.
+pub(crate) fn persist_report_with_registration(
+    db_path: &Path,
+    report: &RunReport,
+    registration: &AttemptRegistration,
+) -> Result<PersistedReport> {
+    persist_report_with_registrations(db_path, report, std::slice::from_ref(registration))
+}
+
+fn persist_report_with_registrations(
+    db_path: &Path,
+    report: &RunReport,
+    registrations: &[AttemptRegistration],
+) -> Result<PersistedReport> {
     validate_db_write_path(db_path)?;
+    if !registrations.is_empty() && registrations.len() != report.evals.len() {
+        bail!(
+            "registered report cardinality {} does not match eval cardinality {}",
+            registrations.len(),
+            report.evals.len()
+        );
+    }
     let mut conn = open_initialized(db_path)?;
-    let now_ms = now_unix_ms()?;
-    let invocation_id = new_invocation_id(now_ms);
+    let report_json = serde_json::to_string(report).context("serializing run report")?;
+    let invocation_id = if registrations.is_empty() {
+        new_invocation_id(now_unix_ms()?)
+    } else {
+        registered_invocation_id(registrations)
+    };
     let run_report_path = Path::new(&report.output_dir)
         .join("run-report.json")
         .display()
         .to_string();
+    if !registrations.is_empty() {
+        let existing_json: Option<String> = conn
+            .query_row(
+                "SELECT report_json FROM invocations WHERE invocation_id = ?1",
+                params![invocation_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(existing_json) = existing_json {
+            if existing_json != report_json {
+                bail!("registered invocation {invocation_id} conflicts with existing report JSON");
+            }
+            return existing_persisted_report(&conn, db_path, &invocation_id);
+        }
+    }
+    let now_ms = now_unix_ms()?;
     let staged_artifacts = report
         .evals
         .iter()
@@ -731,7 +778,6 @@ pub fn persist_report(db_path: &Path, report: &RunReport) -> Result<PersistedRep
             ledger::stage_artifacts(db_path, &paths)
         })
         .collect::<Result<Vec<_>>>()?;
-    let report_json = serde_json::to_string(report).context("serializing run report")?;
 
     let tx = conn
         .transaction()
@@ -786,23 +832,27 @@ pub fn persist_report(db_path: &Path, report: &RunReport) -> Result<PersistedRep
         // spec file's containing directory (never the process CWD) so a
         // CLI/MCP invocation from anywhere still records the right repo.
         let (git_sha, repo) = git_provenance(metadata.spec_path.as_deref());
-        let registration = AttemptRegistration {
-            identity: AttemptIdentity {
-                attempt_id: format!("ordinary:{run_id}"),
-                idempotency_key: format!("ordinary:{run_id}"),
-                source: "crucible.persist_report".to_string(),
-                benchmark_id: eval.id.clone(),
-                task_id: None,
-            },
-            definition: normalized_definition(
-                eval,
-                report.schema_version,
-                &metadata,
-                repo.as_deref(),
-                git_sha.as_deref(),
-            ),
-            treatment: normalized_treatment(&metadata, &runner_kind, &config_id),
-        };
+        let registration =
+            registrations
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| AttemptRegistration {
+                    identity: AttemptIdentity {
+                        attempt_id: format!("ordinary:{run_id}"),
+                        idempotency_key: format!("ordinary:{run_id}"),
+                        source: "crucible.persist_report".to_string(),
+                        benchmark_id: eval.id.clone(),
+                        task_id: None,
+                    },
+                    definition: normalized_definition(
+                        eval,
+                        report.schema_version,
+                        &metadata,
+                        repo.as_deref(),
+                        git_sha.as_deref(),
+                    ),
+                    treatment: normalized_treatment(&metadata, &runner_kind, &config_id),
+                });
         let terminal_outcome = normalized_terminal_outcome(eval, &metadata);
         tx.execute(
             "INSERT INTO run_records (
@@ -885,19 +935,20 @@ pub fn persist_report(db_path: &Path, report: &RunReport) -> Result<PersistedRep
         for task in metadata.prompt_tasks {
             tx.execute(
                 "INSERT INTO prompt_task_results (
-                    run_id, task_id, task_class, passed, latency_ms, response_id,
+                    run_id, task_id, task_class, passed, quality_eligible, latency_ms, response_id,
                     requested_model, response_model, prompt_hash, rubric_hash,
                     pass_metric, pass_k, tracked_results_json, prompt_tokens, completion_tokens, total_tokens,
                     cost_usd, output_text, evidence_json
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                    ?14, ?15, ?16, ?17, ?18, ?19
+                    ?14, ?15, ?16, ?17, ?18, ?19, ?20
                 )",
                 params![
                     run_id,
                     task.task_id,
                     task.class,
                     if task.passed { 1i64 } else { 0i64 },
+                    if task.quality_eligible { 1i64 } else { 0i64 },
                     opt_i64(task.latency_ms)?,
                     task.response_id,
                     task.requested_model,
@@ -948,14 +999,16 @@ pub fn persist_report(db_path: &Path, report: &RunReport) -> Result<PersistedRep
             .context("inserting harbor task result")?;
             harbor_task_results += 1;
         }
-        ledger::import_terminal_attempt(
-            &tx,
-            &registration,
-            &terminal_outcome,
-            &staged_artifacts[index],
-            now_ms,
-        )
-        .with_context(|| format!("importing normalized report attempt for {}", eval.id))?;
+        if runner_kind != "harbor_task" {
+            ledger::import_terminal_attempt(
+                &tx,
+                &registration,
+                &terminal_outcome,
+                &staged_artifacts[index],
+                now_ms,
+            )
+            .with_context(|| format!("importing normalized report attempt for {}", eval.id))?;
+        }
     }
 
     tx.commit().context("committing run-store transaction")?;
@@ -970,30 +1023,78 @@ pub fn persist_report(db_path: &Path, report: &RunReport) -> Result<PersistedRep
         harbor_task_results,
     })
 }
+fn registered_invocation_id(registrations: &[AttemptRegistration]) -> String {
+    let mut parts: Vec<&[u8]> = Vec::with_capacity(registrations.len() + 1);
+    parts.push(b"crucible.ordinary.invocation.v1");
+    parts.extend(
+        registrations
+            .iter()
+            .map(|registration| registration.identity.attempt_id.as_bytes()),
+    );
+    format!("ordinary:{}", stable_hash_bytes(parts))
+}
 
-struct RunnerExchangeInsertMeta<'a> {
-    composition_requested: Option<&'a str>,
-    effort_requested: Option<&'a str>,
-    agent_kwargs_digest: Option<&'a str>,
-    agent_allowed_hosts_digest: Option<&'a str>,
-    agent_kwargs_base_digest: Option<&'a str>,
-    cell_id: Option<&'a str>,
-    cell_run_id: Option<&'a str>,
-    task_set_digest: Option<&'a str>,
-    task_set_size: Option<u64>,
-    retry_policy_digest: Option<&'a str>,
-    comparison_task_digest: Option<&'a str>,
+fn existing_persisted_report(
+    conn: &Connection,
+    db_path: &Path,
+    invocation_id: &str,
+) -> Result<PersistedReport> {
+    let (output_dir, run_report, run_records, prompt_task_results, harbor_task_results): (
+        String,
+        String,
+        i64,
+        i64,
+        i64,
+    ) = conn
+        .query_row(
+            "SELECT i.output_dir, i.run_report_path,
+                    (SELECT COUNT(*) FROM run_records r
+                     WHERE r.invocation_id = i.invocation_id),
+                    (SELECT COUNT(*) FROM prompt_task_results p
+                     JOIN run_records r ON r.run_id = p.run_id
+                     WHERE r.invocation_id = i.invocation_id),
+                    (SELECT COUNT(*) FROM harbor_task_results h
+                     JOIN run_records r ON r.run_id = h.run_id
+                     WHERE r.invocation_id = i.invocation_id)
+             FROM invocations i
+             WHERE i.invocation_id = ?1",
+            params![invocation_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .context("querying existing run invocation")?;
+    Ok(PersistedReport {
+        schema_version: RUN_STORE_SCHEMA,
+        db: db_path.display().to_string(),
+        invocation_id: invocation_id.to_string(),
+        output_dir,
+        run_report,
+        run_records: usize::try_from(run_records).context("run record count is negative")?,
+        prompt_task_results: usize::try_from(prompt_task_results)
+            .context("prompt task count is negative")?,
+        harbor_task_results: usize::try_from(harbor_task_results)
+            .context("Harbor task count is negative")?,
+    })
 }
 
 fn insert_runner_exchange_record(
     tx: &Transaction<'_>,
     request: &RunnerExchangeRequest,
     result: &RunnerExchangeResult,
-    request_json: &str,
-    result_json: &str,
+    serialized: (&str, &str),
     now_ms: i64,
-    meta: RunnerExchangeInsertMeta<'_>,
+    requested: (Option<&str>, Option<&str>),
+    census_receipt: Option<&CanonicalTaskReceipt>,
 ) -> Result<i64> {
+    let (request_json, result_json) = serialized;
+    let (composition_requested, effort_requested) = requested;
     let error_code = result.error.as_ref().map(|error| error.code.as_str());
     let retryable = result
         .error
@@ -1033,17 +1134,17 @@ fn insert_runner_exchange_record(
             candidate_kind_label(request.candidate.kind),
             request.candidate.harness,
             request.candidate.harness_version,
-            meta.composition_requested,
-            meta.effort_requested,
-            meta.agent_kwargs_digest,
-            meta.agent_kwargs_base_digest,
-            meta.agent_allowed_hosts_digest,
-            meta.cell_id,
-            meta.cell_run_id,
-            meta.task_set_digest,
-            meta.comparison_task_digest,
-            meta.task_set_size.map(|value| value as i64),
-            meta.retry_policy_digest,
+            composition_requested,
+            effort_requested,
+            census_receipt.map(|receipt| receipt.agent_kwargs_digest.as_str()),
+            census_receipt.map(|receipt| receipt.agent_kwargs_base_digest.as_str()),
+            census_receipt.map(|receipt| receipt.agent_allowed_hosts_digest.as_str()),
+            census_receipt.map(|receipt| receipt.cell_id.as_str()),
+            census_receipt.map(|receipt| receipt.cell_run_id.as_str()),
+            census_receipt.map(|receipt| receipt.task_set_digest.as_str()),
+            census_receipt.map(|receipt| receipt.comparison_task_digest.as_str()),
+            census_receipt.map(|receipt| receipt.task_set_size as i64),
+            census_receipt.map(|receipt| receipt.retry_policy_digest.as_str()),
             model_provider,
             model_name,
             exchange_status_label(result.status),
@@ -1058,6 +1159,74 @@ fn insert_runner_exchange_record(
     )
     .context("inserting runner exchange receipt")?;
     Ok(tx.last_insert_rowid())
+}
+
+/// Persist the compatibility projection inside an existing ledger transaction.
+pub(crate) fn persist_runner_exchange_projection_tx(
+    tx: &Transaction<'_>,
+    registration: &AttemptRegistration,
+    request: &RunnerExchangeRequest,
+    result: &RunnerExchangeResult,
+) -> Result<i64> {
+    let request_json =
+        serde_json::to_string(request).context("serializing runner exchange request")?;
+    let result_json =
+        serde_json::to_string(result).context("serializing runner exchange result")?;
+    let composition_requested = request
+        .adapter_payload
+        .as_object()
+        .and_then(|payload| {
+            payload
+                .get("composition_requested")
+                .or_else(|| payload.get("composition"))
+        })
+        .and_then(Value::as_str);
+    let effort_requested = request.candidate.reasoning_effort.as_deref();
+    let canonical_status: Option<String> = tx
+        .query_row(
+            "SELECT status FROM eval_attempts WHERE attempt_id = ?1",
+            params![registration.identity.attempt_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("checking canonical Runner Exchange finalization")?;
+    match canonical_status.as_deref() {
+        Some("completed") | Some("failed") | Some("invalid") | Some("cancelled") | Some("lost") => {
+        }
+        Some(status) => bail!("Runner Exchange canonical attempt is not terminal: {status}"),
+        None => bail!("Runner Exchange canonical attempt must be finalized before projection"),
+    }
+    let existing: Option<(i64, String, String)> = tx
+        .query_row(
+            "SELECT record_id, request_json, result_json
+             FROM runner_exchange_records
+             WHERE invocation_id = ?1 AND exchange_id = ?2
+             ORDER BY record_id
+             LIMIT 1",
+            params![request.provenance.invocation_id, request.exchange_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .context("checking Runner Exchange projection idempotency")?;
+    if let Some((record_id, stored_request, stored_result)) = existing {
+        if stored_request != request_json || stored_result != result_json {
+            bail!(
+                "conflicting Runner Exchange projection for invocation {} exchange {}",
+                request.provenance.invocation_id,
+                request.exchange_id
+            )
+        }
+        return Ok(record_id);
+    }
+    insert_runner_exchange_record(
+        tx,
+        request,
+        result,
+        (&request_json, &result_json),
+        now_unix_ms()?,
+        (composition_requested, effort_requested),
+        None,
+    )
 }
 
 /// Persist one completed Harbor trial as one normal run row, its deterministic
@@ -1110,10 +1279,21 @@ fn harbor_receipt_config_id(receipt: &CanonicalTaskReceipt) -> String {
         serde_json::to_string(&identity).expect("Harbor identity map is serializable")
     )
 }
-fn content_ref_path(root: &Path, field: &str, value: &str) -> Result<PathBuf> {
-    let (_, relative) = value
+fn content_ref_parts(field: &str, value: &str) -> Result<(String, String)> {
+    let (digest, relative) = value
         .split_once('@')
         .with_context(|| format!("census receipt {field} must use a content reference"))?;
+    let hex = digest
+        .strip_prefix("sha256:")
+        .with_context(|| format!("census receipt {field} must use sha256 content identity"))?;
+    if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("census receipt {field} has an invalid sha256 content identity");
+    }
+    Ok((hex.to_ascii_lowercase(), relative.replace('\\', "/")))
+}
+
+fn content_ref_path(root: &Path, field: &str, value: &str) -> Result<PathBuf> {
+    let (_, relative) = content_ref_parts(field, value)?;
     let root = std::fs::canonicalize(root)
         .with_context(|| format!("canonicalizing census root {}", root.display()))?;
     let path = root.join(relative);
@@ -1130,6 +1310,157 @@ fn content_ref_path(root: &Path, field: &str, value: &str) -> Result<PathBuf> {
     }
     Ok(path)
 }
+
+fn normalized_source_name(value: &str) -> String {
+    value
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string()
+}
+
+fn projected_content_ref(
+    field: &str,
+    value: &str,
+    staged: &[crate::run_store::ledger::ArtifactReference],
+) -> Result<String> {
+    let (hex, relative) = content_ref_parts(field, value)?;
+    let expected_uri = format!("cas://sha256/{hex}");
+    let artifact = staged
+        .iter()
+        .find(|artifact| {
+            artifact.sha256.eq_ignore_ascii_case(&hex)
+                && artifact
+                    .source_name
+                    .as_deref()
+                    .map(normalized_source_name)
+                    .as_deref()
+                    == Some(relative.as_str())
+        })
+        .with_context(|| {
+            format!(
+                "census receipt {field} content object {value:?} was not staged by the canonical Harbor attempt"
+            )
+        })?;
+    if artifact.cas_uri != expected_uri {
+        bail!(
+            "staged Harbor artifact {} has non-canonical CAS URI {}",
+            artifact.sha256,
+            artifact.cas_uri
+        );
+    }
+    Ok(artifact.cas_uri.clone())
+}
+
+fn projected_optional_content_ref(
+    field: &str,
+    value: Option<&String>,
+    staged: &[crate::run_store::ledger::ArtifactReference],
+) -> Result<Option<String>> {
+    value
+        .map(|value| projected_content_ref(field, value, staged))
+        .transpose()
+}
+
+#[derive(Debug, Clone)]
+struct ProjectedHarborRefs {
+    request_ref: String,
+    result_ref: String,
+    failure_detail_ref: Option<String>,
+    grader_receipt_ref: Option<String>,
+    transcript_ref: Option<String>,
+    evidence_refs: Vec<String>,
+}
+
+fn projected_harbor_refs(
+    receipt: &CanonicalTaskReceipt,
+    staged: &[crate::run_store::ledger::ArtifactReference],
+) -> Result<ProjectedHarborRefs> {
+    let request_ref = receipt
+        .runner_exchange_request_ref
+        .as_deref()
+        .context("census receipt is missing runner exchange request reference")?;
+    let result_ref = receipt
+        .runner_exchange_result_ref
+        .as_deref()
+        .context("census receipt is missing runner exchange result reference")?;
+    let evidence_refs = receipt
+        .evidence_refs
+        .iter()
+        .map(|value| projected_content_ref("evidence_refs", value, staged))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(ProjectedHarborRefs {
+        request_ref: projected_content_ref("runner_exchange_request_ref", request_ref, staged)?,
+        result_ref: projected_content_ref("runner_exchange_result_ref", result_ref, staged)?,
+        failure_detail_ref: projected_optional_content_ref(
+            "failure_detail_ref",
+            receipt.failure_detail_ref.as_ref(),
+            staged,
+        )?,
+        grader_receipt_ref: projected_optional_content_ref(
+            "grader_receipt_ref",
+            receipt.grader_receipt_ref.as_ref(),
+            staged,
+        )?,
+        transcript_ref: projected_optional_content_ref(
+            "transcript_ref",
+            receipt.transcript_ref.as_ref(),
+            staged,
+        )?,
+        evidence_refs,
+    })
+}
+
+fn normalized_ref_digest(field: &str, value: &str) -> Result<String> {
+    if let Some(hex) = value.strip_prefix("cas://sha256/") {
+        if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            bail!("stored {field} has an invalid CAS digest");
+        }
+        return Ok(hex.to_ascii_lowercase());
+    }
+    content_ref_parts(field, value).map(|(hex, _)| hex)
+}
+
+fn same_ref_identity(field: &str, left: &str, right: &str) -> Result<bool> {
+    Ok(normalized_ref_digest(field, left)? == normalized_ref_digest(field, right)?)
+}
+
+fn normalize_receipt_identity(value: &Value) -> Result<Value> {
+    let mut value = value.clone();
+    let object = value
+        .as_object_mut()
+        .context("census receipt identity must be a JSON object")?;
+    for field in [
+        "runner_exchange_request_ref",
+        "runner_exchange_result_ref",
+        "failure_detail_ref",
+        "grader_receipt_ref",
+        "transcript_ref",
+    ] {
+        if let Some(raw) = object.get(field).and_then(Value::as_str) {
+            object.insert(
+                field.to_string(),
+                Value::String(format!(
+                    "cas://sha256/{}",
+                    normalized_ref_digest(field, raw)?
+                )),
+            );
+        }
+    }
+    if let Some(refs) = object
+        .get_mut("evidence_refs")
+        .and_then(Value::as_array_mut)
+    {
+        for raw in refs.iter_mut() {
+            let digest = raw
+                .as_str()
+                .with_context(|| "census receipt evidence_refs must contain strings")
+                .and_then(|value| normalized_ref_digest("evidence_refs", value))?;
+            *raw = Value::String(format!("cas://sha256/{digest}"));
+        }
+    }
+    Ok(value)
+}
+
 fn canonical_stage_manifest_digest(root: &Path) -> Result<String> {
     let path = root.join("stage-manifest.json");
     let value: Value = serde_json::from_slice(
@@ -1138,6 +1469,7 @@ fn canonical_stage_manifest_digest(root: &Path) -> Result<String> {
     .with_context(|| format!("parsing {}", path.display()))?;
     canonical_json_sha256(&value, "stage manifest")
 }
+
 fn staged_identity_matches(field: &str, staged: Option<&Value>, receipt: Option<&Value>) -> bool {
     let staged = staged.filter(|value| !value.is_null());
     let receipt = receipt.filter(|value| !value.is_null());
@@ -1247,12 +1579,12 @@ fn validate_staged_receipt_identity(root: &Path, receipt: &CanonicalTaskReceipt)
     }
     Ok(())
 }
+
 fn persisted_harbor_trial(
     db_path: &Path,
     receipt: &CanonicalTaskReceipt,
     exchange_record_id: i64,
-    request_ref: &str,
-    result_ref: &str,
+    projected: &ProjectedHarborRefs,
 ) -> PersistedHarborTrial {
     PersistedHarborTrial {
         schema_version: RUN_STORE_SCHEMA,
@@ -1271,15 +1603,15 @@ fn persisted_harbor_trial(
         exchange_record_id,
         trial_status: receipt.trial_status.clone(),
         failure_class: receipt.failure_class.clone(),
-        failure_detail_ref: receipt.failure_detail_ref.clone(),
+        failure_detail_ref: projected.failure_detail_ref.clone(),
         failure_stage: receipt.failure_stage.clone(),
         failure_code: receipt.failure_code.clone(),
-        request_ref: request_ref.to_string(),
-        result_ref: result_ref.to_string(),
+        request_ref: projected.request_ref.clone(),
+        result_ref: projected.result_ref.clone(),
         stage_manifest_digest: receipt.stage_manifest_digest.clone(),
-        grader_receipt_ref: receipt.grader_receipt_ref.clone(),
-        transcript_ref: receipt.transcript_ref.clone(),
-        evidence_refs: receipt.evidence_refs.clone(),
+        grader_receipt_ref: projected.grader_receipt_ref.clone(),
+        transcript_ref: projected.transcript_ref.clone(),
+        evidence_refs: projected.evidence_refs.clone(),
         row_id: receipt.row_id.clone(),
         cohort_id: receipt.cohort_id.clone(),
         baseline_id: receipt.baseline_id.clone(),
@@ -1291,7 +1623,8 @@ struct CensusRunRecordInsert<'a> {
     trial_json: &'a str,
     now_ms: i64,
     run_report_path: Option<&'a str>,
-    evidence_path: Option<&'a str>,
+    run_report_cas_uri: Option<&'a str>,
+    evidence_cas_uri: Option<&'a str>,
     is_reliability_failure: bool,
     has_reliability: bool,
 }
@@ -1307,7 +1640,8 @@ fn ensure_census_run_record(
         trial_json,
         now_ms,
         run_report_path,
-        evidence_path,
+        run_report_cas_uri,
+        evidence_cas_uri,
         is_reliability_failure,
         has_reliability,
     } = insert;
@@ -1432,8 +1766,8 @@ fn ensure_census_run_record(
             model_name,
             now_ms,
             output_dir,
-            run_report_path,
-            evidence_path,
+            run_report_cas_uri,
+            evidence_cas_uri,
             receipt_json,
             &receipt.harness,
             receipt.response_model_attestation.as_deref(),
@@ -1457,33 +1791,25 @@ fn ensure_census_run_record(
     Ok(true)
 }
 
-pub(crate) fn persist_harbor_trial(
-    db_path: &Path,
+/// Persist one Harbor projection inside the canonical terminal transaction.
+pub(crate) fn persist_harbor_trial_tx(
+    tx: &Transaction<'_>,
     root: &Path,
+    staged_artifacts: &[crate::run_store::ledger::ArtifactReference],
     request: &RunnerExchangeRequest,
     result: &RunnerExchangeResult,
     receipt: &CanonicalTaskReceipt,
     trial: &Value,
 ) -> Result<PersistedHarborTrial> {
+    let db_path = Path::new(
+        tx.path()
+            .context("Harbor projection transaction has no database path")?,
+    );
     receipt.validate().context("validating census receipt")?;
-    let actual_stage_manifest_digest = canonical_stage_manifest_digest(root)?;
-    if receipt.stage_manifest_digest != actual_stage_manifest_digest {
-        anyhow::bail!("census receipt stage_manifest_digest identity does not match canonical stage-manifest.json");
-    }
-    validate_staged_receipt_identity(root, receipt)?;
     if receipt.task_id != request.task_id {
         anyhow::bail!("census receipt task identity mismatch");
     }
-    let request_ref = receipt
-        .runner_exchange_request_ref
-        .as_deref()
-        .context("census receipt is missing runner exchange request reference")?;
-    let result_ref = receipt
-        .runner_exchange_result_ref
-        .as_deref()
-        .context("census receipt is missing runner exchange result reference")?;
-    validate_db_write_path(db_path)?;
-    let mut conn = open_initialized(db_path)?;
+    let projected = projected_harbor_refs(receipt, staged_artifacts)?;
     let now_ms = now_unix_ms()?;
     let receipt_json = serde_json::to_string(receipt).context("serializing census receipt")?;
     let trial_json = serde_json::to_string(trial).context("serializing Harbor trial")?;
@@ -1491,9 +1817,6 @@ pub(crate) fn persist_harbor_trial(
         serde_json::to_string(request).context("serializing runner exchange request")?;
     let result_json =
         serde_json::to_string(result).context("serializing runner exchange result")?;
-    let tx = conn
-        .transaction()
-        .context("opening census ingest transaction")?;
     tx.execute_batch("PRAGMA defer_foreign_keys = ON")?;
     let mut identity_rows = Vec::new();
     let mut identity_statement = tx.prepare(
@@ -1522,19 +1845,25 @@ pub(crate) fn persist_harbor_trial(
     {
         let existing_receipt: CanonicalTaskReceipt =
             serde_json::from_str(&existing_json).context("parsing existing census receipt")?;
-        let existing_value = serde_json::to_value(&existing_receipt)?;
-        let receipt_value = serde_json::to_value(receipt)?;
+        let existing_value = normalize_receipt_identity(&serde_json::to_value(&existing_receipt)?)?;
+        let receipt_value = normalize_receipt_identity(&serde_json::to_value(receipt)?)?;
         if existing_value == receipt_value
-            && existing_request_ref == request_ref
-            && existing_result_ref == result_ref
+            && same_ref_identity(
+                "runner_exchange_request_ref",
+                &existing_request_ref,
+                &projected.request_ref,
+            )?
+            && same_ref_identity(
+                "runner_exchange_result_ref",
+                &existing_result_ref,
+                &projected.result_ref,
+            )?
         {
-            tx.rollback().context("closing exact census replay")?;
             return Ok(persisted_harbor_trial(
                 db_path,
                 receipt,
                 exchange_record_id,
-                request_ref,
-                result_ref,
+                &projected,
             ));
         }
         bail!(
@@ -1544,6 +1873,11 @@ pub(crate) fn persist_harbor_trial(
         );
     }
 
+    let actual_stage_manifest_digest = canonical_stage_manifest_digest(root)?;
+    if receipt.stage_manifest_digest != actual_stage_manifest_digest {
+        anyhow::bail!("census receipt stage_manifest_digest identity does not match canonical stage-manifest.json");
+    }
+    validate_staged_receipt_identity(root, receipt)?;
     let mut existing = Vec::new();
     let mut statement = tx.prepare(
         "SELECT receipt_json FROM harness_census_receipts WHERE cell_run_id = ?1 ORDER BY task_id",
@@ -1743,22 +2077,22 @@ pub(crate) fn persist_harbor_trial(
         || existing
             .iter()
             .any(|item| item.trial_status == "reliability_failure");
-    let (run_report_path, evidence_path) = if is_reliability_failure {
-        (None, None)
+    let (run_report_path, run_report_cas_uri, evidence_cas_uri) = if is_reliability_failure {
+        (None, None, None)
     } else {
         let report_ref = receipt
             .evidence_refs
             .first()
             .context("normal census receipt is missing its Harbor trial evidence reference")?;
         let report_path = content_ref_path(root, "run_report_path", report_ref)?;
-        let evidence_path = content_ref_path(root, "evidence_path", result_ref)?;
         (
             Some(report_path.display().to_string()),
-            Some(evidence_path.display().to_string()),
+            projected.evidence_refs.first().cloned(),
+            Some(projected.result_ref.clone()),
         )
     };
     let census_run_exists = ensure_census_run_record(
-        &tx,
+        tx,
         request,
         receipt,
         CensusRunRecordInsert {
@@ -1766,31 +2100,23 @@ pub(crate) fn persist_harbor_trial(
             trial_json: &trial_json,
             now_ms,
             run_report_path: run_report_path.as_deref(),
-            evidence_path: evidence_path.as_deref(),
+            run_report_cas_uri: run_report_cas_uri.as_deref(),
+            evidence_cas_uri: evidence_cas_uri.as_deref(),
             is_reliability_failure,
             has_reliability,
         },
     )?;
     let exchange_record_id = insert_runner_exchange_record(
-        &tx,
+        tx,
         request,
         result,
-        &request_json,
-        &result_json,
+        (&request_json, &result_json),
         now_ms,
-        RunnerExchangeInsertMeta {
-            composition_requested: receipt.composition_requested.as_deref(),
-            effort_requested: receipt.effort_requested.as_deref(),
-            agent_kwargs_digest: Some(receipt.agent_kwargs_digest.as_str()),
-            agent_allowed_hosts_digest: Some(receipt.agent_allowed_hosts_digest.as_str()),
-            agent_kwargs_base_digest: Some(receipt.agent_kwargs_base_digest.as_str()),
-            cell_id: Some(receipt.cell_id.as_str()),
-            cell_run_id: Some(receipt.cell_run_id.as_str()),
-            task_set_digest: Some(receipt.task_set_digest.as_str()),
-            task_set_size: Some(receipt.task_set_size),
-            retry_policy_digest: Some(receipt.retry_policy_digest.as_str()),
-            comparison_task_digest: Some(receipt.comparison_task_digest.as_str()),
-        },
+        (
+            receipt.composition_requested.as_deref(),
+            receipt.effort_requested.as_deref(),
+        ),
+        Some(receipt),
     )?;
     tx.execute(
         "INSERT INTO harness_census_receipts (crucible_run_id, trial_id, campaign_id, cell_id,
@@ -1812,8 +2138,8 @@ pub(crate) fn persist_harbor_trial(
             &receipt.retry_policy_digest,
             &receipt.agent_kwargs_base_digest,
             exchange_record_id,
-            request_ref,
-            result_ref,
+            &projected.request_ref,
+            &projected.result_ref,
             &receipt_json,
             now_ms,
         ],
@@ -1845,7 +2171,7 @@ pub(crate) fn persist_harbor_trial(
                 trial
                     .pointer("/verifier_result/test_stdout")
                     .and_then(Value::as_str),
-                serde_json::to_string(&receipt.evidence_refs)?,
+                serde_json::to_string(&projected.evidence_refs)?,
                 &trial_json,
             ],
         )?;
@@ -1903,13 +2229,11 @@ pub(crate) fn persist_harbor_trial(
             ],
         )?;
     }
-    tx.commit().context("committing canonical census cell")?;
     Ok(persisted_harbor_trial(
         db_path,
         receipt,
         exchange_record_id,
-        request_ref,
-        result_ref,
+        &projected,
     ))
 }
 fn candidate_kind_label(kind: CandidateKind) -> &'static str {
@@ -2078,12 +2402,26 @@ pub(crate) fn git_provenance(spec_path: Option<&str>) -> (Option<String>, Option
         None => return (None, None),
     };
     let git_sha = run_git(&dir, &["rev-parse", "HEAD"]);
-    let repo = run_git(&dir, &["rev-parse", "--show-toplevel"]).and_then(|toplevel| {
-        Path::new(&toplevel)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-    });
+    let repo = run_git(&dir, &["remote", "get-url", "origin"])
+        .and_then(|remote| repository_name(&remote))
+        .or_else(|| {
+            run_git(&dir, &["rev-parse", "--show-toplevel"]).and_then(|toplevel| {
+                Path::new(&toplevel)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+        });
     (git_sha, repo)
+}
+
+fn repository_name(remote: &str) -> Option<String> {
+    let segment = remote
+        .trim()
+        .trim_end_matches('/')
+        .rsplit(['/', ':'])
+        .next()?;
+    let name = segment.strip_suffix(".git").unwrap_or(segment);
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 /// Run `git <args>` in `dir`, returning trimmed stdout on a successful exit
@@ -3009,7 +3347,13 @@ fn attribution_for(left_run: &StoredRun, right_run: &StoredRun) -> (&'static str
 fn system_prompt_hash(config_id: &str) -> &str {
     config_id
         .split_once(":prompt=")
-        .and_then(|(_, rest)| rest.split_once(":scoring=").map(|(hash, _)| hash))
+        .and_then(|(_, rest)| {
+            rest.split_once(":scoring=")
+                .or_else(|| rest.split_once(":harness="))
+                .or_else(|| rest.split_once(":tools="))
+                .map(|(hash, _)| hash)
+                .or(Some(rest))
+        })
         .unwrap_or("")
 }
 fn harbor_identity_value(config_id: &str, key: &str) -> Option<String> {
@@ -3145,7 +3489,7 @@ fn normalized_prompt_metric(
     side: &str,
 ) -> std::result::Result<Option<PromptMetricIdentity>, String> {
     let mut expected: Option<Option<PromptMetricIdentity>> = None;
-    for task in tasks {
+    for task in tasks.iter().filter(|task| task.quality_eligible) {
         let identity = match (&task.pass_metric, task.pass_k) {
             (None, None)
                 if task
@@ -3285,14 +3629,14 @@ fn compare_by_class(
 ) -> Vec<ClassComparison> {
     let mut classes: BTreeMap<String, (Vec<&StoredPromptTask>, Vec<&StoredPromptTask>)> =
         BTreeMap::new();
-    for task in left {
+    for task in left.iter().filter(|task| task.quality_eligible) {
         classes
             .entry(task_class(task).to_string())
             .or_default()
             .0
             .push(task);
     }
-    for task in right {
+    for task in right.iter().filter(|task| task.quality_eligible) {
         classes
             .entry(task_class(task).to_string())
             .or_default()
@@ -3417,6 +3761,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
             task_id TEXT NOT NULL,
             task_class TEXT,
             passed INTEGER NOT NULL,
+            quality_eligible INTEGER NOT NULL DEFAULT 1,
             latency_ms INTEGER,
             response_id TEXT,
             requested_model TEXT,
@@ -3434,6 +3779,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
             evidence_json TEXT NOT NULL,
             PRIMARY KEY (run_id, task_id)
         );
+
 
         CREATE TABLE IF NOT EXISTS harbor_task_results (
             run_id TEXT NOT NULL REFERENCES run_records(run_id) ON DELETE CASCADE,
@@ -3574,6 +3920,23 @@ fn init_schema(conn: &Connection) -> Result<()> {
         "TEXT",
     )?;
     ensure_column(conn, "prompt_task_results", "task_class", "TEXT")?;
+    ensure_column(
+        conn,
+        "prompt_task_results",
+        "quality_eligible",
+        "INTEGER NOT NULL DEFAULT 1",
+    )?;
+    conn.execute(
+        "UPDATE prompt_task_results
+         SET quality_eligible = 0
+         WHERE quality_eligible = 1
+           AND json_extract(evidence_json, '$.verdict') = 'unknown'
+           AND run_id IN (
+               SELECT run_id FROM run_records WHERE runner_kind = 'agentic_judge'
+           )",
+        [],
+    )
+    .context("backfilling agentic UNKNOWN prompt denominator eligibility")?;
     ensure_column(conn, "prompt_task_results", "latency_ms", "INTEGER")?;
     ensure_column(conn, "prompt_task_results", "response_id", "TEXT")?;
     ensure_column(conn, "prompt_task_results", "pass_metric", "TEXT")?;
@@ -3596,6 +3959,13 @@ fn init_schema(conn: &Connection) -> Result<()> {
         "reliability_failure_json",
         "TEXT",
     )?;
+    conn.execute(
+        "UPDATE harbor_task_results
+         SET quality_eligible = 0
+         WHERE reliability_failure_json IS NOT NULL",
+        [],
+    )
+    .context("backfilling Harbor reliability denominator eligibility")?;
     ensure_run_record_column(conn, "harness")?;
     ensure_run_record_column(conn, "tool_allowlist")?;
     ensure_run_record_column(conn, "trace_path")?;
@@ -4050,17 +4420,10 @@ fn normalized_definition(
     source_repo: Option<&str>,
     source_revision: Option<&str>,
 ) -> NormalizedDefinition {
-    let mut spec = metadata
+    let spec = metadata
         .spec_path
         .as_deref()
         .and_then(|path| read_json_artifact(Path::new(path)).ok());
-    if let Some(corpus) = spec
-        .as_mut()
-        .and_then(|value| value.pointer_mut("/runner/corpus"))
-        .and_then(Value::as_object_mut)
-    {
-        corpus.remove("config");
-    }
     let schema_version = spec
         .as_ref()
         .and_then(|value| value.get("schema_version"))
@@ -4094,14 +4457,9 @@ fn normalized_treatment(
     });
     let requested = serde_json::json!({
         "runner_kind": runner_kind,
-        "runner": runner_kind,
         "config_id": config_id,
-        "config": config_id,
-        "provider": metadata.provider,
-        "model": model_name,
         "model_provider": metadata.provider,
         "model_name": model_name,
-        "harness": metadata.harness,
         "harness_name": metadata.harness,
         "harness_version": metadata.harbor_version,
         "reasoning_effort": metadata.harbor_reasoning_effort,
@@ -4138,26 +4496,50 @@ fn normalized_reliability_failure(metadata: &EvidenceMetadata) -> Option<(String
                 .reliability_failure_json
                 .as_deref()
                 .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+            let code = value
+                .as_ref()
+                .and_then(|value| value.get("code"))
+                .and_then(Value::as_str)
+                .unwrap_or("reliability_failure");
+            let policy = crucible_core::harbor_reliability_policy(code);
             (
                 value
                     .as_ref()
                     .and_then(|value| value.get("class"))
                     .and_then(Value::as_str)
+                    .or_else(|| policy.map(|policy| policy.class))
                     .unwrap_or("reliability")
                     .to_string(),
-                value
-                    .as_ref()
-                    .and_then(|value| value.get("code"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("reliability_failure")
-                    .to_string(),
+                code.to_string(),
                 value
                     .as_ref()
                     .and_then(|value| value.get("retryable"))
                     .and_then(Value::as_bool)
+                    .or_else(|| policy.map(|policy| policy.retryable))
                     .unwrap_or(false),
             )
         })
+}
+
+fn reliability_is_runtime_failure(class: &str, code: &str, retryable: bool) -> bool {
+    matches!(class, "timeout" | "execution" | "runtime")
+        || (class == "provider" && retryable)
+        || matches!(
+            code,
+            "adapter_timeout"
+                | "harbor_timeout"
+                | "harbor_execution_failed"
+                | "harbor_job_setup_failed"
+                | "harbor_spawn_failed"
+                | "harbor_status_failed"
+                | "harbor_output_failed"
+                | "harbor_process_failed"
+                | "harbor_trial_missing"
+                | "harbor_trial_evidence_unreadable"
+                | "provider_request_failed"
+                | "provider_rate_limited"
+                | "max_turns_exceeded"
+        )
 }
 
 fn sum_optional_u64(values: impl Iterator<Item = Option<u64>>) -> Option<u64> {
@@ -4179,11 +4561,13 @@ fn sum_optional_f64(values: impl Iterator<Item = Option<f64>>) -> Option<f64> {
 fn normalized_terminal_outcome(eval: &EvalReport, metadata: &EvidenceMetadata) -> TerminalOutcome {
     let reliability = normalized_reliability_failure(metadata);
     let has_reliability = reliability.is_some();
-    let quality_eligible = eval.score.n > 0 && eval.score.point.is_some() && !has_reliability;
+    let has_score = eval.score.n > 0 && eval.score.point.is_some();
+    let quality_eligible = has_score && !has_reliability && metadata.trusted;
     let (failure_class, failure_code, retryable) = reliability
+        .clone()
         .map(|(class, code, retryable)| (Some(class), Some(code), Some(retryable)))
         .unwrap_or((None, None, None));
-    let outcome = if !quality_eligible {
+    let outcome = if has_reliability || !has_score {
         "unknown"
     } else if eval.score.successes == eval.score.n {
         "pass"
@@ -4212,9 +4596,8 @@ fn normalized_terminal_outcome(eval: &EvalReport, metadata: &EvidenceMetadata) -
                 .and_then(Value::as_str)
                 .map(str::to_string)
         });
-    let input_tokens = sum_optional_u64(metadata.prompt_tasks.iter().map(|task| task.input_units));
-    let output_tokens =
-        sum_optional_u64(metadata.prompt_tasks.iter().map(|task| task.output_units));
+    let input_units = sum_optional_u64(metadata.prompt_tasks.iter().map(|task| task.input_units));
+    let output_units = sum_optional_u64(metadata.prompt_tasks.iter().map(|task| task.output_units));
     let cost_usd = sum_optional_f64(metadata.prompt_tasks.iter().map(|task| task.cost_usd));
     let latency_ms = sum_optional_u64(
         metadata
@@ -4223,12 +4606,18 @@ fn normalized_terminal_outcome(eval: &EvalReport, metadata: &EvidenceMetadata) -
             .map(|task| task.latency_ms)
             .chain(metadata.harbor_tasks.iter().map(|task| task.latency_ms)),
     );
+    let status = reliability
+        .as_ref()
+        .map(|(class, code, retryable)| {
+            if reliability_is_runtime_failure(class, code, *retryable) {
+                "failed"
+            } else {
+                "invalid"
+            }
+        })
+        .unwrap_or("completed");
     TerminalOutcome {
-        status: if has_reliability {
-            "invalid".to_string()
-        } else {
-            "completed".to_string()
-        },
+        status: status.to_string(),
         outcome: outcome.to_string(),
         quality_eligible,
         failure_class,
@@ -4241,7 +4630,7 @@ fn normalized_terminal_outcome(eval: &EvalReport, metadata: &EvidenceMetadata) -
         observed_harness_version: metadata.harbor_version.clone(),
         observed_composition: metadata.harbor_composition.clone(),
         judge_calibration_status,
-        score: if has_reliability {
+        score: if has_reliability || !has_score {
             ScoreFields::default()
         } else {
             ScoreFields {
@@ -4256,8 +4645,8 @@ fn normalized_terminal_outcome(eval: &EvalReport, metadata: &EvidenceMetadata) -
             }
         },
         usage: UsageFields {
-            input_tokens,
-            output_tokens,
+            input_tokens: input_units,
+            output_tokens: output_units,
             cost_usd,
             latency_ms,
             ..UsageFields::default()
@@ -4348,12 +4737,10 @@ fn merge_prompt_metadata(
         // `None` (no calibration measured at all) is untrusted, the same
         // "locked/unlicensed until measured" default `judge_licence_key`
         // uses — an unmeasured judge is diagnostic, not licensed.
-        metadata.trusted = value
-            .get("calibration")
-            .filter(|calibration| !calibration.is_null())
-            .and_then(|calibration| calibration.get("unlocked"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        metadata.trusted = metadata
+            .judge_licence
+            .as_ref()
+            .is_some_and(|licence| licence.unlocked);
     }
 
     let provider = metadata.provider.as_deref().unwrap_or("provider");
@@ -4376,32 +4763,29 @@ fn merge_prompt_metadata(
         .and_then(Value::as_array)
         .with_context(|| format!("{artifact} is prompt evidence without a tasks array"))?;
 
-    // Backlog 973: fold grader/scoring-method identity into config identity.
-    // `rubric_hash` (`expectation_kind` + value for prompt_benchmark, rubric
-    // text for agentic_judge) already captures a per-task grading change —
-    // it was computed and stored per trial but never read back into config
-    // identity, so two runs whose corpora declared different grading could
-    // silently share a config_id. Aggregate it (sorted, so task ORDER never
-    // moves the identity) into one scoring_id per run: unlike `harness`/
-    // `tool_allowlist`, this is not optional metadata a run may lack, so it
-    // is folded in unconditionally rather than as an additive-when-present
-    // suffix — a corpus that changes its grading definitions earns a
-    // genuinely distinct config_id from this point on, the same way a
-    // different model or system prompt already does.
+    // Backlog 973: fold grader/scoring-method identity into config identity
+    // when evidence carries rubric hashes. Legacy evidence without that field
+    // keeps its historical config-id shape.
     let mut rubric_hashes: Vec<&str> = tasks
         .iter()
         .filter_map(|task| task.get("rubric_hash").and_then(Value::as_str))
         .collect();
     rubric_hashes.sort_unstable();
-    let scoring_id = stable_hash_bytes(rubric_hashes.iter().map(|hash| hash.as_bytes()));
+    let scoring_id = if rubric_hashes.is_empty() {
+        String::new()
+    } else {
+        stable_hash_bytes(rubric_hashes.iter().map(|hash| hash.as_bytes()))
+    };
     metadata.scoring_id = scoring_id.clone();
 
     let mut config_id = format!(
-        "{config_prefix}:{provider}:{model}:temp={temperature}:max={max_output_units}:prompt={system_prompt_hash}:scoring={scoring_id}"
+        "{config_prefix}:{provider}:{model}:temp={temperature}:max={max_output_units}:prompt={system_prompt_hash}"
     );
-    // Additive suffixes only — a run with neither field recorded gets the
-    // exact same config_id it would have before backlog 027, so pre-existing
-    // config identities never shift under a schema reopen.
+    if !scoring_id.is_empty() {
+        config_id.push_str(&format!(":scoring={scoring_id}"));
+    }
+    // Additive suffixes only — harness/tool metadata remains opt-in, and
+    // evidence without a rubric hash retains its pre-scoring identity.
     if let Some(harness) = &metadata.harness {
         config_id.push_str(&format!(":harness={harness}"));
     }
@@ -4418,6 +4802,16 @@ fn merge_prompt_metadata(
             .get("passed")
             .and_then(Value::as_bool)
             .with_context(|| format!("{artifact} prompt task {task_id:?} is missing passed"))?;
+        let quality_eligible = value
+            .get("quality_eligible")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+            && task
+                .get("quality_eligible")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+            && !(config_prefix == "judge"
+                && task.get("verdict").and_then(Value::as_str) == Some("unknown"));
         let tracked_results_json = match task.get("tracked_results") {
             None => "[]".to_string(),
             Some(value) if value.is_array() => {
@@ -4433,6 +4827,7 @@ fn merge_prompt_metadata(
             pass_metric: None,
             pass_k: None,
             passed,
+            quality_eligible,
             latency_ms: opt_u64(task.get("latency_ms")),
             response_id: opt_string(task.get("response_id")),
             requested_model: opt_string(task.get("requested_model")),
@@ -4695,6 +5090,7 @@ fn merge_pass_k_task_rows(
             pass_metric: Some(metric.to_string()),
             pass_k: Some(k),
             passed,
+            quality_eligible: true,
             latency_ms: None,
             response_id: None,
             requested_model: None,
@@ -4847,13 +5243,19 @@ fn merge_harbor_metadata(metadata: &mut EvidenceMetadata, artifact: &str, value:
         };
         let passed = task.get("passed").and_then(Value::as_bool);
         let reward = task.get("reward").and_then(Value::as_f64);
-        let quality_eligible = task
+        let declared_quality_eligible = task
             .get("quality_eligible")
             .and_then(Value::as_bool)
-            .unwrap_or(passed.is_some() && reward.is_some());
-        let reliability_failure_json = task
+            .unwrap_or(true);
+        let reliability_failure = task
             .get("reliability_failure")
-            .cloned()
+            .filter(|value| !value.is_null())
+            .cloned();
+        let quality_eligible = declared_quality_eligible
+            && passed.is_some()
+            && reward.is_some()
+            && reliability_failure.is_none();
+        let reliability_failure_json = reliability_failure
             .or_else(|| {
                 (!quality_eligible).then(|| {
                     serde_json::json!({
@@ -4998,7 +5400,7 @@ fn query_artifacts(conn: &Connection, run_id: &str) -> Result<Vec<StoredArtifact
 fn query_prompt_tasks(conn: &Connection, run_id: &str) -> Result<Vec<StoredPromptTask>> {
     let mut stmt = conn
         .prepare(
-            "SELECT task_id, task_class, passed, latency_ms, response_id, requested_model,
+            "SELECT task_id, task_class, passed, quality_eligible, latency_ms, response_id, requested_model,
                 response_model, prompt_hash, rubric_hash, pass_metric, pass_k, tracked_results_json,
                 prompt_tokens, completion_tokens, total_tokens, cost_usd, output_text,
                 evidence_json
@@ -5009,27 +5411,28 @@ fn query_prompt_tasks(conn: &Connection, run_id: &str) -> Result<Vec<StoredPromp
         .context("preparing prompt task query")?;
     let tasks = stmt
         .query_map(params![run_id], |row| {
-            let tracked_results_json: String = row.get(11)?;
-            let evidence_json: String = row.get(17)?;
+            let tracked_results_json: String = row.get(12)?;
+            let evidence_json: String = row.get(18)?;
             Ok(StoredPromptTask {
                 task_id: row.get(0)?,
                 class: row.get(1)?,
-                pass_metric: row.get(9)?,
-                pass_k: opt_i64_to_u64(row.get(10)?),
+                pass_metric: row.get(10)?,
+                pass_k: opt_i64_to_u64(row.get(11)?),
                 passed: row.get::<_, i64>(2)? != 0,
-                latency_ms: opt_i64_to_u64(row.get(3)?),
-                response_id: row.get(4)?,
-                requested_model: row.get(5)?,
-                response_model: row.get(6)?,
-                prompt_hash: row.get(7)?,
-                rubric_hash: row.get(8)?,
+                quality_eligible: row.get::<_, i64>(3)? != 0,
+                latency_ms: opt_i64_to_u64(row.get(4)?),
+                response_id: row.get(5)?,
+                requested_model: row.get(6)?,
+                response_model: row.get(7)?,
+                prompt_hash: row.get(8)?,
+                rubric_hash: row.get(9)?,
                 tracked_results: serde_json::from_str(&tracked_results_json)
                     .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?,
-                input_units: opt_i64_to_u64(row.get(12)?),
-                output_units: opt_i64_to_u64(row.get(13)?),
-                total_units: opt_i64_to_u64(row.get(14)?),
-                cost_usd: row.get(15)?,
-                output_text: row.get(16)?,
+                input_units: opt_i64_to_u64(row.get(13)?),
+                output_units: opt_i64_to_u64(row.get(14)?),
+                total_units: opt_i64_to_u64(row.get(15)?),
+                cost_usd: row.get(16)?,
+                output_text: row.get(17)?,
                 evidence_json: serde_json::from_str(&evidence_json)
                     .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?,
             })
@@ -5239,6 +5642,9 @@ fn i64_to_u64(value: i64) -> u64 {
 fn opt_i64_to_u64(value: Option<i64>) -> Option<u64> {
     value.and_then(|value| u64::try_from(value).ok())
 }
+fn is_true(value: &bool) -> bool {
+    *value
+}
 
 fn opt_string(value: Option<&Value>) -> Option<String> {
     value.and_then(Value::as_str).map(str::to_string)
@@ -5323,9 +5729,21 @@ fn format_rfc3339_ms(unix_ms: i64) -> Result<String> {
     let nanos = i128::from(unix_ms) * 1_000_000;
     let timestamp =
         OffsetDateTime::from_unix_timestamp_nanos(nanos).context("building run timestamp")?;
-    timestamp
-        .format(&Rfc3339)
-        .context("formatting run timestamp")
+    Ok(rfc3339_millis(timestamp))
+}
+
+pub(crate) fn rfc3339_millis(timestamp: OffsetDateTime) -> String {
+    let timestamp = timestamp.to_offset(time::UtcOffset::UTC);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        timestamp.year(),
+        timestamp.month() as u8,
+        timestamp.day(),
+        timestamp.hour(),
+        timestamp.minute(),
+        timestamp.second(),
+        timestamp.millisecond()
+    )
 }
 
 /// Parse a `--since`/`--until` bound: an RFC3339 timestamp
@@ -5466,6 +5884,25 @@ mod tests {
         let (git_sha, repo) = git_provenance(Some(spec_path.as_str()));
         assert_eq!(git_sha, Some(expected_sha));
         assert_eq!(repo, Some(expected_repo));
+    }
+
+    #[test]
+    fn git_provenance_uses_origin_name_across_worktree_directories() {
+        let root = temp_dir("git-provenance-origin");
+        init_scratch_git_repo(&root);
+        run_git_in(
+            &root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "git@github.com:misty-step/crucible.git",
+            ],
+        );
+        let spec_path = root.join("spec.json").display().to_string();
+
+        let (_, repo) = git_provenance(Some(spec_path.as_str()));
+        assert_eq!(repo.as_deref(), Some("crucible"));
     }
 
     #[test]
@@ -5791,6 +6228,54 @@ mod tests {
     }
 
     #[test]
+    fn harbor_reliability_migration_excludes_legacy_rows_from_denominators() {
+        let root = temp_dir("harbor-reliability-migration");
+        let db = root.join("runs.sqlite");
+        seed_response_model_legacy_db(&db, false);
+        let conn = Connection::open(&db).expect("open legacy Harbor ledger");
+        conn.execute_batch(
+            "CREATE TABLE harbor_task_results (
+                run_id TEXT NOT NULL REFERENCES run_records(run_id) ON DELETE CASCADE,
+                task_id TEXT NOT NULL,
+                task_digest TEXT,
+                comparison_task_digest TEXT,
+                passed INTEGER NOT NULL,
+                reward REAL NOT NULL,
+                reward_breakdown_json TEXT NOT NULL,
+                agent_name TEXT NOT NULL,
+                harbor_task_ref TEXT NOT NULL,
+                latency_ms INTEGER,
+                verifier_summary TEXT,
+                artifacts_json TEXT NOT NULL,
+                reliability_failure_json TEXT,
+                evidence_json TEXT NOT NULL,
+                PRIMARY KEY (run_id, task_id)
+            );
+            INSERT INTO harbor_task_results(
+                run_id, task_id, passed, reward, reward_breakdown_json,
+                agent_name, harbor_task_ref, artifacts_json,
+                reliability_failure_json, evidence_json
+            ) VALUES
+                ('run-legacy', 'reliability', 0, 0.0, '{}', 'agent', 'reliability', '[]', '{\"code\":\"timeout\"}', '{}'),
+                ('run-legacy', 'quality', 1, 1.0, '{}', 'agent', 'quality', '[]', NULL, '{}');",
+        )
+        .expect("seed legacy Harbor rows");
+        drop(conn);
+
+        let conn = open_initialized(&db).expect("migrate Harbor reliability schema");
+        let migrated: (i64, i64) = conn
+            .query_row(
+                "SELECT
+                    (SELECT quality_eligible FROM harbor_task_results WHERE task_id = 'reliability'),
+                    (SELECT quality_eligible FROM harbor_task_results WHERE task_id = 'quality')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read migrated Harbor eligibility");
+        assert_eq!(migrated, (0, 1));
+    }
+
+    #[test]
     fn response_model_migration_refuses_extra_columns_without_mutation() {
         let root = temp_dir("response-model-extra-column");
         let db = root.join("runs.sqlite");
@@ -5965,9 +6450,11 @@ mod tests {
             &db,
         )
         .expect_err("ordinary run ID collision must be refused");
-        assert!(error
-            .to_string()
-            .contains("collides with a different run identity"));
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("collides with a different run identity"),
+            "{message}"
+        );
         let conn = Connection::open(&db).expect("open collision ledger after ingest");
         let after: CollisionSnapshot = conn
             .query_row(
@@ -6216,8 +6703,8 @@ mod tests {
     }
 
     #[test]
-    fn opening_a_ledger_adds_nullable_pass_metric_and_k_columns() {
-        let root = temp_dir("pass-metric-migration");
+    fn opening_a_ledger_adds_prompt_quality_columns_with_historical_true_default() {
+        let root = temp_dir("prompt-quality-migration");
         let db = root.join("runs.sqlite");
         {
             let conn = Connection::open(&db).expect("open pre-migration ledger");
@@ -6243,6 +6730,12 @@ mod tests {
                 );",
             )
             .expect("create pre-metric prompt task table");
+            conn.execute(
+                "INSERT INTO prompt_task_results (run_id, task_id, passed, evidence_json)
+                 VALUES ('legacy-run', 'legacy-task', 1, '{}')",
+                [],
+            )
+            .expect("insert pre-migration prompt task");
         }
 
         let conn = open_initialized(&db).expect("migrate ledger");
@@ -6256,6 +6749,48 @@ mod tests {
             .expect("read columns");
         assert!(columns.iter().any(|column| column == "pass_metric"));
         assert!(columns.iter().any(|column| column == "pass_k"));
+        assert!(columns.iter().any(|column| column == "quality_eligible"));
+        let quality_eligible: i64 = conn
+            .query_row(
+                "SELECT quality_eligible FROM prompt_task_results
+                 WHERE run_id = 'legacy-run' AND task_id = 'legacy-task'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read migrated prompt eligibility");
+        assert_eq!(quality_eligible, 1);
+    }
+    #[test]
+    fn reopening_ledger_backfills_legacy_agentic_unknown_prompt_rows() {
+        let root = temp_dir("prompt-unknown-migration");
+        let db = root.join("runs.sqlite");
+        let report = agentic_judge_report(&root, "test/judge-model", true);
+        let evidence_path = Path::new(&report.evals[0].artifacts[1]);
+        let mut evidence: Value = serde_json::from_str(
+            &std::fs::read_to_string(evidence_path).expect("read agentic evidence"),
+        )
+        .expect("agentic evidence is JSON");
+        evidence["tasks"][0]["verdict"] = serde_json::json!("unknown");
+        evidence["tasks"][0]["passed"] = serde_json::json!(false);
+        std::fs::write(evidence_path, serde_json::to_string(&evidence).unwrap())
+            .expect("rewrite agentic UNKNOWN evidence");
+        persist_report(&db, &report).expect("persist agentic UNKNOWN report");
+
+        let legacy = Connection::open(&db).expect("open persisted ledger");
+        legacy
+            .execute("UPDATE prompt_task_results SET quality_eligible = 1", [])
+            .expect("simulate legacy default eligibility");
+        drop(legacy);
+
+        let conn = open_initialized(&db).expect("reopen migrated ledger");
+        let quality_eligible: i64 = conn
+            .query_row(
+                "SELECT quality_eligible FROM prompt_task_results",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read migrated UNKNOWN eligibility");
+        assert_eq!(quality_eligible, 0);
     }
 
     // ---- resolve_power / PowerResolution -------------------------------
@@ -6352,6 +6887,42 @@ mod tests {
         assert_eq!(resolution.power, RESOLUTION_TARGET_POWER);
     }
 
+    fn write_prompt_spec(path: &Path, system_prompt: &str) {
+        std::fs::write(
+            path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema_version": "crucible.eval_spec.v1",
+                "id": "prompt-smoke-v0",
+                "task": "prompt smoke",
+                "inputs": "one prompt",
+                "outputs": "text",
+                "graders": {"graders": [{"id": "text", "kind": "deterministic"}]},
+                "aggregation": "proportion",
+                "uncertainty": {"method": "wilson", "confidence": 0.95},
+                "decision": "test prompt execution",
+                "runner": {
+                    "kind": "prompt_benchmark",
+                    "corpus": {
+                        "source": "prompt_benchmark",
+                        "config": {
+                            "provider": "open_router",
+                            "model": "treated",
+                            "system_prompt": system_prompt,
+                            "credential_env": "OPENROUTER_API_KEY"
+                        },
+                        "tasks": [{
+                            "task_id": "exact",
+                            "prompt": "reply crucible-smoke",
+                            "expectation": {"kind": "exact", "value": "crucible-smoke"}
+                        }]
+                    }
+                }
+            }))
+            .expect("serialize prompt spec"),
+        )
+        .expect("write spec artifact");
+    }
+
     fn prompt_report(root: &Path, model: &str, success: bool) -> RunReport {
         prompt_report_with_temperature(root, model, success, Some(0))
     }
@@ -6364,11 +6935,7 @@ mod tests {
     ) -> RunReport {
         let out = root.join(model.replace('/', "-"));
         std::fs::create_dir_all(&out).expect("create output dir");
-        std::fs::write(
-            root.join("prompt-smoke-v0.json"),
-            r#"{"schema_version":"crucible.eval_spec.v1","task":"prompt-smoke","runner":{"kind":"prompt_benchmark","corpus":{"source":"prompt_tasks","config":{"model":"treated"},"tasks":[]}}}"#,
-        )
-        .expect("write spec artifact");
+        write_prompt_spec(&root.join("prompt-smoke-v0.json"), "prompt-one");
         let mut prompt_evidence = serde_json::json!({
             "schema_version": "crucible.prompt_run_evidence.v1",
             "spec_id": "prompt-smoke-v0",
@@ -7031,6 +7598,49 @@ mod tests {
             !list.runs[0].trusted,
             "a run whose calibration did not unlock must persist as untrusted"
         );
+        let normalized = ledger::list_attempts(
+            &db,
+            &ledger::AttemptListFilter {
+                benchmark_id: Some("agentic-judge-smoke".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("query normalized locked judge attempt");
+        assert_eq!(normalized.attempts.len(), 1);
+        assert_eq!(normalized.attempts[0].outcome, "pass");
+        assert!(!normalized.attempts[0].quality_eligible);
+        assert_eq!(normalized.attempts[0].score, Some(1.0));
+        let detail = ledger::show_attempt(&db, &normalized.attempts[0].attempt_id)
+            .expect("show normalized locked judge attempt");
+        assert_eq!(detail.record["terminal"]["score"]["point"], 1.0);
+    }
+    #[test]
+    fn zero_sample_normalized_outcome_erases_score_fields() {
+        let root = temp_dir("normalized-zero-sample");
+        let db = root.join("runs.sqlite");
+        let mut report = agentic_judge_report(&root, "test/judge-model", true);
+        report.evals[0].score.successes = 0;
+        report.evals[0].score.n = 0;
+        report.evals[0].score.point = None;
+        report.evals[0].score.lower = 0.0;
+        report.evals[0].score.upper = 0.0;
+        persist_report(&db, &report).expect("persist zero-sample report");
+
+        let normalized = ledger::list_attempts(
+            &db,
+            &ledger::AttemptListFilter {
+                benchmark_id: Some("agentic-judge-smoke".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("query zero-sample normalized attempt");
+        assert_eq!(normalized.attempts.len(), 1);
+        assert_eq!(normalized.attempts[0].outcome, "unknown");
+        assert!(!normalized.attempts[0].quality_eligible);
+        assert_eq!(normalized.attempts[0].score, None);
+        let detail = ledger::show_attempt(&db, &normalized.attempts[0].attempt_id)
+            .expect("show zero-sample normalized attempt");
+        assert_eq!(detail.record["terminal"]["score"], serde_json::json!({}));
     }
 
     #[test]
@@ -7313,6 +7923,41 @@ mod tests {
             list.runs[0].config_id, list.runs[1].config_id,
             "identical grader configs must share one config_id"
         );
+    }
+    #[test]
+    fn legacy_prompt_without_rubric_hash_keeps_config_id_shape() {
+        let root = temp_dir("scoring-identity-legacy");
+        let db = root.join("runs.sqlite");
+        let report = prompt_report(&root, "test/model-a", true);
+        let evidence_path = Path::new(&report.evals[0].artifacts[1]);
+        let mut evidence: Value = serde_json::from_str(
+            &std::fs::read_to_string(evidence_path).expect("read prompt evidence"),
+        )
+        .expect("prompt evidence is JSON");
+        for task in evidence["tasks"].as_array_mut().expect("task array") {
+            task.as_object_mut()
+                .expect("task object")
+                .remove("rubric_hash");
+        }
+        std::fs::write(evidence_path, serde_json::to_string(&evidence).unwrap())
+            .expect("rewrite legacy prompt evidence");
+        persist_report(&db, &report).expect("persist legacy prompt report");
+
+        let runs = list_runs(
+            &db,
+            RunListFilter {
+                benchmark: Some("prompt-smoke-v0"),
+                ..Default::default()
+            },
+        )
+        .expect("list legacy prompt run");
+        assert_eq!(runs.runs.len(), 1);
+        assert_eq!(
+            runs.runs[0].config_id,
+            "prompt:open_router:test/model-a:temp=0:max=8:prompt=fnv1a64:test"
+        );
+        assert!(!runs.runs[0].config_id.contains(":scoring="));
+        assert_eq!(system_prompt_hash(&runs.runs[0].config_id), "fnv1a64:test");
     }
 
     #[test]
@@ -8011,8 +8656,12 @@ mod tests {
         assert!(
             detail.definition["spec"]["runner"]["corpus"]
                 .get("config")
-                .is_none(),
-            "definition identity must exclude treatment config"
+                .is_some(),
+            "definition identity preserves treatment config"
+        );
+        assert_eq!(
+            detail.definition["spec"]["runner"]["corpus"]["config"]["system_prompt"],
+            "prompt-one"
         );
         assert_eq!(detail.artifacts.len(), 2);
         assert!(detail
@@ -8020,6 +8669,51 @@ mod tests {
             .iter()
             .all(|artifact| artifact.cas_uri.starts_with("cas://sha256/")));
         assert!(detail.requested_treatment["config_id"].as_str().is_some());
+    }
+    #[test]
+    fn pre_registered_ordinary_attempt_is_reused_by_report_persistence() {
+        let root = temp_dir("pre-registered-persistence");
+        let db = root.join("runs.sqlite");
+        let report = prompt_report(&root, "test/model-a", true);
+        let spec_path = root.join("prompt-smoke-v0.json");
+        let spec = crate::spec_run::load_spec(&spec_path).expect("load prompt fixture");
+        let options = crate::spec_run::RunOptions::with_prompt_model("test/model-a");
+        let registration =
+            crate::spec_run::register_ordinary_attempt(&db, &spec, &spec_path, &options)
+                .expect("register ordinary attempt")
+                .expect("prompt registration");
+        persist_report_with_registration(&db, &report, &registration)
+            .expect("persist report using registration");
+        let attempts = ledger::list_attempts(&db, &ledger::AttemptListFilter::default())
+            .expect("list normalized attempts");
+        assert_eq!(attempts.attempts.len(), 1);
+        assert_eq!(
+            attempts.attempts[0].attempt_id,
+            registration.identity.attempt_id
+        );
+        assert_eq!(attempts.attempts[0].status, "completed");
+    }
+
+    #[test]
+    fn ordinary_system_prompt_changes_definition_digest() {
+        let left_root = temp_dir("normalized-system-prompt-left");
+        let db = left_root.join("runs.sqlite");
+        let left = prompt_report(&left_root, "test/model-a", true);
+        write_prompt_spec(Path::new(&left.evals[0].artifacts[0]), "prompt-left");
+        persist_report(&db, &left).expect("persist left prompt identity");
+
+        let right_root = temp_dir("normalized-system-prompt-right");
+        let right = prompt_report(&right_root, "test/model-a", true);
+        write_prompt_spec(Path::new(&right.evals[0].artifacts[0]), "prompt-right");
+        persist_report(&db, &right).expect("persist right prompt identity");
+
+        let attempts = ledger::list_attempts(&db, &ledger::AttemptListFilter::default())
+            .expect("list prompt identity attempts");
+        assert_eq!(attempts.attempts.len(), 2);
+        assert_ne!(
+            attempts.attempts[0].definition_digest,
+            attempts.attempts[1].definition_digest
+        );
     }
 
     #[test]
@@ -8175,17 +8869,103 @@ mod tests {
             "provider_rate_limited"
         );
         let attempts = ledger::list_attempts(&db, &ledger::AttemptListFilter::default())
-            .expect("list normalized Harbor attempt");
-        assert_eq!(attempts.attempts.len(), 1);
-        let attempt = &attempts.attempts[0];
-        assert_eq!(attempt.status, "invalid");
-        assert_eq!(attempt.outcome, "unknown");
-        assert!(!attempt.quality_eligible);
-        assert_eq!(
-            attempt.failure_code.as_deref(),
-            Some("provider_rate_limited")
+            .expect("list normalized Harbor attempts");
+        assert!(
+            attempts.attempts.is_empty(),
+            "legacy Harbor aggregate projections must not create a normalized attempt"
         );
-        assert_eq!(attempt.retryable, Some(true));
+    }
+    #[test]
+    fn harbor_declared_quality_true_cannot_override_missing_outcome_or_failure() {
+        let root = temp_dir("persist-harbor-eligibility");
+        let db = root.join("runs.sqlite");
+        let report = harbor_report(&root, "oracle", "quality-task", true);
+        let evidence_path = Path::new(&report.evals[0].artifacts[1]);
+        let mut evidence: Value = serde_json::from_str(
+            &std::fs::read_to_string(evidence_path).expect("read Harbor evidence"),
+        )
+        .expect("Harbor evidence is JSON");
+        evidence["tasks"]
+            .as_array_mut()
+            .expect("Harbor tasks")
+            .extend([
+                serde_json::json!({
+                    "task_id": "missing-outcome",
+                    "agent": "oracle",
+                    "quality_eligible": true,
+                    "passed": null,
+                    "reward": null
+                }),
+                serde_json::json!({
+                    "task_id": "declared-failure",
+                    "agent": "oracle",
+                    "quality_eligible": true,
+                    "passed": true,
+                    "reward": 1.0,
+                    "reliability_failure": {
+                        "code": "provider_rate_limited",
+                        "retryable": true
+                    }
+                }),
+                serde_json::json!({
+                    "task_id": "declared-false",
+                    "agent": "oracle",
+                    "quality_eligible": false,
+                    "passed": true,
+                    "reward": 1.0
+                }),
+            ]);
+        std::fs::write(
+            evidence_path,
+            serde_json::to_string_pretty(&evidence).unwrap(),
+        )
+        .expect("rewrite Harbor eligibility evidence");
+        persist_report(&db, &report).expect("persist Harbor eligibility report");
+
+        let runs = list_runs(
+            &db,
+            RunListFilter {
+                benchmark: Some("harbor-smoke-v0"),
+                ..Default::default()
+            },
+        )
+        .expect("list Harbor eligibility run");
+        let detail = show_run(&db, &runs.runs[0].run_id).expect("show Harbor eligibility run");
+        let missing = detail
+            .harbor_tasks
+            .iter()
+            .find(|task| task.task_id == "missing-outcome")
+            .expect("missing outcome row");
+        assert_eq!(missing.passed, None);
+        assert_eq!(missing.reward, None);
+        assert_eq!(
+            missing.reliability_failure.as_ref().unwrap()["code"],
+            "harbor_outcome_missing"
+        );
+
+        let failure = detail
+            .harbor_tasks
+            .iter()
+            .find(|task| task.task_id == "declared-failure")
+            .expect("declared failure row");
+        assert_eq!(failure.passed, None);
+        assert_eq!(failure.reward, None);
+        assert_eq!(
+            failure.reliability_failure.as_ref().unwrap()["code"],
+            "provider_rate_limited"
+        );
+
+        let declared_false = detail
+            .harbor_tasks
+            .iter()
+            .find(|task| task.task_id == "declared-false")
+            .expect("declared false row");
+        assert_eq!(declared_false.passed, None);
+        assert_eq!(declared_false.reward, None);
+        assert_eq!(
+            declared_false.reliability_failure.as_ref().unwrap()["code"],
+            "harbor_outcome_missing"
+        );
     }
 
     #[test]
@@ -8776,6 +9556,115 @@ mod tests {
         assert_eq!(logic.right_successes, 1);
         assert_eq!(logic.delta_point, Some(0.0));
     }
+    #[test]
+    fn unknown_agentic_task_is_visible_but_excluded_from_quality_comparison() {
+        let root = temp_dir("compare-unknown-agentic-task");
+        let db = root.join("runs.sqlite");
+        let mut left = agentic_judge_report_with_calibration(
+            &root,
+            "test/judge-a",
+            "judge-licence:v2:test/judge-a:hash-a:hash-b:agentic-judge-smoke",
+            true,
+        );
+        let mut right = agentic_judge_report_with_calibration(
+            &root,
+            "test/judge-b",
+            "judge-licence:v2:test/judge-b:hash-a:hash-b:agentic-judge-smoke",
+            true,
+        );
+
+        for report in [&mut left, &mut right] {
+            let evidence_path = Path::new(&report.evals[0].artifacts[1]);
+            let mut evidence: Value = serde_json::from_str(
+                &std::fs::read_to_string(evidence_path).expect("read judge evidence"),
+            )
+            .expect("judge evidence is JSON");
+            let mut pass = evidence["tasks"][0].clone();
+            pass["class"] = serde_json::json!("judge_quality");
+            pass["verdict"] = serde_json::json!("pass");
+            let mut unknown = pass.clone();
+            unknown["task_id"] = serde_json::json!("unknown-1");
+            unknown["rubric_hash"] = serde_json::json!("fnv1a64:unknown-rubric");
+            unknown["verdict"] = serde_json::json!("unknown");
+            unknown["passed"] = serde_json::json!(false);
+            unknown["output"] = serde_json::json!("VERDICT: UNKNOWN\nunclear");
+            unknown["pass_k_all_trials_matched"] = serde_json::json!(false);
+            evidence["tasks"] = serde_json::json!([pass, unknown]);
+            evidence["score"]["successes"] = serde_json::json!(1);
+            evidence["score"]["n"] = serde_json::json!(1);
+            evidence["score"]["point"] = serde_json::json!(1.0);
+            evidence["totals"]["tasks"] = serde_json::json!(2);
+            evidence["totals"]["passed"] = serde_json::json!(1);
+            evidence["totals"]["failed"] = serde_json::json!(0);
+            std::fs::write(
+                evidence_path,
+                format!("{}\n", serde_json::to_string_pretty(&evidence).unwrap()),
+            )
+            .expect("rewrite judge evidence");
+        }
+
+        persist_report(&db, &left).expect("persist left judge report");
+        persist_report(&db, &right).expect("persist right judge report");
+        let runs = list_runs(&db, RunListFilter::default()).expect("list judge runs");
+        assert_eq!(runs.runs.len(), 2);
+        let left_run = runs
+            .runs
+            .iter()
+            .find(|run| run.model.as_deref() == Some("test/judge-a"))
+            .expect("left judge run");
+        let detail = show_run(&db, &left_run.run_id).expect("show left judge run");
+        assert_eq!(detail.prompt_tasks.len(), 2);
+        let pass = detail
+            .prompt_tasks
+            .iter()
+            .find(|task| task.task_id == "real-1")
+            .expect("decisive task remains queryable");
+        assert!(pass.quality_eligible);
+        assert!(
+            serde_json::to_value(pass)
+                .expect("serialize decisive task")
+                .get("quality_eligible")
+                .is_none(),
+            "decisive row JSON keeps the legacy field set"
+        );
+        let unknown = detail
+            .prompt_tasks
+            .iter()
+            .find(|task| task.task_id == "unknown-1")
+            .expect("unknown task remains queryable");
+        assert!(!unknown.quality_eligible);
+        assert!(!unknown.passed);
+        assert_eq!(unknown.evidence_json["verdict"], "unknown");
+        assert_eq!(
+            serde_json::to_value(unknown).expect("serialize unknown task")["quality_eligible"],
+            false
+        );
+
+        let comparison = compare_configs(
+            &db,
+            "agentic-judge-smoke",
+            "test/judge-a",
+            "test/judge-b",
+            0.05,
+            false,
+        )
+        .expect("compare judge runs");
+        assert_eq!(comparison.comparison_kind, "paired_mcnemar");
+        assert_eq!(comparison.common_tasks, 1);
+        let paired = comparison.paired.expect("paired decisive task");
+        assert_eq!(paired.b, 0);
+        assert_eq!(paired.c, 0);
+        let class = comparison
+            .class_breakdowns
+            .iter()
+            .find(|class| class.class == "judge_quality")
+            .expect("eligible judge class");
+        assert_eq!(class.left_successes, 1);
+        assert_eq!(class.left_n, 1);
+        assert_eq!(class.right_successes, 1);
+        assert_eq!(class.right_n, 1);
+        assert_eq!(class.common_tasks, 1);
+    }
 
     #[test]
     fn compares_latest_runs_without_shared_tasks_falls_back_to_unpaired_delta() {
@@ -8867,6 +9756,15 @@ mod tests {
             midday > rfc3339,
             "a later time of day on the same date parses to a later Unix ms value"
         );
+    }
+
+    #[test]
+    fn persisted_timestamp_formatter_emits_exact_milliseconds() {
+        let fractional = OffsetDateTime::parse("2026-08-10T19:04:24.123456789Z", &Rfc3339).unwrap();
+        let whole_second = OffsetDateTime::parse("2026-08-10T19:04:24Z", &Rfc3339).unwrap();
+
+        assert_eq!(rfc3339_millis(fractional), "2026-08-10T19:04:24.123Z");
+        assert_eq!(rfc3339_millis(whole_second), "2026-08-10T19:04:24.000Z");
     }
 
     #[test]
