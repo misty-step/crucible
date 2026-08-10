@@ -8,7 +8,7 @@ use super::artifacts::{cas_path, copy_cas_object, hash_file};
 use super::maintenance::{
     backup_stage_path, install_restore_targets_selected, load_backup, BackupManifest,
 };
-use super::model::{definition_material, validate_terminal};
+use super::model::{definition_material, validate_terminal, ManifestDefinition};
 use super::*;
 
 fn scratch(tag: &str) -> PathBuf {

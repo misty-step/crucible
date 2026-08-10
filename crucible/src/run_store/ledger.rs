@@ -20,15 +20,10 @@ mod query;
 #[cfg(test)]
 mod tests;
 
-#[allow(unused_imports)]
-pub use maintenance::{BackupReport, RestoreReport};
-#[allow(unused_imports)]
 pub use model::{
-    ArtifactPath, ArtifactReference, AttemptDetail, AttemptEvent, AttemptIdentity,
-    AttemptImportManifest, AttemptList, AttemptListFilter, AttemptRegistration, AttemptSummary,
-    FinalizedAttempt, ImportReport, ManifestArtifact, ManifestAttempt, ManifestDefinition,
-    ManifestTreatment, MissingArtifact, NormalizedDefinition, RegisteredAttempt,
-    RequestedTreatment, ScoreFields, TerminalOutcome, UsageFields, VerifyReport,
+    ArtifactPath, ArtifactReference, AttemptIdentity, AttemptListFilter, AttemptRegistration,
+    MissingArtifact, NormalizedDefinition, RegisteredAttempt, RequestedTreatment, ScoreFields,
+    TerminalOutcome, UsageFields,
 };
 
 pub(crate) use artifacts::{artifacts_root, stage_artifacts};
