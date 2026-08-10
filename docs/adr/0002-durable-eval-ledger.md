@@ -35,7 +35,7 @@ The public query surface filters attempts by eval, task, model, harness, composi
 
 Judge-backed attempts carry measured calibration status. Locked or missing calibration remains visible and untrusted.
 
-Backups use SQLite's online backup API and include every referenced artifact. Restore rejects overlapping paths and verifies hashes before installation.
+Backups use SQLite's online backup API and include every referenced artifact. Restore rejects overlapping paths and verifies hashes, record digests, duplicated projections, foreign keys, and artifact links before installation.
 
 Do not add a dashboard or a second database. Add one only after a concrete query cannot use this ledger.
 

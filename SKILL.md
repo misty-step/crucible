@@ -624,8 +624,9 @@ crucible ledger verify \
 ```
 
 `ledger backup` uses SQLite's online backup API. It hashes the database
-snapshot and each artifact. `ledger restore` refuses existing targets and
-verifies every hash before installation.
+snapshot and each artifact. `ledger verify` also checks foreign keys, record
+digests, duplicated projections, and artifact links. `ledger restore` refuses
+overlapping targets and completes the same verification before installation.
 
 Run a Cerberus producer handoff through the same declared runner:
 
