@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::eval_run::{write_json, EvalReport, PassAtKScore, RunReport, Score, RUN_REPORT_SCHEMA};
-use crate::run_store::stable_hash_bytes;
+use crate::run_store::{stable_hash_bytes, ReliabilityFailure};
 use crate::runner_exchange::{
     canonical_agent_allowed_hosts_digest, canonical_agent_kwargs_digest,
     validate_sorted_unique_harbor_hosts,
@@ -503,10 +503,7 @@ fn run_key_recall_daedalus(
     let reader = std::io::BufReader::new(file);
 
     let mut task_results = Vec::new();
-    let mut total_matched = 0u64;
-    let mut total_expected = 0u64;
-    let mut total_disputed = 0u64;
-    let total_recoverable = 0u64;
+    let mut reliability_failure: Option<ReliabilityFailure> = None;
     let mut selected_trial_count = 0u64;
 
     for (line_no, line) in reader.lines().enumerate() {
@@ -541,14 +538,27 @@ fn run_key_recall_daedalus(
             .join(&trial.task_id)
             .join("tests")
             .join("expected.json");
-        let expected = ExpectedKey::from_path(&key_path)
-            .with_context(|| format!("loading scorer key {}", key_path.display()))?;
+        let trial_failure = daedalus_reliability_failure(&trial);
+        if let Some(failure) = trial_failure {
+            if reliability_failure
+                .as_ref()
+                .is_none_or(|current| current.class == "input")
+                || failure.class == "execution"
+            {
+                reliability_failure = Some(failure);
+            }
+        }
         let candidate_rows = trial.findings.clone().unwrap_or_default();
-        let task_score = grade_key_recall_task(&candidate_rows, &expected);
-
-        total_matched += task_score.matched;
-        total_expected += task_score.expected_defects;
-        total_disputed += task_score.false_positives;
+        let task_score = if task_result_is_reliability_failure_fields(
+            trial.error.as_deref(),
+            trial.scorer_error.as_deref(),
+        ) {
+            KeyRecallTaskScore::default()
+        } else {
+            let expected = ExpectedKey::from_path(&key_path)
+                .with_context(|| format!("loading scorer key {}", key_path.display()))?;
+            grade_key_recall_task(&candidate_rows, &expected)
+        };
 
         task_results.push(TaskResult {
             task_id: trial.task_id,
@@ -608,6 +618,8 @@ fn run_key_recall_daedalus(
     }
 
     let execution_identity = validate_execution_identity(&task_results)?;
+    let (total_matched, total_expected, total_disputed) =
+        aggregate_key_recall_totals(&task_results);
     let score = wilson_score("pr_review_key_recall", total_matched, total_expected);
     let pass_k = compute_pass_k(&task_results)?;
     let pass_at_k = compute_pass_at_k(&task_results)?;
@@ -638,8 +650,9 @@ fn run_key_recall_daedalus(
                 matched: total_matched,
                 expected_defects: total_expected,
                 disputed: total_disputed,
-                recoverable_misses: total_recoverable,
+                recoverable_misses: 0,
             },
+            reliability_failure,
             tasks: &task_results,
             pass_k: pass_k.as_ref(),
             pass_at_k: pass_at_k.as_ref(),
@@ -794,6 +807,7 @@ fn run_key_recall_cerberus_receipts(
                 disputed: total_disputed,
                 recoverable_misses: total_recoverable,
             },
+            reliability_failure: None,
             pass_at_k: None,
             tasks: &task_results,
             // Cerberus receipt bundles are one artifact per task, not repeated
@@ -2001,6 +2015,9 @@ fn validated_trial_groups(task_results: &[TaskResult]) -> anyhow::Result<Validat
     validate_execution_identity(task_results)?;
     let mut by_task: BTreeMap<&str, Vec<&TaskResult>> = BTreeMap::new();
     for result in task_results {
+        if task_result_is_reliability_failure(result) {
+            continue;
+        }
         by_task
             .entry(result.task_id.as_str())
             .or_default()
@@ -2845,6 +2862,76 @@ struct KeyRecallTaskScore {
     grade: crucible_core::SpanGrade,
 }
 
+impl Default for KeyRecallTaskScore {
+    fn default() -> Self {
+        Self {
+            matched: 0,
+            missed: 0,
+            false_positives: 0,
+            expected_defects: 0,
+            grade: crucible_core::SpanGrade {
+                matched_ids: Vec::new(),
+                missed_ids: Vec::new(),
+                false_positives: 0,
+            },
+        }
+    }
+}
+
+fn daedalus_reliability_failure(trial: &DaedalusTrial) -> Option<ReliabilityFailure> {
+    if let Some(detail) = trial.error.as_deref().filter(|detail| !detail.is_empty()) {
+        return Some(ReliabilityFailure {
+            task_id: trial.task_id.clone(),
+            run_id: trial.run_id.clone(),
+            trial: trial.trial,
+            class: "execution".to_string(),
+            stage: "run".to_string(),
+            code: "daedalus_execution_failed".to_string(),
+            retryable: false,
+            detail: detail.to_string(),
+        });
+    }
+    trial
+        .scorer_error
+        .as_deref()
+        .filter(|detail| !detail.is_empty())
+        .map(|detail| ReliabilityFailure {
+            task_id: trial.task_id.clone(),
+            run_id: trial.run_id.clone(),
+            trial: trial.trial,
+            class: "input".to_string(),
+            stage: "score".to_string(),
+            code: "daedalus_scorer_failed".to_string(),
+            retryable: false,
+            detail: detail.to_string(),
+        })
+}
+
+fn task_result_is_reliability_failure_fields(
+    error: Option<&str>,
+    scorer_error: Option<&str>,
+) -> bool {
+    error.is_some_and(|detail| !detail.is_empty())
+        || scorer_error.is_some_and(|detail| !detail.is_empty())
+}
+
+fn task_result_is_reliability_failure(task: &TaskResult) -> bool {
+    task_result_is_reliability_failure_fields(task.error.as_deref(), task.scorer_error.as_deref())
+}
+
+fn aggregate_key_recall_totals(task_results: &[TaskResult]) -> (u64, u64, u64) {
+    task_results
+        .iter()
+        .filter(|task| !task_result_is_reliability_failure(task))
+        .fold((0, 0, 0), |(matched, expected, disputed), task| {
+            (
+                matched + task.matched,
+                expected + task.expected_defects,
+                disputed + task.false_positives,
+            )
+        })
+}
+
 #[derive(Debug, Serialize)]
 struct SpecRunEvidence<'a> {
     schema_version: &'static str,
@@ -2854,6 +2941,8 @@ struct SpecRunEvidence<'a> {
     corpus: CorpusEvidence,
     score: &'a Score,
     totals: Totals,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reliability_failure: Option<ReliabilityFailure>,
     tasks: &'a [TaskResult],
     /// pass^k task-consistency (backlog 015): `None` unless every task in this
     /// run shares the same trial count `k ≥ 2` — an uneven repetition count
@@ -6331,6 +6420,57 @@ mod tests {
     }
 
     #[test]
+    fn key_recall_totals_exclude_mixed_execution_and_scorer_errors() {
+        let mut valid = task_result("valid", 0, 0);
+        valid.matched = 2;
+        valid.expected_defects = 2;
+        let mut execution = task_result("execution", 0, 0);
+        execution.matched = 99;
+        execution.expected_defects = 99;
+        execution.error = Some("runner failed".to_string());
+        let mut scorer = task_result("scorer", 0, 0);
+        scorer.matched = 88;
+        scorer.expected_defects = 88;
+        scorer.scorer_error = Some("key failed".to_string());
+
+        assert_eq!(
+            aggregate_key_recall_totals(&[valid, execution, scorer]),
+            (2, 2, 0)
+        );
+    }
+
+    #[test]
+    fn all_daedalus_errors_have_no_quality_denominator_and_execution_precedence() {
+        let mut execution = task_result("execution", 0, 0);
+        execution.error = Some("runner failed".to_string());
+        let mut scorer = task_result("scorer", 0, 0);
+        scorer.scorer_error = Some("key failed".to_string());
+        assert_eq!(aggregate_key_recall_totals(&[execution, scorer]), (0, 0, 0));
+
+        let trial = DaedalusTrial {
+            run_id: "run".to_string(),
+            arena_id: Some("arena".to_string()),
+            arena_version: Some("v1".to_string()),
+            composition_hash: Some("sha256:composition".to_string()),
+            task_id: "task".to_string(),
+            trial: Some(0),
+            candidate_id: "candidate".to_string(),
+            candidate_kind: None,
+            reward: Some(0.0),
+            recall: Some(0.0),
+            false_positives: Some(0),
+            error: Some("runner failed".to_string()),
+            scorer_error: Some("key failed".to_string()),
+            findings: None,
+            artifacts: None,
+        };
+        let failure = daedalus_reliability_failure(&trial).expect("execution signal");
+        assert_eq!(failure.class, "execution");
+        assert_eq!(failure.code, "daedalus_execution_failed");
+        assert!(!failure.retryable);
+    }
+
+    #[test]
     fn pass_k_counts_tasks_that_fully_matched_on_every_trial() {
         // Two tasks, k=5 trials each: task "a" fully matches all 5 trials;
         // task "b" has one trial with a missed defect. pass^5 = 1/2.
@@ -6438,7 +6578,7 @@ mod tests {
     }
 
     #[test]
-    fn pass_k_counts_error_and_dropped_finding_trials_as_failures() {
+    fn pass_k_excludes_error_trials_from_repetition_denominators() {
         let mut error = task_result("a", 0, 0);
         error.trial = Some(0);
         error.error = Some("runner failed".to_string());
@@ -6446,12 +6586,11 @@ mod tests {
         dropped.trial = Some(1);
         dropped.dropped_invalid = 1;
 
-        let score = compute_pass_k(&[error, dropped])
-            .expect("identity validation succeeds")
-            .expect("two distinct trials");
-
-        assert_eq!(score.score.successes, 0);
-        assert_eq!(score.score.n, 1);
+        let score = compute_pass_k(&[error, dropped]).expect("identity validation succeeds");
+        assert!(
+            score.is_none(),
+            "one valid trial cannot form a repeated metric"
+        );
     }
 
     #[test]
@@ -6532,11 +6671,11 @@ mod tests {
             results.push(failed);
             results.push(scorer);
         }
-        let score = compute_pass_at_k(&results)
-            .expect("identity validation succeeds")
-            .expect("uniform trials report pass@k");
-        assert_eq!(score.score.successes, 0);
-        assert_eq!(score.score.n, 2);
+        let score = compute_pass_at_k(&results).expect("identity validation succeeds");
+        assert!(
+            score.is_none(),
+            "all reliability trials leave no pass@k denominator"
+        );
     }
     #[test]
     fn ordinary_registration_survives_handled_runner_failure() {

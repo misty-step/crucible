@@ -14,13 +14,14 @@ use super::artifacts::{artifacts_root, cas_path, copy_cas_object, hash_file, ver
 use super::attempts::next_event_sequence;
 use super::model::{
     canonical_digest, canonical_json, canonical_value, definition_material, digest_uri,
-    normalize_digest, parse_json, treatment_material, ArtifactReference, NormalizedDefinition,
-    RequestedTreatment, TerminalOutcome, VerifyReport,
+    normalize_digest, parse_json, treatment_material, validate_terminal, ArtifactReference,
+    AttemptRecordEnvelope, NormalizedDefinition, RequestedTreatment, TerminalOutcome, VerifyReport,
 };
 use super::query::query_artifact_references;
 use super::{BACKUP_SCHEMA, CAS_TEMP_COUNTER, SCHEMA_VERSION};
 use crate::run_store::{now_unix_ms, open_initialized};
 use serde::{Deserialize, Serialize};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BackupDatabase {
     sha256: String,
@@ -119,6 +120,8 @@ pub(crate) fn reconcile_stale_attempts(db_path: &Path, cutoff_unix_ms: i64) -> R
                 serde_json::to_string(&serde_json::json!({
                     "reason": "stale_attempt",
                     "record_digest": digest,
+                    "outcome": "unknown",
+                    "quality_eligible": false,
                 }))?,
                 now
             ],
@@ -184,6 +187,124 @@ fn foreign_key_violations(conn: &Connection) -> Result<Vec<String>> {
         ))
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+fn terminal_status(status: &str) -> bool {
+    matches!(
+        status,
+        "completed" | "failed" | "invalid" | "cancelled" | "lost"
+    )
+}
+
+fn verify_attempt_events(
+    conn: &Connection,
+    attempt_id: &str,
+    attempt_status: &str,
+    attempt_outcome: &str,
+    attempt_quality_eligible: bool,
+    record_digest: &str,
+    findings: &mut Vec<String>,
+) -> Result<()> {
+    let mut statement = conn.prepare(
+        "SELECT event_id, sequence, status, detail_json
+         FROM eval_attempt_events WHERE attempt_id = ?1 ORDER BY sequence",
+    )?;
+    let rows = statement
+        .query_map(params![attempt_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if rows.is_empty() {
+        findings.push(format!(
+            "attempt {attempt_id}: lifecycle event history is empty"
+        ));
+    }
+
+    let mut executing_seen = false;
+    let mut terminal_seen = false;
+    for (index, (event_id, sequence, status, detail_json)) in rows.iter().enumerate() {
+        if *sequence != index as i64 {
+            findings.push(format!(
+                "attempt {attempt_id}: lifecycle event {event_id} sequence {sequence} is not contiguous from zero"
+            ));
+        }
+        let detail = match parse_json(detail_json, "event detail") {
+            Ok(detail) => Some(detail),
+            Err(error) => {
+                findings.push(format!(
+                    "attempt {attempt_id}: lifecycle event {event_id} has invalid detail JSON: {error:#}"
+                ));
+                None
+            }
+        };
+        if index == 0 && status != "registered" {
+            findings.push(format!(
+                "attempt {attempt_id}: first lifecycle event is {status}, not registered"
+            ));
+        }
+        if terminal_seen {
+            findings.push(format!(
+                "attempt {attempt_id}: lifecycle event {event_id} occurs after a terminal event"
+            ));
+        }
+        match status.as_str() {
+            "registered" => {
+                if index != 0 {
+                    findings.push(format!(
+                        "attempt {attempt_id}: registration event {event_id} is not first"
+                    ));
+                }
+            }
+            "executing" => {
+                if index != 1 || executing_seen {
+                    findings.push(format!(
+                        "attempt {attempt_id}: executing event {event_id} is out of order"
+                    ));
+                }
+                executing_seen = true;
+            }
+            status if terminal_status(status) => {
+                terminal_seen = true;
+                if status != attempt_status {
+                    findings.push(format!(
+                        "attempt {attempt_id}: terminal event {event_id} status {status} does not match attempt status {attempt_status}"
+                    ));
+                }
+                if terminal_status(attempt_status) {
+                    let matches_attempt = detail
+                        .as_ref()
+                        .and_then(Value::as_object)
+                        .and_then(|detail| {
+                            Some(
+                                detail.get("record_digest")?.as_str()? == record_digest
+                                    && detail.get("outcome")?.as_str()? == attempt_outcome
+                                    && detail.get("quality_eligible")?.as_bool()?
+                                        == attempt_quality_eligible,
+                            )
+                        })
+                        .unwrap_or(false);
+                    if !matches_attempt {
+                        findings.push(format!(
+                            "attempt {attempt_id}: terminal event {event_id} detail does not match the attempt record"
+                        ));
+                    }
+                }
+            }
+            _ => findings.push(format!(
+                "attempt {attempt_id}: lifecycle event {event_id} has unexpected status {status}"
+            )),
+        }
+    }
+    if terminal_status(attempt_status) && !terminal_seen {
+        findings.push(format!(
+            "attempt {attempt_id}: terminal attempt has no terminal lifecycle event"
+        ));
+    }
+    Ok(())
 }
 
 fn logical_corruptions(conn: &Connection) -> Result<Vec<String>> {
@@ -284,9 +405,10 @@ fn logical_corruptions(conn: &Connection) -> Result<Vec<String>> {
             )),
         }
     }
-
     let mut attempts = conn.prepare(
-        "SELECT attempt_id, status, record_digest, record_json,
+        "SELECT attempt_id, idempotency_key, definition_digest, treatment_digest,
+                status, source, benchmark_id, task_id, record_digest, record_json,
+                outcome, quality_eligible,
                 json_object(
                     'status', status, 'outcome', outcome,
                     'quality_eligible', CASE WHEN quality_eligible != 0 THEN json('true') ELSE json('false') END,
@@ -313,23 +435,58 @@ fn logical_corruptions(conn: &Connection) -> Result<Vec<String>> {
                 )
          FROM eval_attempts ORDER BY attempt_id",
     )?;
-    let attempt_rows = attempts.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-        ))
-    })?;
-    for row in attempt_rows {
-        let (attempt_id, status, stored_digest, raw, projection_json) = row?;
+    let attempt_rows = attempts
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, String>(10)?,
+                row.get::<_, i64>(11)?,
+                row.get::<_, String>(12)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(attempts);
+    for (
+        attempt_id,
+        idempotency_key,
+        definition_digest,
+        treatment_digest,
+        status,
+        source,
+        benchmark_id,
+        task_id,
+        stored_digest,
+        raw,
+        outcome,
+        quality_eligible,
+        projection_json,
+    ) in attempt_rows
+    {
+        let quality_eligible = quality_eligible != 0;
         let record = match parse_json(&raw, "stored attempt record") {
             Ok(record) => record,
             Err(error) => {
                 findings.push(format!(
                     "attempt {attempt_id}: invalid record JSON: {error:#}"
                 ));
+                verify_attempt_events(
+                    conn,
+                    &attempt_id,
+                    &status,
+                    &outcome,
+                    quality_eligible,
+                    &stored_digest,
+                    &mut findings,
+                )?;
                 continue;
             }
         };
@@ -342,62 +499,140 @@ fn logical_corruptions(conn: &Connection) -> Result<Vec<String>> {
                 "attempt {attempt_id}: record digest recomputation failed: {error:#}"
             )),
         }
-        let Some(terminal) = record.get("terminal").cloned() else {
+        let envelope: AttemptRecordEnvelope = match serde_json::from_value(record.clone()) {
+            Ok(envelope) => envelope,
+            Err(error) => {
+                findings.push(format!(
+                    "attempt {attempt_id}: invalid record envelope: {error:#}"
+                ));
+                verify_attempt_events(
+                    conn,
+                    &attempt_id,
+                    &status,
+                    &outcome,
+                    quality_eligible,
+                    &stored_digest,
+                    &mut findings,
+                )?;
+                continue;
+            }
+        };
+        for (field, actual, expected) in [
+            (
+                "attempt_id",
+                envelope.attempt_id.as_str(),
+                attempt_id.as_str(),
+            ),
+            (
+                "idempotency_key",
+                envelope.idempotency_key.as_str(),
+                idempotency_key.as_str(),
+            ),
+            (
+                "definition_digest",
+                envelope.definition_digest.as_str(),
+                definition_digest.as_str(),
+            ),
+            (
+                "treatment_digest",
+                envelope.treatment_digest.as_str(),
+                treatment_digest.as_str(),
+            ),
+            ("source", envelope.source.as_str(), source.as_str()),
+            (
+                "benchmark_id",
+                envelope.benchmark_id.as_str(),
+                benchmark_id.as_str(),
+            ),
+        ] {
+            if actual != expected {
+                findings.push(format!(
+                    "attempt {attempt_id}: record envelope {field} does not match eval_attempts"
+                ));
+            }
+        }
+        if envelope.task_id != task_id {
+            findings.push(format!(
+                "attempt {attempt_id}: record envelope task_id does not match eval_attempts"
+            ));
+        }
+
+        let actual_terminal: Option<TerminalOutcome> = match serde_json::from_str(&projection_json)
+        {
+            Ok(value) => Some(value),
+            Err(error) => {
+                findings.push(format!(
+                    "attempt {attempt_id}: invalid stored projection: {error:#}"
+                ));
+                None
+            }
+        };
+        if let Some(expected_terminal) = envelope.terminal.as_ref() {
+            if let Err(error) = validate_terminal(expected_terminal) {
+                findings.push(format!(
+                    "attempt {attempt_id}: invalid terminal projection: {error:#}"
+                ));
+            }
+            if let Some(mut actual_terminal) = actual_terminal.clone() {
+                actual_terminal.artifacts = expected_terminal.artifacts.clone();
+                actual_terminal.judge_calibration_status =
+                    expected_terminal.judge_calibration_status.clone();
+                actual_terminal.missing_artifacts = expected_terminal.missing_artifacts.clone();
+                if actual_terminal != *expected_terminal {
+                    findings.push(format!(
+                        "attempt {attempt_id}: duplicated terminal projection does not match record JSON"
+                    ));
+                }
+            }
+        } else {
             if status != "registered" && status != "lost" {
                 findings.push(format!(
                     "attempt {attempt_id}: terminal projection missing for status {status}"
                 ));
             }
-            continue;
-        };
-        let expected_terminal: TerminalOutcome = match serde_json::from_value(terminal.clone()) {
-            Ok(value) => value,
-            Err(error) => {
+            let expected_flat = TerminalOutcome {
+                status: envelope.status.clone().unwrap_or_default(),
+                outcome: envelope.outcome.clone().unwrap_or_default(),
+                quality_eligible: envelope.quality_eligible.unwrap_or(false),
+                failure_class: envelope.failure_class.clone(),
+                failure_code: envelope.failure_code.clone(),
+                retryable: envelope.retryable,
+                observed_model_provider: envelope.observed_model_provider.clone(),
+                observed_model_name: envelope.observed_model_name.clone(),
+                observed_reasoning_effort: envelope.observed_reasoning_effort.clone(),
+                observed_harness_name: envelope.observed_harness_name.clone(),
+                observed_harness_version: envelope.observed_harness_version.clone(),
+                observed_composition: envelope.observed_composition.clone(),
+                judge_calibration_status: envelope.judge_calibration_status.clone(),
+                score: envelope.score.clone(),
+                usage: envelope.usage.clone(),
+                decision: envelope.decision.clone(),
+                started_at: envelope.started_at.clone(),
+                finished_at: envelope.finished_at.clone(),
+                ..TerminalOutcome::default()
+            };
+            if actual_terminal.as_ref() != Some(&expected_flat) {
                 findings.push(format!(
-                    "attempt {attempt_id}: invalid terminal projection: {error:#}"
+                    "attempt {attempt_id}: flat record projection does not match eval_attempts"
                 ));
-                continue;
             }
-        };
-        let mut actual_terminal: TerminalOutcome = match serde_json::from_str(&projection_json) {
-            Ok(value) => value,
-            Err(error) => {
-                findings.push(format!(
-                    "attempt {attempt_id}: invalid stored projection: {error:#}"
-                ));
-                continue;
+            if terminal_status(&status) {
+                if let Err(error) = validate_terminal(&expected_flat) {
+                    findings.push(format!(
+                        "attempt {attempt_id}: invalid terminal projection: {error:#}"
+                    ));
+                }
             }
-        };
-        actual_terminal.artifacts = expected_terminal.artifacts.clone();
-        actual_terminal.judge_calibration_status =
-            expected_terminal.judge_calibration_status.clone();
-        actual_terminal.missing_artifacts = expected_terminal.missing_artifacts.clone();
-        if actual_terminal != expected_terminal {
-            findings.push(format!(
-                "attempt {attempt_id}: duplicated terminal projection does not match record JSON"
-            ));
         }
-        let mut expected_artifacts: Vec<ArtifactReference> = match serde_json::from_value(
-            record
-                .get("artifacts")
-                .cloned()
-                .unwrap_or_else(|| Value::Array(Vec::new())),
-        ) {
-            Ok(value) => value,
-            Err(error) => {
-                findings.push(format!(
-                    "attempt {attempt_id}: invalid record artifact set: {error:#}"
-                ));
-                continue;
-            }
-        };
+
+        let mut expected_artifacts = envelope.artifacts.clone();
         let mut actual_artifacts = match query_artifact_references(conn, &attempt_id) {
             Ok(value) => value,
             Err(error) => {
                 findings.push(format!(
                     "attempt {attempt_id}: invalid linked artifact set: {error:#}"
                 ));
-                continue;
+                Vec::new()
             }
         };
         let artifact_key = |artifact: &ArtifactReference| {
@@ -418,6 +653,15 @@ fn logical_corruptions(conn: &Connection) -> Result<Vec<String>> {
                 "attempt {attempt_id}: linked artifact set does not match record JSON"
             ));
         }
+        verify_attempt_events(
+            conn,
+            &attempt_id,
+            &status,
+            &outcome,
+            quality_eligible,
+            &stored_digest,
+            &mut findings,
+        )?;
     }
     Ok(findings)
 }
@@ -454,8 +698,11 @@ pub(crate) fn verify(db_path: &Path, artifact_root: Option<&Path>) -> Result<Ver
             corrupt.push(format!("{hash}: CAS URI does not match digest"));
             continue;
         }
-        if let Err(error) = verify_object(&object, hash, u64::try_from(expected_size).unwrap_or(0))
-        {
+        if expected_size < 0 {
+            corrupt.push(format!("{hash}: artifact size is negative"));
+            continue;
+        }
+        if let Err(error) = verify_object(&object, hash, expected_size as u64) {
             corrupt.push(format!("{hash}: {error}"));
         }
     }

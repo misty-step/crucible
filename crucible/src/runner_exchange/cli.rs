@@ -2,10 +2,10 @@ use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Execute one stdin request with durable registration before provider work.
+/// Execute one stdin request with durable registration and execution claim before provider work.
 ///
-/// `begin` commits the normalized registration. `finish` commits every result
-/// after execution, including validation and driver failures.
+/// `begin` commits the normalized registration and claims provider execution. `finish` commits
+/// every result after execution, including validation and driver failures.
 pub fn execute_stdio_with<B, F>(
     root: &Path,
     executable_override: Option<&Path>,
@@ -55,6 +55,16 @@ where
         );
         return emit_result(result);
     }
+    if !registered.execution_claimed {
+        let result = refusal_result(
+            &request,
+            "already_executing",
+            "runner exchange attempt is already executing".to_string(),
+            json!({"status": registered.status}),
+            None,
+        );
+        return emit_result(result);
+    }
 
     let result = match request.validate() {
         Ok(()) => match execute_request(root, executable_override, &request) {
@@ -88,6 +98,15 @@ where
             request,
             "already_finalized",
             "runner exchange attempt is already finalized".to_string(),
+            json!({"status": registered.status}),
+            None,
+        ));
+    }
+    if !registered.execution_claimed {
+        return emit_result(refusal_result(
+            request,
+            "already_executing",
+            "runner exchange attempt is already executing".to_string(),
             json!({"status": registered.status}),
             None,
         ));

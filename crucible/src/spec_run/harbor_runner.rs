@@ -162,7 +162,6 @@ fn harbor_terminal_outcome(
     use crate::run_store::ledger::{ScoreFields, TerminalOutcome, UsageFields};
 
     let finished_at = now_rfc3339();
-    let observed_model_provider = harbor_model_provider(config.model.as_deref());
     let observed_harness_version = harbor_version.map(str::to_string);
     let mut outcome = TerminalOutcome {
         status: "completed".to_string(),
@@ -172,8 +171,8 @@ fn harbor_terminal_outcome(
             "fail".to_string()
         },
         quality_eligible: result.passed.is_some(),
-        observed_model_provider,
-        observed_model_name: config.model.clone(),
+        observed_model_provider: None,
+        observed_model_name: None,
         observed_reasoning_effort: config
             .agent_kwargs
             .get("reasoning_effort")
@@ -1386,6 +1385,14 @@ mod tests {
             },
         )
         .expect("Harbor registration");
+        assert_eq!(
+            registration.treatment.model_provider.as_deref(),
+            Some("provider")
+        );
+        assert_eq!(
+            registration.treatment.model_name.as_deref(),
+            Some("provider/model")
+        );
         let source_repo = registration
             .definition
             .source_repo
@@ -1452,6 +1459,27 @@ mod tests {
             detail.attempt.failure_code.as_deref(),
             Some("harbor_spawn_failed")
         );
+        assert_eq!(detail.attempt.model.as_deref(), Some("provider/model"));
+        assert_eq!(detail.attempt.observed_model, None);
+        assert_eq!(detail.observed_treatment.get("observed_model_name"), None);
+        let requested = crate::run_store::ledger::list_attempts(
+            &db,
+            &crate::run_store::ledger::AttemptListFilter {
+                model: Some("provider/model".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("query requested model");
+        assert_eq!(requested.attempts.len(), 1);
+        let observed = crate::run_store::ledger::list_attempts(
+            &db,
+            &crate::run_store::ledger::AttemptListFilter {
+                observed_model: Some("provider/model".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("query observed model");
+        assert!(observed.attempts.is_empty());
         assert_eq!(
             detail.attempt.started_at.as_deref(),
             Some(started_at.as_str())

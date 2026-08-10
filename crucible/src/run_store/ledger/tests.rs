@@ -183,13 +183,11 @@ fn wrong_artifact_digest_rolls_back_import_without_rows() {
     }
 }
 #[test]
-fn failed_import_reports_orphaned_cas_artifacts() {
-    let root = scratch("failed-import-orphan");
+fn failed_import_cleans_early_copy_before_later_missing_artifact() {
+    let root = scratch("failed-import-missing-later");
     let db = root.join("ledger.sqlite");
-    let evidence = root.join("evidence.txt");
-    fs::write(&evidence, b"orphan evidence").unwrap();
-    let (hash, _) = hash_file(&evidence).unwrap();
-    register_attempt(&db, &registration(&root)).unwrap();
+    fs::write(root.join("evidence.txt"), b"early evidence").unwrap();
+    let (hash, _) = hash_file(&root.join("evidence.txt")).unwrap();
     let manifest = serde_json::json!({
         "schema_version": IMPORT_SCHEMA,
         "definitions": [{"eval_id":"eval","definition":{"x":1}}],
@@ -203,7 +201,9 @@ fn failed_import_reports_orphaned_cas_artifacts() {
             },
             {
                 "attempt_id":"import-b","idempotency_key":"import-key-b","definition":"eval","treatment":"default",
-                "source":"test","benchmark_id":"bench","status":"invalid","outcome":"unknown","quality_eligible":false
+                "source":"test","benchmark_id":"bench","status":"completed","outcome":"pass","quality_eligible":true,
+                "score":{"successes":1,"sample_size":1,"point":1.0},
+                "artifacts":[{"kind":"missing","path":"missing.txt"}]
             }
         ]
     });
@@ -211,8 +211,64 @@ fn failed_import_reports_orphaned_cas_artifacts() {
     fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     assert!(import_manifest(&db, &manifest_path, &root).is_err());
     let report = verify(&db, Some(&artifacts_root(&db))).unwrap();
-    assert!(!report.ok);
-    assert_eq!(report.orphan_objects, vec![hash]);
+    assert!(
+        report.ok,
+        "failed import left integrity findings: {report:?}"
+    );
+    assert!(report.orphan_objects.is_empty());
+    let conn = Connection::open(&db).unwrap();
+    for table in ["eval_attempts", "eval_artifacts"] {
+        let count: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0, "failed import left rows in {table}");
+    }
+}
+
+#[test]
+fn failed_import_cleans_created_cas_after_later_transaction_failure() {
+    let root = scratch("failed-import-transaction");
+    let db = root.join("ledger.sqlite");
+    fs::write(root.join("evidence.txt"), b"transaction evidence").unwrap();
+    let (hash, _) = hash_file(&root.join("evidence.txt")).unwrap();
+    let manifest = serde_json::json!({
+        "schema_version": IMPORT_SCHEMA,
+        "definitions": [{"eval_id":"eval","definition":{"x":1}}],
+        "treatments": [{"name":"default","requested":{"model_name":"model"}}],
+        "attempts": [
+            {
+                "attempt_id":"import-a","idempotency_key":"import-key-a","definition":"eval","treatment":"default",
+                "source":"test","benchmark_id":"bench","status":"completed","outcome":"pass","quality_eligible":true,
+                "score":{"successes":1,"sample_size":1,"point":1.0},
+                "artifacts":[{"kind":"evidence","path":"evidence.txt","sha256":format!("sha256:{hash}")}]
+            },
+            {
+                "attempt_id":"import-a","idempotency_key":"import-key-a","definition":"eval","treatment":"default",
+                "source":"test","benchmark_id":"bench","status":"failed","outcome":"fail","quality_eligible":false,
+                "artifacts":[{"kind":"evidence","path":"evidence.txt","sha256":format!("sha256:{hash}")}]
+            }
+        ]
+    });
+    let manifest_path = root.join("manifest.json");
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert!(import_manifest(&db, &manifest_path, &root).is_err());
+    let report = verify(&db, Some(&artifacts_root(&db))).unwrap();
+    assert!(
+        report.ok,
+        "failed import left integrity findings: {report:?}"
+    );
+    assert!(report.orphan_objects.is_empty());
+    let conn = Connection::open(&db).unwrap();
+    for table in ["eval_attempts", "eval_artifacts"] {
+        let count: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0, "failed import left rows in {table}");
+    }
 }
 
 #[test]
@@ -1107,6 +1163,166 @@ fn verify_rejects_record_json_digest_tampering() {
 }
 
 #[test]
+fn verify_rejects_recomputed_contradictory_record_envelope() {
+    let root = scratch("verify-envelope-identity-tamper");
+    let db = root.join("ledger.sqlite");
+    register_attempt(&db, &registration(&root)).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    let raw: String = conn
+        .query_row(
+            "SELECT record_json FROM eval_attempts WHERE attempt_id = 'attempt-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut record: Value = serde_json::from_str(&raw).unwrap();
+    record["source"] = Value::String("tampered-source".to_string());
+    let (record, digest) = super::model::canonical_json(&record, "test record").unwrap();
+    conn.execute(
+        "UPDATE eval_attempts SET record_json = ?1, record_digest = ?2
+         WHERE attempt_id = 'attempt-1'",
+        params![serde_json::to_string(&record).unwrap(), digest],
+    )
+    .unwrap();
+    drop(conn);
+    let report = verify(&db, Some(&artifacts_root(&db))).unwrap();
+    assert!(!report.ok);
+    assert!(report
+        .corrupt_records
+        .iter()
+        .any(|finding| finding.contains("envelope source")));
+}
+
+#[test]
+fn verify_rejects_deleted_registration_event() {
+    let root = scratch("verify-event-delete");
+    let db = root.join("ledger.sqlite");
+    let registration = registration(&root);
+    register_attempt(&db, &registration).unwrap();
+    finalize_attempt(&db, &registration, &completed(&root), &root).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "DELETE FROM eval_attempt_events WHERE attempt_id = 'attempt-1' AND sequence = 0",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let report = verify(&db, Some(&artifacts_root(&db))).unwrap();
+    assert!(!report.ok);
+    assert!(
+        report
+            .corrupt_records
+            .iter()
+            .any(|finding| finding.contains("first lifecycle event")
+                || finding.contains("contiguous"))
+    );
+}
+
+#[test]
+fn verify_rejects_reordered_lifecycle_events() {
+    let root = scratch("verify-event-reorder");
+    let db = root.join("ledger.sqlite");
+    let registration = registration(&root);
+    register_attempt(&db, &registration).unwrap();
+    finalize_attempt(&db, &registration, &completed(&root), &root).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE eval_attempt_events SET sequence = sequence + 2 WHERE attempt_id = 'attempt-1'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE eval_attempt_events
+         SET sequence = CASE sequence WHEN 2 THEN 1 WHEN 3 THEN 0 ELSE sequence END
+         WHERE attempt_id = 'attempt-1'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let report = verify(&db, Some(&artifacts_root(&db))).unwrap();
+    assert!(!report.ok);
+    assert!(report
+        .corrupt_records
+        .iter()
+        .any(|finding| finding.contains("first lifecycle event")
+            || finding.contains("after a terminal")));
+}
+
+#[test]
+fn verify_rejects_contradictory_terminal_event_detail() {
+    let root = scratch("verify-event-contradiction");
+    let db = root.join("ledger.sqlite");
+    let registration = registration(&root);
+    register_attempt(&db, &registration).unwrap();
+    let finalized = finalize_attempt(&db, &registration, &completed(&root), &root).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE eval_attempt_events SET detail_json = ?1
+         WHERE attempt_id = 'attempt-1' AND status = 'completed'",
+        params![serde_json::json!({
+            "record_digest": finalized.record_digest,
+            "outcome": "fail",
+            "quality_eligible": true,
+        })
+        .to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    let report = verify(&db, Some(&artifacts_root(&db))).unwrap();
+    assert!(!report.ok);
+    assert!(report
+        .corrupt_records
+        .iter()
+        .any(|finding| finding.contains("terminal event") && finding.contains("does not match")));
+}
+
+#[test]
+fn verify_and_show_reject_malformed_event_detail() {
+    let root = scratch("verify-event-malformed");
+    let db = root.join("ledger.sqlite");
+    register_attempt(&db, &registration(&root)).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE eval_attempt_events SET detail_json = '{' WHERE attempt_id = 'attempt-1'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let show_error = show_attempt(&db, "attempt-1").unwrap_err();
+    assert!(format!("{show_error:#}").contains("event detail"));
+    let report = verify(&db, Some(&artifacts_root(&db))).unwrap();
+    assert!(!report.ok);
+    assert!(report
+        .corrupt_records
+        .iter()
+        .any(|finding| finding.contains("invalid detail JSON")));
+}
+
+#[test]
+fn verify_rejects_negative_size_for_empty_cas_object() {
+    let root = scratch("verify-negative-empty-artifact");
+    let db = root.join("ledger.sqlite");
+    let registration = registration(&root);
+    register_attempt(&db, &registration).unwrap();
+    let outcome = completed(&root);
+    fs::write(root.join("evidence.txt"), b"").unwrap();
+    let finalized = finalize_attempt(&db, &registration, &outcome, &root).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE eval_artifacts SET size_bytes = -1 WHERE sha256 = ?1",
+        params![finalized.artifacts[0].sha256],
+    )
+    .unwrap();
+    drop(conn);
+    let report = verify(&db, Some(&artifacts_root(&db))).unwrap();
+    assert!(!report.ok);
+    assert!(report
+        .corrupt_objects
+        .iter()
+        .any(|finding| finding.contains("artifact size is negative")));
+}
+
+#[test]
 fn verify_rejects_attempt_projection_tampering() {
     let root = scratch("verify-projection-tamper");
     let db = root.join("ledger.sqlite");
@@ -1175,6 +1391,7 @@ fn online_backup_and_clean_restore_preserve_attempts() {
     let registration = registration(&root);
     register_attempt(&db, &registration).unwrap();
     finalize_attempt(&db, &registration, &completed(&root), &root).unwrap();
+    assert!(verify(&db, Some(&cas)).unwrap().ok);
     let mut writer = Connection::open(&db).unwrap();
     writer.pragma_update(None, "journal_mode", "WAL").unwrap();
     let pending = writer.transaction().unwrap();
@@ -1195,6 +1412,14 @@ fn online_backup_and_clean_restore_preserve_attempts() {
     )
     .unwrap();
     assert_eq!(report.attempts, 1);
+    assert!(
+        verify(
+            &restored.join("ledger.sqlite"),
+            Some(&restored.join("artifacts")),
+        )
+        .unwrap()
+        .ok
+    );
     assert_eq!(
         show_attempt(&restored.join("ledger.sqlite"), "attempt-1")
             .unwrap()

@@ -257,22 +257,34 @@ pub(crate) fn show_attempt(db_path: &Path, attempt_id: &str) -> Result<AttemptDe
         .get("terminal")
         .cloned()
         .unwrap_or(Value::Null);
-    let mut events = conn.prepare(
+    let mut event_statement = conn.prepare(
         "SELECT event_id, sequence, status, detail_json, created_at_unix_ms
          FROM eval_attempt_events WHERE attempt_id = ?1 ORDER BY sequence",
     )?;
-    let events = events
+    let event_rows = event_statement
         .query_map(params![attempt_id], |row| {
-            let detail: String = row.get(3)?;
-            Ok(AttemptEvent {
-                event_id: row.get(0)?,
-                sequence: row.get(1)?,
-                status: row.get(2)?,
-                detail: parse_json(&detail, "event detail").unwrap_or(Value::Null),
-                created_at_unix_ms: row.get(4)?,
-            })
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let events = event_rows
+        .into_iter()
+        .map(|(event_id, sequence, status, detail, created_at_unix_ms)| {
+            Ok(AttemptEvent {
+                event_id,
+                sequence,
+                status,
+                detail: parse_json(&detail, "event detail")
+                    .with_context(|| format!("attempt {attempt_id} event {event_id}"))?,
+                created_at_unix_ms,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     let artifacts = query_artifact_references(&conn, attempt_id)?;
     Ok(AttemptDetail {
         schema_version: SCHEMA_VERSION,

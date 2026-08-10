@@ -2,10 +2,13 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::Value;
 
-use super::artifacts::{artifacts_root, ingest_artifacts, verify_artifact_references};
+use super::artifacts::{
+    artifacts_root, cleanup_created_objects, ingest_artifacts, verify_artifact_references,
+    CreatedCasObject,
+};
 use super::model::{
     bool_i64, canonical_json, definition_material, digest_uri, i64_from_u64, normalize_digest,
     treatment_material, validate_identity, validate_terminal, ArtifactReference,
@@ -269,6 +272,7 @@ fn insert_registration_tx(
             definition_digest,
             treatment_digest,
             status,
+            execution_claimed: false,
         });
     }
     let existing_key: Option<String> = tx
@@ -324,6 +328,7 @@ fn insert_registration_tx(
         definition_digest,
         treatment_digest,
         status: "registered".to_string(),
+        execution_claimed: false,
     })
 }
 
@@ -337,6 +342,64 @@ pub(crate) fn register_attempt(
     let tx = conn.transaction().context("begin attempt registration")?;
     let registered = insert_registration_tx(&tx, registration, now_unix_ms()?)?;
     tx.commit().context("commit attempt registration")?;
+    Ok(registered)
+}
+
+fn claim_execution_tx(
+    tx: &Transaction<'_>,
+    registration: &AttemptRegistration,
+    registered: &mut RegisteredAttempt,
+    now: i64,
+) -> Result<()> {
+    if registered.status != "registered" {
+        return Ok(());
+    }
+    let claimed: bool = tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM eval_attempt_events
+             WHERE attempt_id = ?1 AND status = 'executing'
+         )",
+        params![registration.identity.attempt_id],
+        |row| row.get(0),
+    )?;
+    if claimed {
+        return Ok(());
+    }
+    let sequence = next_event_sequence(tx, &registration.identity.attempt_id)?;
+    tx.execute(
+        "INSERT INTO eval_attempt_events(
+             attempt_id, sequence, status, detail_json, created_at_unix_ms
+         ) VALUES (?1,?2,'executing',?3,?4)",
+        params![
+            registration.identity.attempt_id,
+            sequence,
+            serde_json::to_string(&serde_json::json!({
+                "idempotency_key": registration.identity.idempotency_key,
+                "definition_digest": registered.definition_digest,
+                "treatment_digest": registered.treatment_digest,
+            }))?,
+            now,
+        ],
+    )?;
+    registered.execution_claimed = true;
+    Ok(())
+}
+
+/// Register an attempt and atomically claim provider execution for its identity.
+pub(crate) fn register_and_claim_attempt(
+    db_path: &Path,
+    registration: &AttemptRegistration,
+) -> Result<RegisteredAttempt> {
+    validate_db_write_path(db_path)?;
+    let mut conn = open_initialized(db_path)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .context("begin attempt registration and execution claim")?;
+    let now = now_unix_ms()?;
+    let mut registered = insert_registration_tx(&tx, registration, now)?;
+    claim_execution_tx(&tx, registration, &mut registered, now)?;
+    tx.commit()
+        .context("commit attempt registration and execution claim")?;
     Ok(registered)
 }
 
@@ -684,40 +747,54 @@ where
 {
     validate_terminal(outcome)?;
     let mut conn = open_initialized(db_path)?;
-    let existing_status: Option<String> = conn
-        .query_row(
-            "SELECT status FROM eval_attempts WHERE attempt_id = ?1",
-            params![registration.identity.attempt_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if existing_status.as_deref().is_some_and(|status| {
-        matches!(
-            status,
-            "completed" | "failed" | "invalid" | "cancelled" | "lost"
-        )
-    }) {
+    let mut created = Vec::<CreatedCasObject>::new();
+    let result = (|| -> Result<FinalizedAttempt> {
         let tx = conn
-            .transaction()
-            .context("begin terminal replay transaction")?;
-        let references = query_artifact_references(&tx, &registration.identity.attempt_id)?;
-        verify_artifact_references(&artifacts_root(db_path), &references)?;
-        let result = terminal_update_tx(&tx, registration, outcome, &references, now_unix_ms()?)?;
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("begin terminal attempt transaction")?;
+        let existing_status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM eval_attempts WHERE attempt_id = ?1",
+                params![registration.identity.attempt_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if existing_status.as_deref().is_some_and(|status| {
+            matches!(
+                status,
+                "completed" | "failed" | "invalid" | "cancelled" | "lost"
+            )
+        }) {
+            let references = query_artifact_references(&tx, &registration.identity.attempt_id)?;
+            verify_artifact_references(&artifacts_root(db_path), &references)?;
+            let result =
+                terminal_update_tx(&tx, registration, outcome, &references, now_unix_ms()?)?;
+            after_terminal_update(&tx)?;
+            tx.commit().context("commit terminal replay")?;
+            return Ok(result);
+        }
+        let (references, mut missing) = ingest_artifacts(
+            source_root,
+            &artifacts_root(db_path),
+            &outcome.artifacts,
+            &mut created,
+        )?;
+        let mut outcome = outcome.clone();
+        outcome.missing_artifacts.append(&mut missing);
+        let result = terminal_update_tx(&tx, registration, &outcome, &references, now_unix_ms()?)?;
         after_terminal_update(&tx)?;
-        tx.commit().context("commit terminal replay")?;
-        return Ok(result);
+        tx.commit().context("commit terminal attempt")?;
+        Ok(result)
+    })();
+    match result {
+        Ok(result) => Ok(result),
+        Err(error) => {
+            if let Err(cleanup_error) = cleanup_created_objects(db_path, &created) {
+                return Err(error.context(format!("CAS cleanup failed: {cleanup_error:#}")));
+            }
+            Err(error)
+        }
     }
-    let (references, mut missing) =
-        ingest_artifacts(source_root, &artifacts_root(db_path), &outcome.artifacts)?;
-    let mut outcome = outcome.clone();
-    outcome.missing_artifacts.append(&mut missing);
-    let tx = conn
-        .transaction()
-        .context("begin terminal attempt transaction")?;
-    let result = terminal_update_tx(&tx, registration, &outcome, &references, now_unix_ms()?)?;
-    after_terminal_update(&tx)?;
-    tx.commit().context("commit terminal attempt")?;
-    Ok(result)
 }
 
 /// Same-transaction terminal import helper for adapters that already own a transaction.

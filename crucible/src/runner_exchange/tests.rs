@@ -1,7 +1,7 @@
 use super::harbor::content_ref;
 use super::*;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Barrier, Mutex};
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -832,8 +832,10 @@ fn runner_exchange_projection_requires_canonical_finalize_and_retries_idempotent
         )
         .unwrap();
     assert_eq!(count, 1);
-    assert_eq!(request_json, serde_json::to_string(&request).unwrap());
-    assert_eq!(result_json, serde_json::to_string(&result).unwrap());
+    let stored_request: Value = serde_json::from_str(&request_json).unwrap();
+    let stored_result: Value = serde_json::from_str(&result_json).unwrap();
+    assert_eq!(stored_request, serde_json::to_value(&request).unwrap());
+    assert_eq!(stored_result, serde_json::to_value(&result).unwrap());
     conn.execute(
         "UPDATE runner_exchange_records SET result_json = '{\"conflict\":true}'
          WHERE invocation_id = ?1 AND exchange_id = ?2",
@@ -890,6 +892,112 @@ fn runner_exchange_projection_requires_canonical_finalize_and_retries_idempotent
         persist_runner_exchange_projection_for_test(&db, &registration, &request, &conflict)
             .is_err(),
         "a changed terminal envelope must not overwrite the projection"
+    );
+}
+
+#[test]
+fn runner_exchange_projection_redacts_nested_sensitive_values() {
+    let root = temp_root("ledger-projection-redaction");
+    let db = root.join("runner-exchange.sqlite");
+    let secret = "raw-runner-secret-bytes";
+    let mut request = request(&root, "runner.sh");
+    request.adapter_payload = json!({
+        "nested": {
+            "API_KEY": secret,
+            "secret": secret,
+            "safe": "request-value",
+            "items": [{"authorization": secret}, {"safe": 7}]
+        }
+    });
+    request.extra.insert(
+        "extra_fields".to_string(),
+        json!({"TOKEN": secret, "safe": "extra-value"}),
+    );
+    let mut result = super::failure_result(
+        &request,
+        ExchangeStatus::ExecutionError,
+        "process_exit",
+        "provider process exited".to_string(),
+        json!({
+            "nested": {"pAsSwOrD": secret, "safe": "failure-value"}
+        }),
+        super::FailureExecution {
+            started_at: None,
+            finished_at: None,
+            exit_code: Some(1),
+        },
+    );
+    result.adapter_payload = json!({
+        "nested": {"cookie": secret, "safe": "result-value"}
+    });
+    result.extra.insert(
+        "extra_fields".to_string(),
+        json!({"credential": secret, "safe": "result-extra-value"}),
+    );
+
+    let registration = super::ledger_registration(&request).unwrap();
+    let registered = crate::run_store::ledger::register_attempt(&db, &registration).unwrap();
+    let mut equivalent_request = request.clone();
+    equivalent_request.adapter_payload["nested"]["API_KEY"] = json!("different-secret");
+    equivalent_request.extra.get_mut("extra_fields").unwrap()["TOKEN"] = json!("different-secret");
+    let equivalent_registration = super::ledger_registration(&equivalent_request).unwrap();
+    let equivalent_registered =
+        crate::run_store::ledger::register_attempt(&db, &equivalent_registration).unwrap();
+    assert_eq!(
+        registered.treatment_digest,
+        equivalent_registered.treatment_digest
+    );
+    super::finalize_and_project(&db, &root, &request, &result).unwrap();
+
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let (request_json, result_json, record_json, treatment_json): (String, String, String, String) =
+        conn.query_row(
+            "SELECT r.request_json, r.result_json, a.record_json, t.requested_json
+             FROM runner_exchange_records r
+             JOIN eval_attempts a ON a.attempt_id = ?1
+             JOIN eval_treatments t ON t.treatment_digest = a.treatment_digest
+             WHERE r.invocation_id = ?2 AND r.exchange_id = ?3",
+            rusqlite::params![
+                registration.identity.attempt_id,
+                request.provenance.invocation_id,
+                request.exchange_id,
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    for raw in [&request_json, &result_json, &record_json, &treatment_json] {
+        assert!(!raw.contains(secret), "durable JSON leaked the raw secret");
+    }
+    let stored_request: Value = serde_json::from_str(&request_json).unwrap();
+    assert_eq!(
+        stored_request["adapter_payload"]["nested"]["API_KEY"],
+        "[REDACTED]"
+    );
+    assert_eq!(
+        stored_request["adapter_payload"]["nested"]["secret"],
+        "[REDACTED]"
+    );
+    assert_eq!(
+        stored_request["adapter_payload"]["nested"]["safe"],
+        "request-value"
+    );
+    assert_eq!(stored_request["extra_fields"]["TOKEN"], "[REDACTED]");
+    assert_eq!(stored_request["extra_fields"]["safe"], "extra-value");
+    let stored_result: Value = serde_json::from_str(&result_json).unwrap();
+    assert_eq!(
+        stored_result["error"]["detail"]["nested"]["pAsSwOrD"],
+        "[REDACTED]"
+    );
+    assert_eq!(
+        stored_result["adapter_payload"]["nested"]["cookie"],
+        "[REDACTED]"
+    );
+    assert_eq!(stored_result["extra_fields"]["credential"], "[REDACTED]");
+    assert_eq!(stored_result["extra_fields"]["safe"], "result-extra-value");
+    let stored_treatment: Value = serde_json::from_str(&treatment_json).unwrap();
+    assert_eq!(
+        stored_treatment["extra"]["extra_fields"]["TOKEN"],
+        "[REDACTED]"
     );
 }
 
@@ -1048,4 +1156,97 @@ fn runner_exchange_terminal_retry_reuses_exact_content_and_rejects_conflict() {
     assert!(
         crate::run_store::ledger::finalize_attempt(&db, &registration, &conflict, &root,).is_err()
     );
+}
+
+#[test]
+fn concurrent_runner_exchange_claims_provider_execution_once() {
+    let root = temp_root("ledger-execution-claim");
+    let db = root.join("runner-exchange.sqlite");
+    let registration = super::ledger_registration(&request(&root, "runner.sh")).unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+    let provider_calls = Arc::new(AtomicU32::new(0));
+    let mut callers = Vec::new();
+    for _ in 0..2 {
+        let barrier = Arc::clone(&barrier);
+        let provider_calls = Arc::clone(&provider_calls);
+        let db = db.clone();
+        let registration = registration.clone();
+        callers.push(std::thread::spawn(move || {
+            barrier.wait();
+            let claimed = crate::run_store::ledger::register_and_claim_attempt(&db, &registration)
+                .expect("register and claim attempt");
+            if claimed.execution_claimed {
+                provider_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            claimed
+        }));
+    }
+    let claims = callers
+        .into_iter()
+        .map(|caller| caller.join().expect("claim caller"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        claims
+            .iter()
+            .filter(|claim| claim.execution_claimed)
+            .count(),
+        1
+    );
+    assert_eq!(provider_calls.load(Ordering::SeqCst), 1);
+
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT status FROM eval_attempt_events
+             WHERE attempt_id = ?1 ORDER BY sequence",
+        )
+        .unwrap();
+    let events = statement
+        .query_map([&registration.identity.attempt_id], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(events, vec!["registered", "executing"]);
+}
+
+#[test]
+fn terminal_runner_exchange_replay_cannot_reclaim_or_mutate_result() {
+    let root = temp_root("ledger-terminal-claim");
+    let db = root.join("runner-exchange.sqlite");
+    let request = request(&root, "runner.sh");
+    let registration = super::ledger_registration(&request).unwrap();
+    let first = crate::run_store::ledger::register_and_claim_attempt(&db, &registration).unwrap();
+    assert!(first.execution_claimed);
+    let result = super::refusal_result(
+        &request,
+        "spawn_error",
+        "provider could not start".to_string(),
+        serde_json::json!({}),
+        None,
+    );
+    let outcome = super::ledger_outcome(&result).unwrap();
+    let finalized =
+        crate::run_store::ledger::finalize_attempt(&db, &registration, &outcome, &root).unwrap();
+    let before: String = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT record_digest FROM eval_attempts WHERE attempt_id = ?1",
+            [&registration.identity.attempt_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let replay = crate::run_store::ledger::register_and_claim_attempt(&db, &registration).unwrap();
+    assert!(!replay.execution_claimed);
+    assert_eq!(replay.status, finalized.status);
+    let after: String = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT record_digest FROM eval_attempts WHERE attempt_id = ?1",
+            [&registration.identity.attempt_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(after, before);
 }

@@ -21,7 +21,7 @@ use crucible_core::{
     PairedComparison, Provenance, ResourceEnvelope, RunRecord, RunScore, RunnerExchangeRequest,
     RunnerExchangeResult, EVALUATION_CARD_SCHEMA, RUN_RECORD_SCHEMA, TRACE_SCHEMA,
 };
-use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -537,6 +537,18 @@ fn resolve_power(paired: &McnemarOutcome, n: usize, alpha: f64) -> PowerResoluti
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ReliabilityFailure {
+    pub task_id: String,
+    pub run_id: String,
+    pub trial: Option<u64>,
+    pub class: String,
+    pub stage: String,
+    pub code: String,
+    pub retryable: bool,
+    pub detail: String,
+}
+
 #[derive(Debug)]
 struct EvidenceMetadata {
     runner_kind: Option<String>,
@@ -555,6 +567,9 @@ struct EvidenceMetadata {
     /// Tool ids available to the harness, stored as a JSON array string —
     /// the same shape [`StoredRun::tool_allowlist`] parses back out of.
     tool_allowlist: Option<String>,
+    /// One structured Daedalus execution or scorer failure. Individual trial
+    /// rows retain every error detail; this aggregate drives terminal status.
+    reliability_failure: Option<ReliabilityFailure>,
     prompt_tasks: Vec<PromptTaskInsert>,
     /// Per-task Harbor outcomes, present when the evidence is
     /// `crucible.harbor_run_evidence.v1` (backlog/Powder crucible-034).
@@ -612,6 +627,7 @@ impl Default for EvidenceMetadata {
             harbor_network_authority: None,
             harbor_agent_kwargs_digest: None,
             harbor_agent_allowed_hosts_digest: None,
+            reliability_failure: None,
             prompt_tasks: Vec::new(),
             harbor_tasks: Vec::new(),
             judge_licence: None,
@@ -760,102 +776,107 @@ fn persist_report_with_registrations(
         }
     }
     let now_ms = now_unix_ms()?;
-    let staged_artifacts = report
-        .evals
-        .iter()
-        .map(|eval| {
-            let paths = eval
-                .artifacts
-                .iter()
-                .map(|path| ArtifactPath {
-                    kind: artifact_kind(path).to_string(),
-                    path: PathBuf::from(path),
-                    expected_sha256: None,
-                    media_type: None,
-                    required: true,
-                })
-                .collect::<Vec<_>>();
-            ledger::stage_artifacts(db_path, &paths)
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    let tx = conn
-        .transaction()
-        .context("opening run-store transaction")?;
-    tx.execute(
-        "INSERT INTO invocations (
-            invocation_id, created_at_unix_ms, output_dir, run_report_path,
-            report_schema_version, report_json
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            invocation_id,
-            now_ms,
-            report.output_dir,
-            run_report_path,
-            report.schema_version,
-            report_json
-        ],
-    )
-    .context("inserting run invocation")?;
-
-    let mut prompt_task_results = 0usize;
-    let mut harbor_task_results = 0usize;
-    for (index, eval) in report.evals.iter().enumerate() {
-        let metadata = extract_metadata(eval)?;
-        let run_id = format!("{}:{}", invocation_id, eval.id);
-        let eval_json = serde_json::to_string(eval).context("serializing eval report")?;
-        let runner_kind = metadata
-            .runner_kind
-            .clone()
-            .unwrap_or_else(|| "built_in".to_string());
-        let config_id = metadata
-            .config_id
-            .clone()
-            .unwrap_or_else(|| "built-in".to_string());
-        let (run_record, evaluation_card) = materialize_run_record(&MaterializeInput {
-            eval,
-            metadata: &metadata,
-            run_id: &run_id,
-            runner_kind: &runner_kind,
-            config_id: &config_id,
-            now_ms,
-            output_dir: &report.output_dir,
-            run_report_path: &run_report_path,
-        })?;
-        let run_record_json =
-            serde_json::to_string(&run_record).context("serializing run record")?;
-        let evaluation_card_json =
-            serde_json::to_string(&evaluation_card).context("serializing evaluation card")?;
-        // Store no response identity when tasks disagree or report none.
-        let response_model = provenance_model_version(&metadata);
-        // Factory-fleet ff-s1: best-effort git provenance, captured from the
-        // spec file's containing directory (never the process CWD) so a
-        // CLI/MCP invocation from anywhere still records the right repo.
-        let (git_sha, repo) = git_provenance(metadata.spec_path.as_deref());
-        let registration =
-            registrations
-                .get(index)
-                .cloned()
-                .unwrap_or_else(|| AttemptRegistration {
-                    identity: AttemptIdentity {
-                        attempt_id: format!("ordinary:{run_id}"),
-                        idempotency_key: format!("ordinary:{run_id}"),
-                        source: "crucible.persist_report".to_string(),
-                        benchmark_id: eval.id.clone(),
-                        task_id: None,
-                    },
-                    definition: normalized_definition(
-                        eval,
-                        report.schema_version,
-                        &metadata,
-                        repo.as_deref(),
-                        git_sha.as_deref(),
-                    ),
-                    treatment: normalized_treatment(&metadata, &runner_kind, &config_id),
-                });
-        let terminal_outcome = normalized_terminal_outcome(eval, &metadata);
+    let mut created = Vec::<ledger::CreatedCasObject>::new();
+    let result = (|| -> Result<PersistedReport> {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("opening run-store transaction")?;
+        let staged_artifacts = report
+            .evals
+            .iter()
+            .map(|eval| {
+                let metadata = extract_metadata(eval)?;
+                if metadata.runner_kind.as_deref() == Some("harbor_task") {
+                    return Ok(Vec::new());
+                }
+                let paths = eval
+                    .artifacts
+                    .iter()
+                    .map(|path| ArtifactPath {
+                        kind: artifact_kind(path).to_string(),
+                        path: PathBuf::from(path),
+                        expected_sha256: None,
+                        media_type: None,
+                        required: true,
+                    })
+                    .collect::<Vec<_>>();
+                ledger::stage_artifacts(db_path, &paths, &mut created)
+            })
+            .collect::<Result<Vec<_>>>()?;
         tx.execute(
-            "INSERT INTO run_records (
+            "INSERT INTO invocations (
+                invocation_id, created_at_unix_ms, output_dir, run_report_path,
+                report_schema_version, report_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                invocation_id,
+                now_ms,
+                report.output_dir,
+                run_report_path,
+                report.schema_version,
+                report_json
+            ],
+        )
+        .context("inserting run invocation")?;
+
+        let mut prompt_task_results = 0usize;
+        let mut harbor_task_results = 0usize;
+        for (index, eval) in report.evals.iter().enumerate() {
+            let metadata = extract_metadata(eval)?;
+            let run_id = format!("{}:{}", invocation_id, eval.id);
+            let eval_json = serde_json::to_string(eval).context("serializing eval report")?;
+            let runner_kind = metadata
+                .runner_kind
+                .clone()
+                .unwrap_or_else(|| "built_in".to_string());
+            let config_id = metadata
+                .config_id
+                .clone()
+                .unwrap_or_else(|| "built-in".to_string());
+            let (run_record, evaluation_card) = materialize_run_record(&MaterializeInput {
+                eval,
+                metadata: &metadata,
+                run_id: &run_id,
+                runner_kind: &runner_kind,
+                config_id: &config_id,
+                now_ms,
+                output_dir: &report.output_dir,
+                run_report_path: &run_report_path,
+            })?;
+            let run_record_json =
+                serde_json::to_string(&run_record).context("serializing run record")?;
+            let evaluation_card_json =
+                serde_json::to_string(&evaluation_card).context("serializing evaluation card")?;
+            // Store no response identity when tasks disagree or report none.
+            let response_model = provenance_model_version(&metadata);
+            // Factory-fleet ff-s1: best-effort git provenance, captured from the
+            // spec file's containing directory (never the process CWD) so a
+            // CLI/MCP invocation from anywhere still records the right repo.
+            let (git_sha, repo) = git_provenance(metadata.spec_path.as_deref());
+            let registration =
+                registrations
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| AttemptRegistration {
+                        identity: AttemptIdentity {
+                            attempt_id: format!("ordinary:{run_id}"),
+                            idempotency_key: format!("ordinary:{run_id}"),
+                            source: "crucible.persist_report".to_string(),
+                            benchmark_id: eval.id.clone(),
+                            task_id: None,
+                        },
+                        definition: normalized_definition(
+                            eval,
+                            report.schema_version,
+                            &metadata,
+                            repo.as_deref(),
+                            git_sha.as_deref(),
+                        ),
+                        treatment: normalized_treatment(&metadata, &runner_kind, &config_id),
+                    });
+            let terminal_outcome = normalized_terminal_outcome(eval, &metadata);
+            tx.execute(
+                "INSERT INTO run_records (
                 run_id, invocation_id, ordinal, benchmark_id, title, runner_kind,
                 config_id, provider, model, created_at_unix_ms, output_dir,
                 run_report_path, evidence_path, spec_path, score_metric, successes,
@@ -867,73 +888,73 @@ fn persist_report_with_registrations(
                 ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28,
                 ?29, ?30, ?31, ?32
             )",
-            params![
-                run_id,
-                invocation_id,
-                to_i64(index)?,
-                eval.id,
-                eval.title,
-                runner_kind,
-                config_id,
-                metadata.provider,
-                metadata.model,
-                now_ms,
-                report.output_dir,
-                run_report_path,
-                metadata.evidence_path,
-                metadata.spec_path,
-                eval.score.metric,
-                to_i64(eval.score.successes)?,
-                to_i64(eval.score.n)?,
-                eval.score.point,
-                eval.score.lower,
-                eval.score.upper,
-                eval.score.confidence,
-                eval.score.method,
-                eval_json,
-                metadata.harness,
-                metadata.tool_allowlist,
-                metadata.trace_path,
-                metadata.trusted,
-                response_model,
-                metadata.scoring_id,
-                metadata.resource_envelope,
-                git_sha,
-                repo
-            ],
-        )
-        .with_context(|| format!("inserting run record for {}", eval.id))?;
-
-        for artifact in &eval.artifacts {
-            tx.execute(
-                "INSERT INTO run_artifacts (run_id, path, kind)
-                 VALUES (?1, ?2, ?3)",
-                params![run_id, artifact, artifact_kind(artifact)],
+                params![
+                    run_id,
+                    invocation_id,
+                    to_i64(index)?,
+                    eval.id,
+                    eval.title,
+                    runner_kind,
+                    config_id,
+                    metadata.provider,
+                    metadata.model,
+                    now_ms,
+                    report.output_dir,
+                    run_report_path,
+                    metadata.evidence_path,
+                    metadata.spec_path,
+                    eval.score.metric,
+                    to_i64(eval.score.successes)?,
+                    to_i64(eval.score.n)?,
+                    eval.score.point,
+                    eval.score.lower,
+                    eval.score.upper,
+                    eval.score.confidence,
+                    eval.score.method,
+                    eval_json,
+                    metadata.harness,
+                    metadata.tool_allowlist,
+                    metadata.trace_path,
+                    metadata.trusted,
+                    response_model,
+                    metadata.scoring_id,
+                    metadata.resource_envelope,
+                    git_sha,
+                    repo
+                ],
             )
-            .with_context(|| format!("inserting artifact pointer {artifact}"))?;
-        }
+            .with_context(|| format!("inserting run record for {}", eval.id))?;
 
-        tx.execute(
-            "INSERT INTO run_record_materializations (
+            for artifact in &eval.artifacts {
+                tx.execute(
+                    "INSERT INTO run_artifacts (run_id, path, kind)
+                 VALUES (?1, ?2, ?3)",
+                    params![run_id, artifact, artifact_kind(artifact)],
+                )
+                .with_context(|| format!("inserting artifact pointer {artifact}"))?;
+            }
+
+            tx.execute(
+                "INSERT INTO run_record_materializations (
                 run_id, run_record_schema_version, run_record_json,
                 evaluation_card_schema_version, evaluation_card_json
             ) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                run_id,
-                run_record.schema_version,
-                run_record_json,
-                evaluation_card.schema_version,
-                evaluation_card_json
-            ],
-        )
-        .with_context(|| format!("inserting durable run record for {}", eval.id))?;
+                params![
+                    run_id,
+                    run_record.schema_version,
+                    run_record_json,
+                    evaluation_card.schema_version,
+                    evaluation_card_json
+                ],
+            )
+            .with_context(|| format!("inserting durable run record for {}", eval.id))?;
 
-        if let Some(licence) = &metadata.judge_licence {
-            upsert_judge_licence(&tx, licence, &run_id, now_ms)?;
-        }
+            if let Some(licence) = &metadata.judge_licence {
+                upsert_judge_licence(&tx, licence, &run_id, now_ms)?;
+            }
 
-        for task in metadata.prompt_tasks {
-            tx.execute(
+            for task in metadata.prompt_tasks {
+                tx.execute(
                 "INSERT INTO prompt_task_results (
                     run_id, task_id, task_class, passed, quality_eligible, latency_ms, response_id,
                     requested_model, response_model, prompt_hash, rubric_hash,
@@ -967,61 +988,71 @@ fn persist_report_with_registrations(
                 ],
             )
             .context("inserting prompt task result")?;
-            prompt_task_results += 1;
-        }
+                prompt_task_results += 1;
+            }
 
-        for task in metadata.harbor_tasks {
-            tx.execute(
-                "INSERT INTO harbor_task_results (
+            for task in metadata.harbor_tasks {
+                tx.execute(
+                    "INSERT INTO harbor_task_results (
                     run_id, task_id, comparison_task_digest, passed, reward, reward_breakdown_json,
                     agent_name, harbor_task_ref, latency_ms, verifier_summary,
                     artifacts_json, quality_eligible, reliability_failure_json, evidence_json
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14
                 )",
-                params![
-                    run_id,
-                    task.task_id,
-                    task.comparison_task_digest,
-                    if task.passed { 1i64 } else { 0i64 },
-                    task.reward,
-                    task.reward_breakdown_json,
-                    task.agent_name,
-                    task.harbor_task_ref,
-                    opt_i64(task.latency_ms)?,
-                    task.verifier_summary,
-                    task.artifacts_json,
-                    if task.quality_eligible { 1i64 } else { 0i64 },
-                    task.reliability_failure_json,
-                    task.evidence_json
-                ],
-            )
-            .context("inserting harbor task result")?;
-            harbor_task_results += 1;
+                    params![
+                        run_id,
+                        task.task_id,
+                        task.comparison_task_digest,
+                        if task.passed { 1i64 } else { 0i64 },
+                        task.reward,
+                        task.reward_breakdown_json,
+                        task.agent_name,
+                        task.harbor_task_ref,
+                        opt_i64(task.latency_ms)?,
+                        task.verifier_summary,
+                        task.artifacts_json,
+                        if task.quality_eligible { 1i64 } else { 0i64 },
+                        task.reliability_failure_json,
+                        task.evidence_json
+                    ],
+                )
+                .context("inserting harbor task result")?;
+                harbor_task_results += 1;
+            }
+            if runner_kind != "harbor_task" {
+                ledger::import_terminal_attempt(
+                    &tx,
+                    &registration,
+                    &terminal_outcome,
+                    &staged_artifacts[index],
+                    now_ms,
+                )
+                .with_context(|| format!("importing normalized report attempt for {}", eval.id))?;
+            }
         }
-        if runner_kind != "harbor_task" {
-            ledger::import_terminal_attempt(
-                &tx,
-                &registration,
-                &terminal_outcome,
-                &staged_artifacts[index],
-                now_ms,
-            )
-            .with_context(|| format!("importing normalized report attempt for {}", eval.id))?;
+
+        tx.commit().context("committing run-store transaction")?;
+        Ok(PersistedReport {
+            schema_version: RUN_STORE_SCHEMA,
+            db: db_path.display().to_string(),
+            invocation_id,
+            output_dir: report.output_dir.clone(),
+            run_report: run_report_path,
+            run_records: report.evals.len(),
+            prompt_task_results,
+            harbor_task_results,
+        })
+    })();
+    match result {
+        Ok(report) => Ok(report),
+        Err(error) => {
+            if let Err(cleanup_error) = ledger::cleanup_created_objects(db_path, &created) {
+                return Err(error.context(format!("CAS cleanup failed: {cleanup_error:#}")));
+            }
+            Err(error)
         }
     }
-
-    tx.commit().context("committing run-store transaction")?;
-    Ok(PersistedReport {
-        schema_version: RUN_STORE_SCHEMA,
-        db: db_path.display().to_string(),
-        invocation_id,
-        output_dir: report.output_dir.clone(),
-        run_report: run_report_path,
-        run_records: report.evals.len(),
-        prompt_task_results,
-        harbor_task_results,
-    })
 }
 fn registered_invocation_id(registrations: &[AttemptRegistration]) -> String {
     let mut parts: Vec<&[u8]> = Vec::with_capacity(registrations.len() + 1);
@@ -1082,6 +1113,12 @@ fn existing_persisted_report(
         harbor_task_results: usize::try_from(harbor_task_results)
             .context("Harbor task count is negative")?,
     })
+}
+
+fn canonical_redacted_json<T: Serialize>(value: &T, label: &str) -> Result<String> {
+    let value = serde_json::to_value(value).with_context(|| format!("serializing {label}"))?;
+    let (value, _) = ledger::canonical_json(&value, label)?;
+    serde_json::to_string(&value).with_context(|| format!("serializing redacted {label}"))
 }
 
 fn insert_runner_exchange_record(
@@ -1168,10 +1205,8 @@ pub(crate) fn persist_runner_exchange_projection_tx(
     request: &RunnerExchangeRequest,
     result: &RunnerExchangeResult,
 ) -> Result<i64> {
-    let request_json =
-        serde_json::to_string(request).context("serializing runner exchange request")?;
-    let result_json =
-        serde_json::to_string(result).context("serializing runner exchange result")?;
+    let request_json = canonical_redacted_json(request, "runner exchange request")?;
+    let result_json = canonical_redacted_json(result, "runner exchange result")?;
     let composition_requested = request
         .adapter_payload
         .as_object()
@@ -1813,10 +1848,8 @@ pub(crate) fn persist_harbor_trial_tx(
     let now_ms = now_unix_ms()?;
     let receipt_json = serde_json::to_string(receipt).context("serializing census receipt")?;
     let trial_json = serde_json::to_string(trial).context("serializing Harbor trial")?;
-    let request_json =
-        serde_json::to_string(request).context("serializing runner exchange request")?;
-    let result_json =
-        serde_json::to_string(result).context("serializing runner exchange result")?;
+    let request_json = canonical_redacted_json(request, "runner exchange request")?;
+    let result_json = canonical_redacted_json(result, "runner exchange result")?;
     tx.execute_batch("PRAGMA defer_foreign_keys = ON")?;
     let mut identity_rows = Vec::new();
     let mut identity_statement = tx.prepare(
@@ -4487,6 +4520,13 @@ fn normalized_treatment(
 }
 
 fn normalized_reliability_failure(metadata: &EvidenceMetadata) -> Option<(String, String, bool)> {
+    if let Some(failure) = metadata.reliability_failure.as_ref() {
+        return Some((
+            failure.class.clone(),
+            failure.code.clone(),
+            failure.retryable,
+        ));
+    }
     metadata
         .harbor_tasks
         .iter()
@@ -4921,6 +4961,16 @@ fn merge_spec_metadata(
         .map(str::to_string)
         .or(metadata.spec_path.take());
     metadata.evidence_path = Some(artifact.to_string());
+    if let Some(signal) = value.get("reliability_failure") {
+        metadata.reliability_failure = if signal.is_null() {
+            None
+        } else {
+            Some(
+                serde_json::from_value(signal.clone())
+                    .with_context(|| format!("{artifact} reliability_failure is malformed"))?,
+            )
+        };
+    }
 
     let is_key_recall = metadata.runner_kind.as_deref() == Some("key_recall");
     let has_pass_k = value.get("pass_k").is_some_and(|pass_k| !pass_k.is_null());
@@ -8756,10 +8806,13 @@ mod tests {
             .expect("count normalized attempts");
         assert_eq!(invocations, 0);
         assert_eq!(attempts, 0);
-        assert!(
-            root.join("crucible-artifacts").exists(),
-            "CAS staging may orphan bytes"
-        );
+        let artifacts: i64 = connection
+            .query_row("SELECT count(*) FROM eval_artifacts", [], |row| row.get(0))
+            .expect("count artifact rows");
+        assert_eq!(artifacts, 0);
+        let report = ledger::verify(&db, Some(&ledger::artifacts_root(&db)))
+            .expect("verify rolled-back persistence");
+        assert!(report.ok, "rollback left integrity findings: {report:?}");
     }
     #[test]
     fn persists_prompt_tracked_results_without_changing_score() {
@@ -10269,6 +10322,116 @@ mod tests {
         assert!(json.get("meets_target").is_none());
         assert!(json.get("resolvable_delta").is_none());
     }
+    fn scored_eval_report() -> EvalReport {
+        EvalReport {
+            id: "key-recall".to_string(),
+            title: "Key recall".to_string(),
+            score: Score {
+                metric: "pr_review_key_recall",
+                successes: 1,
+                n: 1,
+                point: Some(1.0),
+                lower: 0.0,
+                upper: 1.0,
+                confidence: 0.95,
+                method: "Wilson",
+            },
+            pass_at_k: None,
+            artifacts: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn merge_spec_metadata_preserves_daedalus_failure_detail() {
+        let mut metadata = EvidenceMetadata::default();
+        merge_spec_metadata(
+            &mut metadata,
+            "task-results.json",
+            &serde_json::json!({
+                "runner": "key_recall",
+                "spec": "key-recall.json",
+                "reliability_failure": {
+                    "task_id": "task",
+                    "run_id": "run",
+                    "trial": 0,
+                    "class": "execution",
+                    "stage": "run",
+                    "code": "daedalus_execution_failed",
+                    "retryable": false,
+                    "detail": "runner failed"
+                }
+            }),
+        )
+        .expect("structured Daedalus signal parses");
+        let failure = metadata
+            .reliability_failure
+            .expect("failure metadata is carried");
+        assert_eq!(failure.class, "execution");
+        assert_eq!(failure.code, "daedalus_execution_failed");
+        assert_eq!(failure.detail, "runner failed");
+    }
+
+    #[test]
+    fn normalized_terminal_outcome_classifies_daedalus_execution_failure() {
+        let metadata = EvidenceMetadata {
+            runner_kind: Some("key_recall".to_string()),
+            reliability_failure: Some(ReliabilityFailure {
+                task_id: "task".to_string(),
+                run_id: "run".to_string(),
+                trial: Some(0),
+                class: "execution".to_string(),
+                stage: "run".to_string(),
+                code: "daedalus_execution_failed".to_string(),
+                retryable: false,
+                detail: "runner failed".to_string(),
+            }),
+            ..EvidenceMetadata::default()
+        };
+        let outcome = normalized_terminal_outcome(&scored_eval_report(), &metadata);
+        assert_eq!(outcome.status, "failed");
+        assert_eq!(outcome.outcome, "unknown");
+        assert!(!outcome.quality_eligible);
+        assert_eq!(outcome.failure_class.as_deref(), Some("execution"));
+        assert_eq!(
+            outcome.failure_code.as_deref(),
+            Some("daedalus_execution_failed")
+        );
+        assert_eq!(outcome.retryable, Some(false));
+        assert!(outcome.score.metric.is_none());
+        assert!(outcome.score.point.is_none());
+    }
+
+    #[test]
+    fn normalized_terminal_outcome_classifies_daedalus_scorer_failure_as_invalid() {
+        let metadata = EvidenceMetadata {
+            runner_kind: Some("key_recall".to_string()),
+            reliability_failure: Some(ReliabilityFailure {
+                task_id: "task".to_string(),
+                run_id: "run".to_string(),
+                trial: Some(0),
+                class: "input".to_string(),
+                stage: "score".to_string(),
+                code: "daedalus_scorer_failed".to_string(),
+                retryable: false,
+                detail: "key failed".to_string(),
+            }),
+            ..EvidenceMetadata::default()
+        };
+        let outcome = normalized_terminal_outcome(&scored_eval_report(), &metadata);
+        assert_eq!(outcome.status, "invalid");
+        assert_eq!(outcome.outcome, "unknown");
+        assert!(!outcome.quality_eligible);
+        assert_eq!(outcome.failure_class.as_deref(), Some("input"));
+        assert_eq!(
+            outcome.failure_code.as_deref(),
+            Some("daedalus_scorer_failed")
+        );
+        assert_eq!(outcome.retryable, Some(false));
+        assert!(outcome.score.metric.is_none());
+        assert!(outcome.score.point.is_none());
+    }
+
     #[test]
     fn census_bootstrap_interval_is_seed_robust_and_non_inferential() {
         let deltas = [-1.0, 0.0, 1.0];

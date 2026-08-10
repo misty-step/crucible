@@ -10,6 +10,22 @@ use super::model::{
     digest_uri, normalize_digest, ArtifactPath, ArtifactReference, MissingArtifact,
 };
 use super::CAS_TEMP_COUNTER;
+use rusqlite::{params, Connection, TransactionBehavior};
+
+#[derive(Debug)]
+pub(crate) struct CreatedCasObject {
+    digest: String,
+    path: PathBuf,
+}
+
+#[derive(Debug)]
+struct CasCopy {
+    digest: String,
+    size_bytes: u64,
+    path: PathBuf,
+    created: bool,
+}
+
 fn validate_relative_path(path: &Path, field: &str) -> Result<()> {
     if path.is_absolute() {
         bail!("{field} must be relative")
@@ -83,6 +99,16 @@ pub(super) fn copy_cas_object(
     expected_digest: Option<&str>,
     expected_size: Option<u64>,
 ) -> Result<(String, u64)> {
+    let copied = copy_cas_object_with_status(source, root, expected_digest, expected_size)?;
+    Ok((copied.digest, copied.size_bytes))
+}
+
+fn copy_cas_object_with_status(
+    source: &Path,
+    root: &Path,
+    expected_digest: Option<&str>,
+    expected_size: Option<u64>,
+) -> Result<CasCopy> {
     let (actual, size) = hash_file(source)?;
     let expected_digest = expected_digest
         .map(|value| normalize_digest(value, "artifact sha256"))
@@ -110,49 +136,65 @@ pub(super) fn copy_cas_object(
     }
     if object.exists() {
         verify_object(&object, &actual, size)?;
-    } else {
-        let (tmp, mut output) = loop {
-            let nonce = CAS_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let tmp = object.with_file_name(format!(
-                ".{}-{}-{nonce}.tmp",
-                &actual[2..],
-                std::process::id()
-            ));
-            match OpenOptions::new().write(true).create_new(true).open(&tmp) {
-                Ok(output) => break (tmp, output),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!("creating CAS temporary object {}", tmp.display())
-                    })
+        return Ok(CasCopy {
+            digest: actual,
+            size_bytes: size,
+            path: object,
+            created: false,
+        });
+    }
+
+    let (tmp, mut output) = loop {
+        let nonce = CAS_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = object.with_file_name(format!(
+            ".{}-{}-{nonce}.tmp",
+            &actual[2..],
+            std::process::id()
+        ));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(output) => break (tmp, output),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("creating CAS temporary object {}", tmp.display()))
+            }
+        }
+    };
+    let result = (|| -> Result<CasCopy> {
+        let mut input = File::open(source)?;
+        std::io::copy(&mut input, &mut output)?;
+        output.flush()?;
+        output.sync_all()?;
+        drop(output);
+        verify_object(&tmp, &actual, size)?;
+        let created = match fs::hard_link(&tmp, &object) {
+            Ok(()) => {
+                if let Some(parent) = object.parent() {
+                    if let Err(error) = sync_directory(parent) {
+                        let _ = fs::remove_file(&object);
+                        return Err(error);
+                    }
                 }
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                verify_object(&object, &actual, size)?;
+                false
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("installing CAS object {}", object.display()))
             }
         };
-        let result = (|| -> Result<()> {
-            let mut input = File::open(source)?;
-            std::io::copy(&mut input, &mut output)?;
-            output.flush()?;
-            output.sync_all()?;
-            drop(output);
-            verify_object(&tmp, &actual, size)?;
-            match fs::rename(&tmp, &object) {
-                Ok(()) => {
-                    if let Some(parent) = object.parent() {
-                        sync_directory(parent)?;
-                    }
-                    Ok(())
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    verify_object(&object, &actual, size)
-                }
-                Err(error) => Err(error)
-                    .with_context(|| format!("installing CAS object {}", object.display())),
-            }
-        })();
-        let _ = fs::remove_file(&tmp);
-        result?;
-    }
-    Ok((actual, size))
+        Ok(CasCopy {
+            digest: actual,
+            size_bytes: size,
+            path: object,
+            created,
+        })
+    })();
+    let _ = fs::remove_file(&tmp);
+    result
 }
 
 fn reuse_cas_object(
@@ -220,6 +262,7 @@ pub(super) fn ingest_artifacts(
     source_root: &Path,
     cas_root: &Path,
     paths: &[ArtifactPath],
+    created: &mut Vec<CreatedCasObject>,
 ) -> Result<(Vec<ArtifactReference>, Vec<MissingArtifact>)> {
     if paths.is_empty() {
         return Ok((Vec::new(), Vec::new()));
@@ -245,35 +288,42 @@ pub(super) fn ingest_artifacts(
         validate_relative_path(&artifact.path, "artifact path")?;
         let source = source_root_path.join(&artifact.path);
         let source_name = artifact.path.to_string_lossy().into_owned();
-        let (sha256, size_bytes) = match fs::canonicalize(&source) {
+        let copied = match fs::canonicalize(&source) {
             Ok(resolved) => {
                 if let Some(root) = canonical_source_root.as_deref() {
                     if !resolved.starts_with(root) {
                         bail!("artifact {} escapes source root", artifact.path.display())
                     }
                 }
-                copy_cas_object(
+                let copied = copy_cas_object_with_status(
                     &resolved,
                     cas_root,
                     artifact.expected_sha256.as_deref(),
                     None,
-                )?
+                )?;
+                if copied.created {
+                    created.push(CreatedCasObject {
+                        digest: copied.digest.clone(),
+                        path: copied.path.clone(),
+                    });
+                }
+                Some((copied.digest, copied.size_bytes))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if let Some(expected) = artifact.expected_sha256.as_deref() {
-                    reuse_cas_object(cas_root, expected, None).with_context(|| {
+                    Some(reuse_cas_object(cas_root, expected, None).with_context(|| {
                         format!(
                             "reusing CAS artifact {expected} for missing source {}",
                             source.display()
                         )
-                    })?
+                    })?)
                 } else if !artifact.required {
                     missing.push(MissingArtifact {
                         kind: artifact.kind.clone(),
                         path: source_name.clone(),
                         reason: "optional artifact is missing".to_string(),
                     });
-                    continue;
+                    None
                 } else {
                     return Err(error)
                         .with_context(|| format!("resolving artifact {}", source.display()));
@@ -284,12 +334,14 @@ pub(super) fn ingest_artifacts(
                     .with_context(|| format!("resolving artifact {}", source.display()))
             }
         };
-        references.push(artifact_reference(
-            artifact,
-            sha256,
-            size_bytes,
-            source_name,
-        ));
+        if let Some((sha256, size_bytes)) = copied {
+            references.push(artifact_reference(
+                artifact,
+                sha256,
+                size_bytes,
+                source_name,
+            ));
+        }
     }
     Ok((references, missing))
 }
@@ -302,12 +354,11 @@ pub(crate) fn artifacts_root(db_path: &Path) -> PathBuf {
         .join("crucible-artifacts")
 }
 
-/// Stage ordinary report artifacts in the database's CAS before a caller opens
-/// its compatibility transaction. The returned references are safe to attach
-/// only after `copy_cas_object` has verified every byte and size.
+/// Stage report artifacts while the caller's immediate SQLite transaction is open.
 pub(crate) fn stage_artifacts(
     db_path: &Path,
     paths: &[ArtifactPath],
+    created: &mut Vec<CreatedCasObject>,
 ) -> Result<Vec<ArtifactReference>> {
     let cas_root = artifacts_root(db_path);
     fs::create_dir_all(&cas_root)
@@ -317,18 +368,63 @@ pub(crate) fn stage_artifacts(
         .map(|artifact| {
             let source = fs::canonicalize(&artifact.path)
                 .with_context(|| format!("resolving artifact {}", artifact.path.display()))?;
-            let (sha256, size_bytes) = copy_cas_object(
+            let copied = copy_cas_object_with_status(
                 &source,
                 &cas_root,
                 artifact.expected_sha256.as_deref(),
                 None,
             )?;
+            if copied.created {
+                created.push(CreatedCasObject {
+                    digest: copied.digest.clone(),
+                    path: copied.path.clone(),
+                });
+            }
             Ok(artifact_reference(
                 artifact,
-                sha256,
-                size_bytes,
+                copied.digest,
+                copied.size_bytes,
                 artifact.path.display().to_string(),
             ))
         })
         .collect()
+}
+
+/// Remove only objects created by this operation that lack a durable ledger row.
+pub(crate) fn cleanup_created_objects(db_path: &Path, created: &[CreatedCasObject]) -> Result<()> {
+    if created.is_empty() {
+        return Ok(());
+    }
+    let mut conn = Connection::open(db_path)
+        .with_context(|| format!("opening ledger for CAS cleanup {}", db_path.display()))?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .context("setting CAS cleanup sqlite busy_timeout")?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .context("begin CAS cleanup transaction")?;
+    for object in created {
+        let referenced: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM eval_artifacts WHERE sha256 = ?1)",
+            params![object.digest],
+            |row| row.get(0),
+        )?;
+        if referenced {
+            continue;
+        }
+        match fs::remove_file(&object.path) {
+            Ok(()) => {
+                if let Some(parent) = object.path.parent() {
+                    sync_directory(parent)?;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("removing unreferenced CAS object {}", object.path.display())
+                })
+            }
+        }
+    }
+    tx.commit().context("commit CAS cleanup transaction")?;
+    Ok(())
 }

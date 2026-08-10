@@ -161,7 +161,7 @@ pub struct MissingArtifact {
     pub reason: String,
 }
 
-/// A row returned after registration.
+/// A row returned after registration and, for runner exchanges, execution claim.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegisteredAttempt {
     pub attempt_id: String,
@@ -169,6 +169,9 @@ pub struct RegisteredAttempt {
     pub definition_digest: String,
     pub treatment_digest: String,
     pub status: String,
+    /// True only for the transaction that owns provider execution.
+    #[serde(default)]
+    pub execution_claimed: bool,
 }
 
 /// A row returned after terminal finalization.
@@ -396,6 +399,58 @@ pub struct AttemptEvent {
     pub detail: Value,
     pub created_at_unix_ms: i64,
 }
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AttemptRecordEnvelope {
+    pub attempt_id: String,
+    pub idempotency_key: String,
+    pub source: String,
+    pub benchmark_id: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    pub definition_digest: String,
+    pub treatment_digest: String,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub outcome: Option<String>,
+    #[serde(default)]
+    pub quality_eligible: Option<bool>,
+    #[serde(default)]
+    pub failure_class: Option<String>,
+    #[serde(default)]
+    pub failure_code: Option<String>,
+    #[serde(default)]
+    pub retryable: Option<bool>,
+    #[serde(default)]
+    pub observed_model_provider: Option<String>,
+    #[serde(default)]
+    pub observed_model_name: Option<String>,
+    #[serde(default)]
+    pub observed_reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub observed_harness_name: Option<String>,
+    #[serde(default)]
+    pub observed_harness_version: Option<String>,
+    #[serde(default)]
+    pub observed_composition: Option<String>,
+    #[serde(default)]
+    pub judge_calibration_status: Option<String>,
+    #[serde(default)]
+    pub score: ScoreFields,
+    #[serde(default)]
+    pub usage: UsageFields,
+    #[serde(default)]
+    pub decision: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+    #[serde(default)]
+    pub terminal: Option<TerminalOutcome>,
+    #[serde(default)]
+    pub artifacts: Vec<ArtifactReference>,
+}
 #[derive(Debug, Clone, Serialize)]
 pub struct AttemptDetail {
     pub schema_version: &'static str,
@@ -620,7 +675,7 @@ pub(super) fn sensitive_key(key: &str) -> bool {
         || parts.ends_with(&["secret", "key"])
 }
 
-pub(super) fn canonical_json(value: &Value, label: &str) -> Result<(Value, String)> {
+pub(crate) fn canonical_json(value: &Value, label: &str) -> Result<(Value, String)> {
     let value = normalized_value(value.clone(), true);
     let bytes = serde_json::to_vec(&value).with_context(|| format!("serializing {label}"))?;
     Ok((value, format!("sha256:{:x}", Sha256::digest(bytes))))
