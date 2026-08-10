@@ -3548,7 +3548,7 @@ fn runner_exchange_cli_smokes_success_refusal_and_malformed_authority() {
     let executable = workspace.join("runner.sh");
     std::fs::write(
         &executable,
-        "#!/bin/sh\nprintf 'done\\n' > final.txt\nwhile IFS= read -r line || [ -n \"$line\" ]; do printf '%s\\n' \"$line\"; done < result.json\n",
+        "#!/bin/sh\nprintf 'x' >> provider-count.txt\nprintf 'done\\n' > final.txt\nwhile IFS= read -r line || [ -n \"$line\" ]; do printf '%s\\n' \"$line\"; done < result.json\n",
     )
     .expect("write exchange executable");
     #[cfg(unix)]
@@ -3613,8 +3613,17 @@ fn runner_exchange_cli_smokes_success_refusal_and_malformed_authority() {
         .unwrap()
         .iter()
         .any(|item| item["kind"] == "transcript"));
+    let (replay_output, replay) = run_exchange_cli(&root, &db, &request);
+    assert!(!replay_output.status.success());
+    assert_eq!(replay["status"], "refused");
+    assert_eq!(replay["error"]["code"], "already_finalized");
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("provider-count.txt")).unwrap(),
+        "x"
+    );
 
     let mut allowlist = request.clone();
+    allowlist["exchange_id"] = json!("exchange-allowlist-refusal");
     allowlist["authority"]["network"] = json!("allowlist");
     allowlist["authority"]["allowed_hosts"] = json!(["api.example.invalid"]);
     let (refusal_output, refusal) = run_exchange_cli(&root, &db, &allowlist);
@@ -3623,6 +3632,7 @@ fn runner_exchange_cli_smokes_success_refusal_and_malformed_authority() {
     assert_eq!(refusal["error"]["code"], "network_allowlist_refused");
 
     let mut anonymous = request.clone();
+    anonymous["exchange_id"] = json!("exchange-anonymous-refusal");
     anonymous["authority"]["network"] = json!("anonymous");
     anonymous["authority"]["allowed_hosts"] = json!([]);
     let (anonymous_output, anonymous_result) = run_exchange_cli(&root, &db, &anonymous);
@@ -3634,6 +3644,7 @@ fn runner_exchange_cli_smokes_success_refusal_and_malformed_authority() {
     );
 
     let mut malformed = request;
+    malformed["exchange_id"] = json!("exchange-malformed-refusal");
     malformed["authority"]["network"] = json!("deny");
     malformed["authority"]["allowed_hosts"] = json!(["not-allowed-under-deny"]);
     let (malformed_output, malformed_result) = run_exchange_cli(&root, &db, &malformed);
@@ -3644,39 +3655,45 @@ fn runner_exchange_cli_smokes_success_refusal_and_malformed_authority() {
     let conn = Connection::open(&db).expect("reopen runner exchange ledger");
     let mut statement = conn
         .prepare(
-            "SELECT status, error_code, request_json, result_json
-             FROM runner_exchange_records
-             ORDER BY created_at_unix_ms, record_id",
+            "SELECT status, outcome, source, quality_eligible
+             FROM eval_attempts
+             ORDER BY created_at_unix_ms, attempt_id",
         )
-        .expect("prepare runner exchange receipt query");
-    let receipts = statement
+        .expect("prepare normalized attempt query");
+    let attempts = statement
         .query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
+                row.get::<_, i64>(3)?,
             ))
         })
-        .expect("query runner exchange receipts")
+        .expect("query normalized attempts")
         .collect::<rusqlite::Result<Vec<_>>>()
-        .expect("read runner exchange receipts");
-    assert_eq!(receipts.len(), 4);
-    assert_eq!(receipts[0].0, "success");
-    assert_eq!(receipts[0].1, None);
-    assert_eq!(receipts[1].0, "refused");
-    assert_eq!(receipts[1].1.as_deref(), Some("network_allowlist_refused"));
-    assert_eq!(receipts[2].0, "refused");
-    assert_eq!(receipts[2].1.as_deref(), Some("anonymous_network_refused"));
-    assert_eq!(receipts[3].0, "refused");
-    assert_eq!(receipts[3].1.as_deref(), Some("invalid_request"));
-    for (_, _, request_json, result_json) in receipts {
-        let stored_request: serde_json::Value =
-            serde_json::from_str(&request_json).expect("stored request JSON");
-        let stored_result: serde_json::Value =
-            serde_json::from_str(&result_json).expect("stored result JSON");
-        assert_eq!(stored_request["exchange_id"], stored_result["exchange_id"]);
+        .expect("read normalized attempts");
+    assert_eq!(attempts.len(), 4);
+    assert_eq!(
+        attempts[0],
+        (
+            "completed".into(),
+            "unknown".into(),
+            "runner_exchange".into(),
+            0
+        )
+    );
+    for attempt in &attempts[1..] {
+        assert_eq!(attempt.0, "invalid");
+        assert_eq!(attempt.1, "unknown");
+        assert_eq!(attempt.2, "runner_exchange");
+        assert_eq!(attempt.3, 0);
     }
+    let legacy_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM runner_exchange_records", [], |row| {
+            row.get(0)
+        })
+        .expect("count legacy exchange records");
+    assert_eq!(legacy_count, 0);
 }
 
 #[test]
@@ -3709,22 +3726,28 @@ fn runner_exchange_cli_emits_structured_result_for_malformed_stdin() {
     assert_eq!(result["status"], "refused");
     assert_eq!(result["error"]["code"], "malformed_request");
     let conn = Connection::open(&db).expect("reopen malformed exchange ledger");
-    let stored: (String, String, String) = conn
+    let stored: (String, String, String, i64) = conn
         .query_row(
-            "SELECT invocation_id, status, error_code
-             FROM runner_exchange_records",
+            "SELECT source, status, outcome, quality_eligible FROM eval_attempts",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
-        .expect("malformed exchange receipt");
+        .expect("malformed normalized attempt");
     assert_eq!(
         stored,
         (
+            "runner_exchange".into(),
+            "invalid".into(),
             "unknown".into(),
-            "refused".into(),
-            "malformed_request".into()
+            0
         )
     );
+    let legacy_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM runner_exchange_records", [], |row| {
+            row.get(0)
+        })
+        .expect("count legacy exchange records");
+    assert_eq!(legacy_count, 0);
 }
 
 #[test]

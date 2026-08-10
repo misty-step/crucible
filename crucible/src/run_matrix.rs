@@ -81,7 +81,7 @@ pub(crate) fn run(
             &env.transformed,
             spec_path,
             Some(&env.out_dir),
-            &RunOptions::default(),
+            &RunOptions::default().with_ledger_db_path(db),
         )
         .with_context(|| format!("running eval in environment {:?}", env.env_id))?;
         let stored = run_store::persist_report(db, &report)?;

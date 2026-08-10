@@ -1,67 +1,115 @@
 use super::*;
-/// Execute one stdin request, pass the exact request/result pair to `persist`,
-/// then print exactly one result envelope.
-pub fn execute_stdio_with<F>(
+use std::sync::atomic::{AtomicU64, Ordering};
+static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Execute one stdin request with durable registration before provider work.
+///
+/// `begin` commits the normalized registration. `finish` commits every result
+/// after execution, including validation and driver failures.
+pub fn execute_stdio_with<B, F>(
     root: &Path,
     executable_override: Option<&Path>,
-    persist: F,
+    mut begin: B,
+    mut finish: F,
 ) -> Result<()>
 where
+    B: FnMut(&RunnerExchangeRequest) -> Result<crate::run_store::ledger::RegisteredAttempt>,
     F: FnMut(&RunnerExchangeRequest, &RunnerExchangeResult) -> Result<()>,
 {
     let request_wire = match read_stdin_bounded(MAX_REQUEST_BYTES) {
         Ok(bytes) => bytes,
         Err(error) => {
-            let request = fallback_request();
+            let request = fallback_request(None);
             let result = fallback_failure(
                 &request,
                 "malformed_request",
                 format!("reading request from stdin failed: {error}"),
                 json!({}),
             );
-            return persist_and_emit(&request, result, persist);
+            let registered = begin(&request)?;
+            return emit_after_registration(&request, registered, result, &mut finish);
         }
     };
     let request: RunnerExchangeRequest = match serde_json::from_slice(&request_wire) {
         Ok(request) => request,
         Err(error) => {
-            let request = fallback_request();
+            let request = fallback_request(Some(&request_wire));
             let result = fallback_failure(
                 &request,
                 "malformed_request",
                 "stdin is not a runner exchange request JSON object".to_string(),
                 json!({"parse_error": error.to_string()}),
             );
-            return persist_and_emit(&request, result, persist);
+            let registered = begin(&request)?;
+            return emit_after_registration(&request, registered, result, &mut finish);
         }
     };
-    if let Err(errors) = request.validate() {
+    let registered = begin(&request)?;
+    if is_terminal_status(&registered.status) {
         let result = refusal_result(
+            &request,
+            "already_finalized",
+            "runner exchange attempt is already finalized".to_string(),
+            json!({"status": registered.status}),
+            None,
+        );
+        return emit_result(result);
+    }
+
+    let result = match request.validate() {
+        Ok(()) => match execute_request(root, executable_override, &request) {
+            Ok(result) => result,
+            Err(error) => {
+                refusal_result(&request, "driver_error", error.to_string(), json!({}), None)
+            }
+        },
+        Err(errors) => refusal_result(
             &request,
             "invalid_request",
             "request does not conform to the exchange contract",
             json!({"validation": errors}),
             None,
-        );
-        return persist_and_emit(&request, result, persist);
-    }
-
-    let result = match execute_request(root, executable_override, &request) {
-        Ok(result) => result,
-        Err(error) => refusal_result(&request, "driver_error", error.to_string(), json!({}), None),
+        ),
     };
-    persist_and_emit(&request, result, persist)
+    finish_and_emit(&request, result, &mut finish)
 }
 
-fn persist_and_emit<F>(
+fn emit_after_registration<F>(
     request: &RunnerExchangeRequest,
+    registered: crate::run_store::ledger::RegisteredAttempt,
     result: RunnerExchangeResult,
-    mut persist: F,
+    finish: &mut F,
 ) -> Result<()>
 where
     F: FnMut(&RunnerExchangeRequest, &RunnerExchangeResult) -> Result<()>,
 {
-    if let Err(error) = persist(request, &result) {
+    if is_terminal_status(&registered.status) {
+        return emit_result(refusal_result(
+            request,
+            "already_finalized",
+            "runner exchange attempt is already finalized".to_string(),
+            json!({"status": registered.status}),
+            None,
+        ));
+    }
+    finish_and_emit(request, result, finish)
+}
+
+fn is_terminal_status(status: &str) -> bool {
+    matches!(
+        status,
+        "completed" | "failed" | "invalid" | "cancelled" | "lost"
+    )
+}
+
+fn finish_and_emit<F>(
+    request: &RunnerExchangeRequest,
+    result: RunnerExchangeResult,
+    finish: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&RunnerExchangeRequest, &RunnerExchangeResult) -> Result<()>,
+{
+    if let Err(error) = finish(request, &result) {
         let failure = refusal_result(
             request,
             "ledger_persistence_failed",
@@ -69,13 +117,193 @@ where
             json!({}),
             None,
         );
-        persist(request, &failure)
+        finish(request, &failure)
             .context("persisting runner exchange failure receipt")
             .with_context(|| format!("original ledger persistence failed: {error:#}"))?;
         return emit_result(failure)
             .with_context(|| format!("original ledger persistence failed: {error:#}"));
     }
     emit_result(result)
+}
+
+/// Normalize a Runner Exchange request for the durable attempt ledger.
+pub(crate) fn ledger_registration(
+    request: &RunnerExchangeRequest,
+) -> Result<crate::run_store::ledger::AttemptRegistration> {
+    use crate::run_store::ledger::{
+        AttemptIdentity, AttemptRegistration, NormalizedDefinition, RequestedTreatment,
+    };
+
+    let identity_digest = canonical_json_sha256(
+        &json!([request.provenance.invocation_id, request.exchange_id]),
+        "Runner Exchange attempt identity",
+    )?;
+    let identity_hex = identity_digest
+        .strip_prefix("sha256:")
+        .unwrap_or(&identity_digest);
+    let requested = json!({
+        "adapter": request.adapter,
+        "candidate": request.candidate,
+        "authority": request.authority,
+        "limits": request.limits,
+        "adapter_payload": request.adapter_payload,
+        "extra": request.extra,
+    });
+    let composition = request
+        .adapter_payload
+        .as_object()
+        .and_then(|payload| {
+            payload
+                .get("composition_requested")
+                .or_else(|| payload.get("composition"))
+        })
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let eval_id = if request.task_id.is_empty() {
+        format!("runner_exchange:{identity_hex}")
+    } else {
+        request.task_id.clone()
+    };
+    Ok(AttemptRegistration {
+        identity: AttemptIdentity {
+            attempt_id: format!("runner_exchange:{identity_hex}"),
+            idempotency_key: format!(
+                "runner_exchange:{}:{}",
+                request.provenance.invocation_id, request.exchange_id
+            ),
+            source: "runner_exchange".to_string(),
+            benchmark_id: eval_id.clone(),
+            task_id: Some(request.task_id.clone()),
+        },
+        definition: NormalizedDefinition {
+            eval_id,
+            schema_version: Some(request.schema_version.clone()),
+            definition: json!({
+                "schema_version": request.schema_version,
+                "task_id": request.task_id,
+                "input": request.input,
+                "capabilities": request.capabilities,
+                "trust": request.trust,
+                "source": {
+                    "repo": request.provenance.repo,
+                    "git_sha": request.provenance.git_sha,
+                },
+            }),
+            source_repo: Some(request.provenance.repo.clone()),
+            source_revision: Some(request.provenance.git_sha.clone()),
+        },
+        treatment: RequestedTreatment {
+            model_provider: request
+                .candidate
+                .model
+                .as_ref()
+                .map(|model| model.provider.clone()),
+            model_name: request
+                .candidate
+                .model
+                .as_ref()
+                .map(|model| model.name.clone()),
+            reasoning_effort: request.candidate.reasoning_effort.clone(),
+            harness_name: Some(request.candidate.harness.clone()),
+            harness_version: Some(request.candidate.harness_version.clone()),
+            composition,
+            requested,
+        },
+    })
+}
+
+/// Normalize a Runner Exchange result for terminal ledger finalization.
+pub(crate) fn ledger_outcome(
+    result: &RunnerExchangeResult,
+) -> Result<crate::run_store::ledger::TerminalOutcome> {
+    use crate::run_store::ledger::{ArtifactPath, ScoreFields, TerminalOutcome, UsageFields};
+
+    let success = result.status == ExchangeStatus::Success;
+    let (status, outcome, quality_eligible) = if success {
+        ("completed", "unknown", false)
+    } else {
+        ("invalid", "unknown", false)
+    };
+    let (failure_class, failure_code, retryable) =
+        result.error.as_ref().map_or((None, None, None), |error| {
+            (
+                Some(
+                    match result.status {
+                        ExchangeStatus::Refused => "refused",
+                        ExchangeStatus::Timeout => "timeout",
+                        ExchangeStatus::MalformedOutput => "malformed_output",
+                        ExchangeStatus::ExecutionError => "execution_error",
+                        ExchangeStatus::Success => "error",
+                    }
+                    .to_string(),
+                ),
+                Some(error.code.clone()),
+                Some(error.retryable),
+            )
+        });
+    let (observed_model_provider, observed_model_name) = result
+        .provenance
+        .response_model
+        .as_deref()
+        .map(|model| {
+            model
+                .split_once('/')
+                .map_or((None, Some(model.to_string())), |(provider, name)| {
+                    (Some(provider.to_string()), Some(name.to_string()))
+                })
+        })
+        .unwrap_or((None, None));
+    let observed_composition = result
+        .extra
+        .get("composition")
+        .or_else(|| result.extra.get("composition_resolved"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Ok(TerminalOutcome {
+        status: status.to_string(),
+        outcome: outcome.to_string(),
+        quality_eligible,
+        failure_class,
+        failure_code,
+        retryable,
+        observed_model_provider,
+        observed_model_name,
+        observed_reasoning_effort: result
+            .candidate
+            .reasoning_effort
+            .clone()
+            .filter(|value| !value.is_empty()),
+        observed_harness_name: Some(result.candidate.harness.clone()),
+        observed_harness_version: Some(result.candidate.harness_version.clone()),
+        observed_composition,
+        judge_calibration_status: None,
+        score: ScoreFields::default(),
+        usage: result
+            .usage
+            .as_ref()
+            .map_or_else(UsageFields::default, |usage| UsageFields {
+                input_tokens: usage.input_tokens,
+                cache_tokens: usage.cache_tokens,
+                output_tokens: usage.output_tokens,
+                cost_usd: usage.cost_usd,
+                latency_ms: Some(usage.latency_ms),
+            }),
+        decision: None,
+        started_at: Some(result.provenance.started_at.clone()),
+        finished_at: Some(result.provenance.finished_at.clone()),
+        artifacts: result
+            .evidence
+            .iter()
+            .map(|evidence| ArtifactPath {
+                kind: evidence.kind.clone(),
+                path: PathBuf::from(&evidence.path),
+                expected_sha256: Some(evidence.sha256.clone()),
+                media_type: Some(evidence.media_type.clone()),
+                required: true,
+            })
+            .collect(),
+        missing_artifacts: Vec::new(),
+    })
 }
 
 fn emit_result(result: RunnerExchangeResult) -> Result<()> {
@@ -89,11 +317,19 @@ fn emit_result(result: RunnerExchangeResult) -> Result<()> {
     }
 }
 
-fn fallback_request() -> RunnerExchangeRequest {
+fn fallback_request(seed: Option<&[u8]>) -> RunnerExchangeRequest {
+    let counter = FALLBACK_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = Sha256::new();
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(counter.to_le_bytes());
+    if let Some(seed) = seed {
+        hasher.update(seed);
+    }
     let zero_digest = format!("sha256:{}", "0".repeat(64));
+    let exchange_id = format!("malformed:{:x}", hasher.finalize());
     RunnerExchangeRequest {
         schema_version: crucible_core::RUNNER_EXCHANGE_REQUEST_SCHEMA.to_string(),
-        exchange_id: "unknown".to_string(),
+        exchange_id,
         task_id: "unknown".to_string(),
         adapter: crucible_core::AdapterIdentity {
             name: "unknown".to_string(),

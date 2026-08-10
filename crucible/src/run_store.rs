@@ -31,7 +31,12 @@ use crate::runner_exchange::{
     canonical_agent_allowed_hosts_digest, canonical_agent_kwargs_digest, canonical_json_sha256,
     CanonicalTaskReceipt,
 };
+use ledger::{
+    ArtifactPath, AttemptIdentity, AttemptRegistration, NormalizedDefinition, RequestedTreatment,
+    ScoreFields, TerminalOutcome, UsageFields,
+};
 mod census;
+pub(crate) mod ledger;
 #[cfg(test)]
 use census::CENSUS_COMPARISON_SCHEMA;
 #[cfg(test)]
@@ -83,16 +88,6 @@ pub struct PersistedReport {
     pub run_records: usize,
     pub prompt_task_results: usize,
     pub harbor_task_results: usize,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct PersistedRunnerExchange {
-    pub schema_version: &'static str,
-    pub db: String,
-    pub record_id: i64,
-    pub invocation_id: String,
-    pub exchange_id: String,
-    pub status: &'static str,
 }
 
 /// Filter for [`list_runs`]. `None` fields are unconstrained.
@@ -718,6 +713,24 @@ pub fn persist_report(db_path: &Path, report: &RunReport) -> Result<PersistedRep
         .join("run-report.json")
         .display()
         .to_string();
+    let staged_artifacts = report
+        .evals
+        .iter()
+        .map(|eval| {
+            let paths = eval
+                .artifacts
+                .iter()
+                .map(|path| ArtifactPath {
+                    kind: artifact_kind(path).to_string(),
+                    path: PathBuf::from(path),
+                    expected_sha256: None,
+                    media_type: None,
+                    required: true,
+                })
+                .collect::<Vec<_>>();
+            ledger::stage_artifacts(db_path, &paths)
+        })
+        .collect::<Result<Vec<_>>>()?;
     let report_json = serde_json::to_string(report).context("serializing run report")?;
 
     let tx = conn
@@ -773,7 +786,24 @@ pub fn persist_report(db_path: &Path, report: &RunReport) -> Result<PersistedRep
         // spec file's containing directory (never the process CWD) so a
         // CLI/MCP invocation from anywhere still records the right repo.
         let (git_sha, repo) = git_provenance(metadata.spec_path.as_deref());
-
+        let registration = AttemptRegistration {
+            identity: AttemptIdentity {
+                attempt_id: format!("ordinary:{run_id}"),
+                idempotency_key: format!("ordinary:{run_id}"),
+                source: "crucible.persist_report".to_string(),
+                benchmark_id: eval.id.clone(),
+                task_id: None,
+            },
+            definition: normalized_definition(
+                eval,
+                report.schema_version,
+                &metadata,
+                repo.as_deref(),
+                git_sha.as_deref(),
+            ),
+            treatment: normalized_treatment(&metadata, &runner_kind, &config_id),
+        };
+        let terminal_outcome = normalized_terminal_outcome(eval, &metadata);
         tx.execute(
             "INSERT INTO run_records (
                 run_id, invocation_id, ordinal, benchmark_id, title, runner_kind,
@@ -918,6 +948,14 @@ pub fn persist_report(db_path: &Path, report: &RunReport) -> Result<PersistedRep
             .context("inserting harbor task result")?;
             harbor_task_results += 1;
         }
+        ledger::import_terminal_attempt(
+            &tx,
+            &registration,
+            &terminal_outcome,
+            &staged_artifacts[index],
+            now_ms,
+        )
+        .with_context(|| format!("importing normalized report attempt for {}", eval.id))?;
     }
 
     tx.commit().context("committing run-store transaction")?;
@@ -930,86 +968,6 @@ pub fn persist_report(db_path: &Path, report: &RunReport) -> Result<PersistedRep
         run_records: report.evals.len(),
         prompt_task_results,
         harbor_task_results,
-    })
-}
-
-/// Persist one exact runner-exchange request/result receipt in the shared run
-/// ledger. Invalid or refused requests are still receipts; only an identity
-/// mismatch between the pair is rejected.
-pub fn persist_runner_exchange(
-    db_path: &Path,
-    request: &RunnerExchangeRequest,
-    result: &RunnerExchangeResult,
-) -> Result<PersistedRunnerExchange> {
-    if result.exchange_id != request.exchange_id
-        || result.adapter != request.adapter
-        || result.candidate != request.candidate
-    {
-        anyhow::bail!("runner exchange request/result identity mismatch");
-    }
-    validate_db_write_path(db_path)?;
-    let mut conn = open_initialized(db_path)?;
-    let now_ms = now_unix_ms()?;
-    let request_json =
-        serde_json::to_string(request).context("serializing runner exchange request")?;
-    let result_json =
-        serde_json::to_string(result).context("serializing runner exchange result")?;
-    let payload = request.adapter_payload.as_object();
-    let composition_requested = payload
-        .and_then(|payload| {
-            payload
-                .get("composition_requested")
-                .or_else(|| payload.get("composition"))
-        })
-        .and_then(Value::as_str);
-    let effort_requested = request.candidate.reasoning_effort.as_deref();
-    let agent_kwargs_digest = match payload.and_then(|payload| payload.get("agent_kwargs")) {
-        Some(value) => Some(canonical_agent_kwargs_digest(Some(value))?),
-        None => payload
-            .and_then(|payload| payload.get("agent_kwargs_digest"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
-    };
-    let agent_allowed_hosts_digest =
-        match payload.and_then(|payload| payload.get("agent_allowed_hosts")) {
-            Some(value) => Some(canonical_agent_allowed_hosts_digest(Some(value))?),
-            None => payload
-                .and_then(|payload| payload.get("agent_allowed_hosts_digest"))
-                .and_then(Value::as_str)
-                .map(str::to_string),
-        };
-    let tx = conn
-        .transaction()
-        .context("opening runner exchange transaction")?;
-    let record_id = insert_runner_exchange_record(
-        &tx,
-        request,
-        result,
-        &request_json,
-        &result_json,
-        now_ms,
-        RunnerExchangeInsertMeta {
-            composition_requested,
-            effort_requested,
-            agent_kwargs_digest: agent_kwargs_digest.as_deref(),
-            agent_allowed_hosts_digest: agent_allowed_hosts_digest.as_deref(),
-            agent_kwargs_base_digest: None,
-            cell_id: None,
-            cell_run_id: None,
-            task_set_digest: None,
-            task_set_size: None,
-            comparison_task_digest: None,
-            retry_policy_digest: None,
-        },
-    )?;
-    tx.commit().context("committing runner exchange receipt")?;
-    Ok(PersistedRunnerExchange {
-        schema_version: RUN_STORE_SCHEMA,
-        db: db_path.display().to_string(),
-        record_id,
-        invocation_id: request.provenance.invocation_id.clone(),
-        exchange_id: request.exchange_id.clone(),
-        status: exchange_status_label(result.status),
     })
 }
 
@@ -1537,25 +1495,53 @@ pub(crate) fn persist_harbor_trial(
         .transaction()
         .context("opening census ingest transaction")?;
     tx.execute_batch("PRAGMA defer_foreign_keys = ON")?;
-    for (sql, value, label) in [
-        (
-            "SELECT 1 FROM harness_census_receipts WHERE crucible_run_id = ?1",
-            &receipt.crucible_run_id,
-            "census_run_id",
-        ),
-        (
-            "SELECT 1 FROM harness_census_receipts WHERE trial_id = ?1",
-            &receipt.trial_id,
-            "census_trial_id",
-        ),
-    ] {
-        if tx
-            .query_row(sql, params![value], |_| Ok(()))
-            .optional()?
-            .is_some()
+    let mut identity_rows = Vec::new();
+    let mut identity_statement = tx.prepare(
+        "SELECT receipt_json, exchange_record_id, request_ref, result_ref
+         FROM harness_census_receipts
+         WHERE crucible_run_id = ?1 OR trial_id = ?2
+         ORDER BY created_at_unix_ms",
+    )?;
+    let rows = identity_statement.query_map(
+        params![&receipt.crucible_run_id, &receipt.trial_id],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        },
+    )?;
+    for row in rows {
+        identity_rows.push(row?);
+    }
+    drop(identity_statement);
+    if let Some((existing_json, exchange_record_id, existing_request_ref, existing_result_ref)) =
+        identity_rows.into_iter().next()
+    {
+        let existing_receipt: CanonicalTaskReceipt =
+            serde_json::from_str(&existing_json).context("parsing existing census receipt")?;
+        let existing_value = serde_json::to_value(&existing_receipt)?;
+        let receipt_value = serde_json::to_value(receipt)?;
+        if existing_value == receipt_value
+            && existing_request_ref == request_ref
+            && existing_result_ref == result_ref
         {
-            bail!("duplicate {label} {:?}", value);
+            tx.rollback().context("closing exact census replay")?;
+            return Ok(persisted_harbor_trial(
+                db_path,
+                receipt,
+                exchange_record_id,
+                request_ref,
+                result_ref,
+            ));
         }
+        bail!(
+            "census run/trial identity {:?}/{:?} conflicts with immutable content",
+            receipt.crucible_run_id,
+            receipt.trial_id
+        );
     }
 
     let mut existing = Vec::new();
@@ -2085,7 +2071,7 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 /// a git checkout, or `git` isn't available/fails — provenance is metadata
 /// attached to a run that already persisted successfully, never a
 /// precondition for persisting it.
-fn git_provenance(spec_path: Option<&str>) -> (Option<String>, Option<String>) {
+pub(crate) fn git_provenance(spec_path: Option<&str>) -> (Option<String>, Option<String>) {
     let dir = match spec_path.and_then(|path| Path::new(path).parent()) {
         Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
         Some(_) => PathBuf::from("."),
@@ -3689,6 +3675,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
     )?;
     ensure_nullable_response_model(conn)?;
     census::ensure_census_receipts_without_run_fk(conn)?;
+    ledger::init_schema(conn)?;
     Ok(())
 }
 
@@ -4054,6 +4041,230 @@ fn materialize_run_record(input: &MaterializeInput<'_>) -> Result<(RunRecord, Ev
         evaluation_card: evaluation_card.clone(),
     };
     Ok((run_record, evaluation_card))
+}
+
+fn normalized_definition(
+    eval: &EvalReport,
+    report_schema_version: &str,
+    metadata: &EvidenceMetadata,
+    source_repo: Option<&str>,
+    source_revision: Option<&str>,
+) -> NormalizedDefinition {
+    let mut spec = metadata
+        .spec_path
+        .as_deref()
+        .and_then(|path| read_json_artifact(Path::new(path)).ok());
+    if let Some(corpus) = spec
+        .as_mut()
+        .and_then(|value| value.pointer_mut("/runner/corpus"))
+        .and_then(Value::as_object_mut)
+    {
+        corpus.remove("config");
+    }
+    let schema_version = spec
+        .as_ref()
+        .and_then(|value| value.get("schema_version"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| Some(report_schema_version.to_string()));
+    NormalizedDefinition {
+        eval_id: eval.id.clone(),
+        schema_version,
+        definition: serde_json::json!({
+            "eval_id": eval.id,
+            "title": eval.title,
+            "report_schema_version": report_schema_version,
+            "spec": spec,
+        }),
+        source_repo: source_repo.map(str::to_string),
+        source_revision: source_revision.map(str::to_string),
+    }
+}
+
+fn normalized_treatment(
+    metadata: &EvidenceMetadata,
+    runner_kind: &str,
+    config_id: &str,
+) -> RequestedTreatment {
+    let model_name = metadata.model.clone().or_else(|| {
+        metadata
+            .prompt_tasks
+            .first()
+            .and_then(|task| task.requested_model.clone())
+    });
+    let requested = serde_json::json!({
+        "runner_kind": runner_kind,
+        "runner": runner_kind,
+        "config_id": config_id,
+        "config": config_id,
+        "provider": metadata.provider,
+        "model": model_name,
+        "model_provider": metadata.provider,
+        "model_name": model_name,
+        "harness": metadata.harness,
+        "harness_name": metadata.harness,
+        "harness_version": metadata.harbor_version,
+        "reasoning_effort": metadata.harbor_reasoning_effort,
+        "composition": metadata.harbor_composition,
+        "temperature": metadata.temperature,
+        "max_output_units": metadata.max_output_units,
+        "tool_allowlist": metadata
+            .tool_allowlist
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok()),
+        "resource_envelope": metadata
+            .resource_envelope
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok()),
+    });
+    RequestedTreatment {
+        model_provider: metadata.provider.clone(),
+        model_name,
+        reasoning_effort: metadata.harbor_reasoning_effort.clone(),
+        harness_name: metadata.harness.clone(),
+        harness_version: metadata.harbor_version.clone(),
+        composition: metadata.harbor_composition.clone(),
+        requested,
+    }
+}
+
+fn normalized_reliability_failure(metadata: &EvidenceMetadata) -> Option<(String, String, bool)> {
+    metadata
+        .harbor_tasks
+        .iter()
+        .find(|task| !task.quality_eligible)
+        .map(|task| {
+            let value = task
+                .reliability_failure_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+            (
+                value
+                    .as_ref()
+                    .and_then(|value| value.get("class"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("reliability")
+                    .to_string(),
+                value
+                    .as_ref()
+                    .and_then(|value| value.get("code"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("reliability_failure")
+                    .to_string(),
+                value
+                    .as_ref()
+                    .and_then(|value| value.get("retryable"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            )
+        })
+}
+
+fn sum_optional_u64(values: impl Iterator<Item = Option<u64>>) -> Option<u64> {
+    let mut total = None;
+    for value in values.flatten() {
+        total = Some(total.unwrap_or(0u64).saturating_add(value));
+    }
+    total
+}
+
+fn sum_optional_f64(values: impl Iterator<Item = Option<f64>>) -> Option<f64> {
+    let mut total = None;
+    for value in values.flatten() {
+        total = Some(total.unwrap_or(0.0) + value);
+    }
+    total
+}
+
+fn normalized_terminal_outcome(eval: &EvalReport, metadata: &EvidenceMetadata) -> TerminalOutcome {
+    let reliability = normalized_reliability_failure(metadata);
+    let has_reliability = reliability.is_some();
+    let quality_eligible = eval.score.n > 0 && eval.score.point.is_some() && !has_reliability;
+    let (failure_class, failure_code, retryable) = reliability
+        .map(|(class, code, retryable)| (Some(class), Some(code), Some(retryable)))
+        .unwrap_or((None, None, None));
+    let outcome = if !quality_eligible {
+        "unknown"
+    } else if eval.score.successes == eval.score.n {
+        "pass"
+    } else {
+        "fail"
+    };
+    let observed_model_name = match metadata.runner_kind.as_deref() {
+        Some("prompt_benchmark") | Some("agentic_judge") => provenance_model_version(metadata),
+        _ => metadata.model.clone(),
+    };
+    let judge_calibration_status =
+        (metadata.runner_kind.as_deref() == Some("agentic_judge")).then(|| {
+            match metadata.judge_licence.as_ref() {
+                Some(licence) if licence.unlocked => "unlocked",
+                Some(_) => "locked",
+                None => "missing",
+            }
+            .to_string()
+        });
+    let decision = metadata
+        .spec_path
+        .as_deref()
+        .and_then(|path| read_json_artifact(Path::new(path)).ok())
+        .and_then(|spec| {
+            spec.get("decision")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+    let input_tokens = sum_optional_u64(metadata.prompt_tasks.iter().map(|task| task.input_units));
+    let output_tokens =
+        sum_optional_u64(metadata.prompt_tasks.iter().map(|task| task.output_units));
+    let cost_usd = sum_optional_f64(metadata.prompt_tasks.iter().map(|task| task.cost_usd));
+    let latency_ms = sum_optional_u64(
+        metadata
+            .prompt_tasks
+            .iter()
+            .map(|task| task.latency_ms)
+            .chain(metadata.harbor_tasks.iter().map(|task| task.latency_ms)),
+    );
+    TerminalOutcome {
+        status: if has_reliability {
+            "invalid".to_string()
+        } else {
+            "completed".to_string()
+        },
+        outcome: outcome.to_string(),
+        quality_eligible,
+        failure_class,
+        failure_code,
+        retryable,
+        observed_model_provider: metadata.provider.clone(),
+        observed_model_name,
+        observed_reasoning_effort: metadata.harbor_reasoning_effort.clone(),
+        observed_harness_name: metadata.harness.clone(),
+        observed_harness_version: metadata.harbor_version.clone(),
+        observed_composition: metadata.harbor_composition.clone(),
+        judge_calibration_status,
+        score: if has_reliability {
+            ScoreFields::default()
+        } else {
+            ScoreFields {
+                metric: Some(eval.score.metric.to_string()),
+                successes: Some(eval.score.successes),
+                sample_size: Some(eval.score.n),
+                point: eval.score.point,
+                lower: Some(eval.score.lower),
+                upper: Some(eval.score.upper),
+                confidence: Some(eval.score.confidence),
+                interval_method: Some(eval.score.method.to_string()),
+            }
+        },
+        usage: UsageFields {
+            input_tokens,
+            output_tokens,
+            cost_usd,
+            latency_ms,
+            ..UsageFields::default()
+        },
+        decision,
+        ..TerminalOutcome::default()
+    }
 }
 
 fn extract_metadata(eval: &EvalReport) -> Result<EvidenceMetadata> {
@@ -6155,7 +6366,7 @@ mod tests {
         std::fs::create_dir_all(&out).expect("create output dir");
         std::fs::write(
             root.join("prompt-smoke-v0.json"),
-            r#"{"schema_version":"crucible.eval_spec.v1","task":"prompt-smoke"}"#,
+            r#"{"schema_version":"crucible.eval_spec.v1","task":"prompt-smoke","runner":{"kind":"prompt_benchmark","corpus":{"source":"prompt_tasks","config":{"model":"treated"},"tasks":[]}}}"#,
         )
         .expect("write spec artifact");
         let mut prompt_evidence = serde_json::json!({
@@ -6847,6 +7058,19 @@ mod tests {
             list.runs[0].trusted,
             "a run whose calibration unlocked must persist as trusted"
         );
+        let normalized = ledger::list_attempts(
+            &db,
+            &ledger::AttemptListFilter {
+                judge_calibration_status: Some("unlocked".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("query normalized calibration status");
+        assert_eq!(normalized.attempts.len(), 1);
+        assert_eq!(
+            normalized.attempts[0].judge_calibration_status.as_deref(),
+            Some("unlocked")
+        );
     }
 
     #[test]
@@ -6873,6 +7097,15 @@ mod tests {
             "a judge run that never declared calibration tasks has no measured licence \
              and must persist as untrusted, not silently trusted"
         );
+        let normalized = ledger::list_attempts(
+            &db,
+            &ledger::AttemptListFilter {
+                judge_calibration_status: Some("missing".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("query missing calibration status");
+        assert_eq!(normalized.attempts.len(), 1);
     }
 
     #[test]
@@ -7752,6 +7985,89 @@ mod tests {
     }
 
     #[test]
+    fn persists_a_normalized_success_with_score_identity_and_cas_artifacts() {
+        let root = temp_dir("normalized-success");
+        let db = root.join("runs.sqlite");
+        let report = prompt_report(&root, "test/model-a", true);
+        persist_report(&db, &report).expect("persist successful report");
+
+        let attempts = ledger::list_attempts(&db, &ledger::AttemptListFilter::default())
+            .expect("list normalized attempts");
+        assert_eq!(attempts.attempts.len(), 1);
+        let attempt = &attempts.attempts[0];
+        assert_eq!(attempt.status, "completed");
+        assert_eq!(attempt.outcome, "pass");
+        assert!(attempt.quality_eligible);
+        assert_eq!(attempt.score, Some(1.0));
+        assert_eq!(attempt.cost_usd, Some(0.0));
+        let detail =
+            ledger::show_attempt(&db, &attempt.attempt_id).expect("show normalized attempt");
+        assert_eq!(detail.attempt.eval_id, "prompt-smoke-v0");
+        assert_eq!(detail.attempt.model.as_deref(), Some("test/model-a"));
+        assert_eq!(detail.record["terminal"]["score"]["successes"], 1);
+        assert_eq!(detail.record["terminal"]["usage"]["input_tokens"], 7);
+        assert_eq!(detail.record["terminal"]["usage"]["output_tokens"], 3);
+        assert_eq!(detail.record["terminal"]["usage"]["latency_ms"], 42);
+        assert!(
+            detail.definition["spec"]["runner"]["corpus"]
+                .get("config")
+                .is_none(),
+            "definition identity must exclude treatment config"
+        );
+        assert_eq!(detail.artifacts.len(), 2);
+        assert!(detail
+            .artifacts
+            .iter()
+            .all(|artifact| artifact.cas_uri.starts_with("cas://sha256/")));
+        assert!(detail.requested_treatment["config_id"].as_str().is_some());
+    }
+
+    #[test]
+    fn persists_a_failed_normalized_report_as_completed_fail() {
+        let root = temp_dir("normalized-failure");
+        let db = root.join("runs.sqlite");
+        persist_report(&db, &prompt_report(&root, "test/model-a", false))
+            .expect("persist failed report");
+
+        let attempts = ledger::list_attempts(&db, &ledger::AttemptListFilter::default())
+            .expect("list normalized attempts");
+        assert_eq!(attempts.attempts.len(), 1);
+        assert_eq!(attempts.attempts[0].status, "completed");
+        assert_eq!(attempts.attempts[0].outcome, "fail");
+        assert!(attempts.attempts[0].quality_eligible);
+    }
+
+    #[test]
+    fn compatibility_failure_rolls_back_the_normalized_attempt() {
+        let root = temp_dir("normalized-rollback");
+        let db = root.join("runs.sqlite");
+        let connection = open_initialized(&db).expect("open rollback database");
+        connection
+            .execute_batch(
+                "CREATE TRIGGER reject_normalized_report_run
+                 BEFORE INSERT ON run_records
+                 BEGIN SELECT RAISE(ABORT, 'compatibility insert refused'); END;",
+            )
+            .expect("install compatibility failure trigger");
+        drop(connection);
+
+        let report = prompt_report(&root, "test/model-a", true);
+        assert!(persist_report(&db, &report).is_err());
+        let connection = Connection::open(&db).expect("reopen rollback database");
+        let invocations: i64 = connection
+            .query_row("SELECT count(*) FROM invocations", [], |row| row.get(0))
+            .expect("count invocations");
+        let attempts: i64 = connection
+            .query_row("SELECT count(*) FROM eval_attempts", [], |row| row.get(0))
+            .expect("count normalized attempts");
+        assert_eq!(invocations, 0);
+        assert_eq!(attempts, 0);
+        assert!(
+            root.join("crucible-artifacts").exists(),
+            "CAS staging may orphan bytes"
+        );
+    }
+    #[test]
     fn persists_prompt_tracked_results_without_changing_score() {
         let root = temp_dir("persist-tracked");
         let db = root.join("runs.sqlite");
@@ -7858,6 +8174,18 @@ mod tests {
             reliability.reliability_failure.as_ref().unwrap()["code"],
             "provider_rate_limited"
         );
+        let attempts = ledger::list_attempts(&db, &ledger::AttemptListFilter::default())
+            .expect("list normalized Harbor attempt");
+        assert_eq!(attempts.attempts.len(), 1);
+        let attempt = &attempts.attempts[0];
+        assert_eq!(attempt.status, "invalid");
+        assert_eq!(attempt.outcome, "unknown");
+        assert!(!attempt.quality_eligible);
+        assert_eq!(
+            attempt.failure_code.as_deref(),
+            Some("provider_rate_limited")
+        );
+        assert_eq!(attempt.retryable, Some(true));
     }
 
     #[test]

@@ -746,6 +746,7 @@ struct CrucibleRunArgs {
 fn crucible_run(arguments: Value) -> Result<Value> {
     let args: CrucibleRunArgs =
         serde_json::from_value(arguments).context("parse crucible_run arguments")?;
+    let db_path = args.db.clone().unwrap_or_else(run_store::default_db_path);
     let report = if let Some(spec) = args.spec {
         let eval = args.eval.as_deref().unwrap_or("all");
         if eval != RunEval::All.id() {
@@ -754,7 +755,8 @@ fn crucible_run(arguments: Value) -> Result<Value> {
         let options = match args.model.as_deref() {
             Some(model) => spec_run::RunOptions::with_prompt_model(model),
             None => spec_run::RunOptions::default(),
-        };
+        }
+        .with_ledger_db_path(&db_path);
         spec_run::run_with_options(&spec, args.out.as_deref(), &options)?
     } else {
         if args.model.is_some() {
@@ -766,7 +768,6 @@ fn crucible_run(arguments: Value) -> Result<Value> {
             .ok_or_else(|| anyhow!("built-in receipt runs require out"))?;
         eval_run::run(parse_run_eval(args.eval.as_deref())?, out)?
     };
-    let db_path = args.db.unwrap_or_else(run_store::default_db_path);
     let stored = run_store::persist_report(&db_path, &report)?;
 
     let report_json = serde_json::to_value(&report)?;

@@ -54,6 +54,8 @@ pub(crate) struct RunOptions {
     pub prompt_temperature: Option<u32>,
     /// Named prompt variant selected by a matrix run; persisted in evidence.
     pub prompt_variant: Option<String>,
+    /// Database used by native Harbor's durable per-task attempts.
+    pub ledger_db_path: Option<PathBuf>,
 }
 
 impl RunOptions {
@@ -69,6 +71,11 @@ impl RunOptions {
             prompt_variant: Some(variant.into()),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn with_ledger_db_path(mut self, db_path: &Path) -> Self {
+        self.ledger_db_path = Some(db_path.to_path_buf());
+        self
     }
 }
 
@@ -273,7 +280,7 @@ fn run_runner_with_harbor_tasks(
         RunnerKind::PromptBenchmark => run_prompt_benchmark(spec, runner, spec_path, out, options),
         RunnerKind::AgenticJudge => run_agentic_judge(spec, runner, spec_path, out),
         RunnerKind::HarborTask => {
-            run_harbor_task_with_selection(spec, runner, spec_path, out, harbor_task_ids)
+            run_harbor_task_with_selection(spec, runner, spec_path, out, options, harbor_task_ids)
         }
     }
 }
@@ -4634,6 +4641,7 @@ mod tests {
             prompt_max_output_units: Some(32),
             prompt_temperature: Some(1),
             prompt_variant: None,
+            ledger_db_path: None,
         };
 
         let effective = prompt_config_with_overrides(&config, &options);

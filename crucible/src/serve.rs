@@ -1851,6 +1851,7 @@ fn run_controlled_comparison(
             prompt_max_output_units: runner.max_output_units,
             prompt_temperature: runner.temperature,
             prompt_variant: None,
+            ledger_db_path: Some(db_path.to_path_buf()),
         };
         let report = spec_run::run_with_options(spec_path, Some(&output_dir), &options)?;
         let stored = run_store::persist_report(db_path, &report)?;

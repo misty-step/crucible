@@ -448,7 +448,7 @@ fn reliability_cell_task_root(
     root
 }
 #[test]
-fn harbor_ingest_exposes_one_normal_row_and_rejects_duplicate_trial() {
+fn harbor_ingest_exposes_one_normal_row_and_reuses_exact_replay() {
     let source = fixture_root();
     let db = std::env::temp_dir().join(format!(
         "crucible-harness-census-{}.sqlite",
@@ -526,16 +526,70 @@ fn harbor_ingest_exposes_one_normal_row_and_rejects_duplicate_trial() {
     );
     assert_eq!(fields.1, receipt["task_set_size"].as_i64());
 
-    let duplicate = run_ingest(
+    let replay = run_ingest(
         &source,
         &db,
         &source.join("trial.json"),
         &source.join("result.json"),
         Some(&source.join("grader.json")),
     );
-    assert!(!duplicate.status.success());
-    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("duplicate census"));
+    assert!(replay.status.success());
+    let replay_json: Value = serde_json::from_slice(&replay.stdout).unwrap();
+    assert_eq!(replay_json["attempt_reused"], true);
+    let normalized: (i64, String, String, i64) = conn
+        .query_row(
+            "SELECT COUNT(*), status, outcome, quality_eligible FROM eval_attempts",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(normalized, (1, "completed".into(), "pass".into(), 1));
+    let cas_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM eval_attempt_artifacts", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(cas_count, 6);
     let _ = fs::remove_file(db);
+}
+
+#[test]
+fn harbor_ingest_rejects_conflicting_replay_content() {
+    let source = fixture_root();
+    let root = variant_root(
+        &source,
+        "conflicting-replay",
+        "trial.json",
+        "census-trial-conflict",
+        "census-run-conflict",
+    );
+    let db = root.join("runs.sqlite");
+    let first = run_ingest(
+        &root,
+        &db,
+        &root.join("trial.json"),
+        &root.join("result.json"),
+        Some(&root.join("grader.json")),
+    );
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let trial_path = root.join("trial.json");
+    let mut trial: Value = serde_json::from_slice(&fs::read(&trial_path).unwrap()).unwrap();
+    trial["assistant_turns"] = json!(11);
+    fs::write(&trial_path, serde_json::to_vec_pretty(&trial).unwrap()).unwrap();
+    let replay = run_ingest(
+        &root,
+        &db,
+        &trial_path,
+        &root.join("result.json"),
+        Some(&root.join("grader.json")),
+    );
+    assert!(!replay.status.success());
+    assert!(String::from_utf8_lossy(&replay.stderr).contains("conflicts with immutable content"));
+    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
@@ -658,6 +712,50 @@ fn harbor_ingest_keeps_turn_fallback_and_scope_failures_reliable() {
             (0, 0, 1),
             "reliability must not enter score or task tables"
         );
+        let normalized: (i64, String, String, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), status, outcome, quality_eligible FROM eval_attempts",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(normalized, (1, "invalid".into(), "unknown".into(), 0));
+        let cas_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM eval_attempt_artifacts", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(cas_count, 6);
+        let list = Command::new(env!("CARGO_BIN_EXE_crucible"))
+            .args([
+                "ledger",
+                "list",
+                "--db",
+                db.to_str().unwrap(),
+                "--source",
+                "direct_harbor",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(list.status.success());
+        let list_json: Value = serde_json::from_slice(&list.stdout).unwrap();
+        assert_eq!(list_json["attempts"].as_array().unwrap().len(), 1);
+        let attempt_id = list_json["attempts"][0]["attempt_id"].as_str().unwrap();
+        let show = Command::new(env!("CARGO_BIN_EXE_crucible"))
+            .args([
+                "ledger",
+                "show",
+                "--db",
+                db.to_str().unwrap(),
+                attempt_id,
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(show.status.success());
+        let show_json: Value = serde_json::from_slice(&show.stdout).unwrap();
+        assert_eq!(show_json["artifacts"].as_array().unwrap().len(), 6);
         let stored: String = conn
             .query_row(
                 "SELECT receipt_json FROM harness_census_receipts WHERE trial_id = ?1",

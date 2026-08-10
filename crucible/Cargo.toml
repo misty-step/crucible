@@ -18,7 +18,7 @@ clap.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["backup"] }
 time.workspace = true
 regex.workspace = true
 sha2.workspace = true

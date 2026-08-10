@@ -516,6 +516,48 @@ config/model, Wilson intervals shown, no significance claim.
 (`crucible.evaluation_card.v1`). Use this to inspect the persisted
 reproducibility card for a run without scraping `prompt-run.json`.
 
+### Durable Attempt Ledger
+
+Set one `CRUCIBLE_DB` path for every local runner, or pass the same `--db`
+value to each command. A local deployment needs only one SQLite file and one
+content-addressed artifact directory. It needs no service.
+
+Native Harbor tasks register before provider work. Runner Exchange requests
+register before adapter work. Both paths finalize failed, invalid, cancelled,
+and lost attempts without adding them to quality denominators.
+
+Query normalized attempts across runner types:
+
+```sh
+crucible ledger list --db "$CRUCIBLE_DB" \
+  --benchmark <ID> --model <MODEL> --harness <HARNESS> \
+  --composition <COMPOSITION> --status <STATUS> --outcome <OUTCOME> \
+  --failure-class <CLASS> --quality-eligible true \
+  --source-repo <REPOSITORY> --revision <SHA> \
+  --from <RFC3339> --until <RFC3339> --json
+
+crucible ledger show --db "$CRUCIBLE_DB" <ATTEMPT_ID> --json
+```
+
+`ledger show` returns the immutable definition, requested treatment, terminal
+record, lifecycle events, and content-addressed artifact references.
+Use `--judge-calibration-status unlocked` to select judge-backed attempts that
+carry a measured, unlocked calibration licence.
+
+Import an external attempt package with stable idempotency keys:
+
+```sh
+crucible ledger import \
+  --manifest <MANIFEST_JSON> \
+  --root <PACKAGE_ROOT> \
+  --db "$CRUCIBLE_DB" \
+  --json
+```
+
+Repeat the same import to verify idempotency. The second import must report
+only reused attempts. Missing source artifacts require explicit manifest
+reasons and remain visible in the import receipt.
+
 **Trace (backlog 030):** an agentic-judge run also persists a
 `crucible.trace.v1` artifact — the ordered `judge_call`/`verdict_parsed`/
 `calibration_check` steps that produced its verdict, with per-step
@@ -559,19 +601,31 @@ Both are also MCP tools (`crucible_runs_history`, `crucible_runs_pivot`) and
 /api/pivot?benchmark=&harness=`), reading the exact same `run_store` queries
 as the CLI — no parallel query machinery.
 
-**Backup/restore:** the ledger is one file, `runs/local/crucible-runs.sqlite`
-by default (`--db <PATH>` for any other location) — fully gitignored, so
-backing it up is not a repo concern. Copy the file while no `crucible run`/
-`crucible adjudication-panel --serve` process has it open (SQLite does not
-guarantee a consistent snapshot mid-write; a plain `cp` while a writer holds
-the connection can copy a torn page). To restore, stop any writer and replace
-the file with the backup copy — `open_initialized`'s schema init
-(`CREATE TABLE IF NOT EXISTS`, see `run_store.rs`) is idempotent, so the next
-`crucible run` reopens a restored file exactly like any other populated
-ledger, no migration step. This is deliberately a documentation note, not new
-backup infrastructure: real automated backup (e.g. Canary's Litestream
-pattern) is an operator-scoped infra decision for if/when this ledger holds
-data worth losing sleep over, not something to stand up unilaterally.
+**Backup/restore:** never copy a live SQLite file directly. Create an online
+snapshot and copy every referenced content-addressed object:
+
+```sh
+crucible ledger backup \
+  --db "$CRUCIBLE_DB" \
+  --artifacts <ARTIFACT_ROOT> \
+  --out <NEW_BACKUP_DIRECTORY> \
+  --json
+
+crucible ledger restore \
+  --backup <BACKUP_DIRECTORY> \
+  --db <NEW_LEDGER_PATH> \
+  --artifacts <NEW_ARTIFACT_ROOT> \
+  --json
+
+crucible ledger verify \
+  --db <NEW_LEDGER_PATH> \
+  --artifacts <NEW_ARTIFACT_ROOT> \
+  --json
+```
+
+`ledger backup` uses SQLite's online backup API. It hashes the database
+snapshot and each artifact. `ledger restore` refuses existing targets and
+verifies every hash before installation.
 
 Run a Cerberus producer handoff through the same declared runner:
 

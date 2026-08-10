@@ -937,6 +937,221 @@ pub(crate) fn prepare_harbor_ingest(
     ))
 }
 
+fn relative_artifact_path(root: &Path, path: &Path, field: &str) -> Result<PathBuf> {
+    let root = std::fs::canonicalize(root)
+        .with_context(|| format!("canonicalizing Harbor ingest root {}", root.display()))?;
+    let path = std::fs::canonicalize(path)
+        .with_context(|| format!("resolving Harbor {field} {}", path.display()))?;
+    path.strip_prefix(&root)
+        .map(Path::to_path_buf)
+        .with_context(|| format!("Harbor {field} escapes ingest root"))
+}
+
+fn direct_harbor_artifacts(
+    root: &Path,
+    request_path: &Path,
+    result_path: &Path,
+    trial_path: &Path,
+    grader_path: Option<&Path>,
+    result: &RunnerExchangeResult,
+) -> Result<Vec<crate::run_store::ledger::ArtifactPath>> {
+    use crate::run_store::ledger::ArtifactPath;
+
+    let mut artifacts = vec![
+        ArtifactPath {
+            kind: "runner_exchange_request".to_string(),
+            path: relative_artifact_path(root, request_path, "request")?,
+            expected_sha256: None,
+            media_type: Some("application/json".to_string()),
+            required: true,
+        },
+        ArtifactPath {
+            kind: "runner_exchange_result".to_string(),
+            path: relative_artifact_path(root, result_path, "result")?,
+            expected_sha256: None,
+            media_type: Some("application/json".to_string()),
+            required: true,
+        },
+        ArtifactPath {
+            kind: "harbor_trial".to_string(),
+            path: relative_artifact_path(root, trial_path, "trial")?,
+            expected_sha256: None,
+            media_type: Some("application/json".to_string()),
+            required: true,
+        },
+    ];
+    if let Some(path) = grader_path {
+        artifacts.push(ArtifactPath {
+            kind: "harbor_grader".to_string(),
+            path: relative_artifact_path(root, path, "grader")?,
+            expected_sha256: None,
+            media_type: Some("application/json".to_string()),
+            required: true,
+        });
+    }
+    for evidence in &result.evidence {
+        artifacts.push(ArtifactPath {
+            kind: evidence.kind.clone(),
+            path: PathBuf::from(&evidence.path),
+            expected_sha256: Some(evidence.sha256.clone()),
+            media_type: Some(evidence.media_type.clone()),
+            required: true,
+        });
+    }
+    Ok(artifacts)
+}
+
+fn direct_harbor_registration(
+    request: &RunnerExchangeRequest,
+    receipt: &CanonicalTaskReceipt,
+    trial: &Value,
+) -> Result<crate::run_store::ledger::AttemptRegistration> {
+    use crate::run_store::ledger::{
+        AttemptIdentity, AttemptRegistration, NormalizedDefinition, RequestedTreatment,
+    };
+
+    let definition = NormalizedDefinition {
+        eval_id: format!(
+            "direct_harbor:{}:{}",
+            receipt.crucible_run_id, receipt.task_id
+        ),
+        schema_version: Some(receipt.schema_version.clone()),
+        definition: json!({
+            "request": serde_json::to_value(request)?,
+            "trial": trial,
+        }),
+        source_repo: Some(request.provenance.repo.clone()),
+        source_revision: Some(request.provenance.git_sha.clone()),
+    };
+    let model = request.candidate.model.as_ref();
+    let composition = receipt
+        .composition_requested
+        .clone()
+        .or_else(|| Some(receipt.composition.clone()));
+    let treatment = RequestedTreatment {
+        model_provider: model.map(|value| value.provider.clone()),
+        model_name: model.map(|value| value.name.clone()),
+        reasoning_effort: request.candidate.reasoning_effort.clone(),
+        harness_name: Some(request.candidate.harness.clone()),
+        harness_version: Some(request.candidate.harness_version.clone()),
+        composition: composition.clone(),
+        requested: json!({
+            "model": model,
+            "harness": request.candidate.harness,
+            "harness_version": request.candidate.harness_version,
+            "composition": composition,
+        }),
+    };
+    let identity_digest = canonical_json_sha256(
+        &json!({
+            "crucible_run_id": receipt.crucible_run_id,
+            "source": "direct_harbor",
+            "definition": definition.definition.clone(),
+            "treatment": treatment.requested.clone(),
+        }),
+        "direct Harbor attempt identity",
+    )?;
+    let identity_hex = identity_digest
+        .strip_prefix("sha256:")
+        .unwrap_or(&identity_digest);
+    Ok(AttemptRegistration {
+        identity: AttemptIdentity {
+            attempt_id: format!("direct_harbor:{}:{}", receipt.crucible_run_id, identity_hex),
+            idempotency_key: format!("direct_harbor:{}", identity_hex),
+            source: "direct_harbor".to_string(),
+            benchmark_id: receipt.campaign_id.clone(),
+            task_id: Some(receipt.task_id.clone()),
+        },
+        definition,
+        treatment,
+    })
+}
+
+fn direct_harbor_outcome(
+    request: &RunnerExchangeRequest,
+    result: &RunnerExchangeResult,
+    receipt: &CanonicalTaskReceipt,
+    artifacts: Vec<crate::run_store::ledger::ArtifactPath>,
+) -> crate::run_store::ledger::TerminalOutcome {
+    use crate::run_store::ledger::{ScoreFields, TerminalOutcome, UsageFields};
+
+    let (observed_model_provider, observed_model_name) = result
+        .provenance
+        .response_model
+        .as_deref()
+        .map(|value| {
+            value
+                .split_once('/')
+                .map_or((None, Some(value.to_string())), |(provider, model)| {
+                    (Some(provider.to_string()), Some(model.to_string()))
+                })
+        })
+        .unwrap_or_else(|| {
+            request
+                .candidate
+                .model
+                .as_ref()
+                .map_or((None, None), |model| {
+                    (Some(model.provider.clone()), Some(model.name.clone()))
+                })
+        });
+    let usage = result
+        .usage
+        .as_ref()
+        .map_or_else(UsageFields::default, |value| UsageFields {
+            input_tokens: value.input_tokens,
+            cache_tokens: value.cache_tokens,
+            output_tokens: value.output_tokens,
+            cost_usd: value.cost_usd,
+            latency_ms: Some(value.latency_ms),
+        });
+    if receipt.trial_status == "reliability_failure" {
+        return TerminalOutcome {
+            status: "invalid".to_string(),
+            outcome: "unknown".to_string(),
+            quality_eligible: false,
+            failure_class: receipt.failure_class.clone(),
+            failure_code: receipt.failure_code.clone(),
+            retryable: result.error.as_ref().map(|error| error.retryable),
+            observed_model_provider,
+            observed_model_name,
+            observed_reasoning_effort: request.candidate.reasoning_effort.clone(),
+            observed_harness_name: Some(request.candidate.harness.clone()),
+            observed_harness_version: Some(request.candidate.harness_version.clone()),
+            observed_composition: Some(receipt.composition.clone()),
+            usage,
+            started_at: Some(result.provenance.started_at.clone()),
+            finished_at: Some(result.provenance.finished_at.clone()),
+            artifacts,
+            ..TerminalOutcome::default()
+        };
+    }
+    let passed = receipt.hard_pass == Some(true);
+    TerminalOutcome {
+        status: "completed".to_string(),
+        outcome: if passed { "pass" } else { "fail" }.to_string(),
+        quality_eligible: true,
+        observed_model_provider,
+        observed_model_name,
+        observed_reasoning_effort: request.candidate.reasoning_effort.clone(),
+        observed_harness_name: Some(request.candidate.harness.clone()),
+        observed_harness_version: Some(request.candidate.harness_version.clone()),
+        observed_composition: Some(receipt.composition.clone()),
+        score: ScoreFields {
+            metric: Some("hard_pass".to_string()),
+            successes: Some(u64::from(passed)),
+            sample_size: Some(1),
+            point: receipt.task_points,
+            ..ScoreFields::default()
+        },
+        usage,
+        started_at: Some(result.provenance.started_at.clone()),
+        finished_at: Some(result.provenance.finished_at.clone()),
+        artifacts,
+        ..TerminalOutcome::default()
+    }
+}
+
 pub(crate) fn ingest_harbor_files(
     request_path: &Path,
     result_path: &Path,
@@ -955,7 +1170,32 @@ pub(crate) fn ingest_harbor_files(
         &prepared.receipt,
         &prepared.trial,
     )?;
-    serde_json::to_value(persisted).context("serializing Harbor ingest receipt")
+    let registration = direct_harbor_registration(&request, &prepared.receipt, &prepared.trial)?;
+    let artifacts = direct_harbor_artifacts(
+        &options.root,
+        request_path,
+        result_path,
+        trial_path,
+        grader_path,
+        &result,
+    )?;
+    let outcome = direct_harbor_outcome(&request, &result, &prepared.receipt, artifacts);
+    crate::run_store::ledger::register_attempt(db_path, &registration)?;
+    let finalized = crate::run_store::ledger::finalize_attempt(
+        db_path,
+        &registration,
+        &outcome,
+        &options.root,
+        &crate::run_store::ledger::artifacts_root(db_path),
+    )?;
+    let mut value = serde_json::to_value(persisted).context("serializing Harbor ingest receipt")?;
+    value["attempt_id"] = Value::String(finalized.attempt_id);
+    value["attempt_status"] = Value::String(finalized.status);
+    value["attempt_outcome"] = Value::String(finalized.outcome);
+    value["attempt_record_digest"] = Value::String(finalized.record_digest);
+    value["attempt_reused"] = Value::Bool(finalized.reused);
+    value["attempt_artifacts"] = serde_json::to_value(finalized.artifacts)?;
+    Ok(value)
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {

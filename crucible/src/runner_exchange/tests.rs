@@ -681,3 +681,136 @@ fn content_ref_preserves_digest_and_confines_paths() {
     assert!(error.contains("escapes ingest root"));
     let _ = std::fs::remove_file(outside);
 }
+
+#[test]
+fn runner_exchange_definition_excludes_model_and_harness_treatment() {
+    let root = temp_root("ledger-definition-treatment");
+    let first = request(&root, "runner.sh");
+    let mut second = first.clone();
+    second.candidate.harness = "different-harness".to_string();
+    second.candidate.harness_version = "2".to_string();
+    second.candidate.model.as_mut().unwrap().name = "different-model".to_string();
+
+    let first = super::ledger_registration(&first).unwrap();
+    let second = super::ledger_registration(&second).unwrap();
+    assert_eq!(first.definition, second.definition);
+    assert_ne!(first.treatment, second.treatment);
+}
+
+#[test]
+fn provider_launch_observes_committed_runner_exchange_registration() {
+    let root = temp_root("ledger-registration-order");
+    let db = root.join("runner-exchange.sqlite");
+    let registration = super::ledger_registration(&request(&root, "runner.sh")).unwrap();
+    crate::run_store::ledger::register_attempt(&db, &registration).unwrap();
+
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let status: String = conn
+        .query_row(
+            "SELECT status FROM eval_attempts WHERE attempt_id = ?1",
+            [&registration.identity.attempt_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "registered");
+}
+
+#[test]
+fn runner_exchange_failure_finalizes_as_invalid_unknown() {
+    let root = temp_root("ledger-failure-finalization");
+    let db = root.join("runner-exchange.sqlite");
+    let request = request(&root, "runner.sh");
+    let registration = super::ledger_registration(&request).unwrap();
+    crate::run_store::ledger::register_attempt(&db, &registration).unwrap();
+    let result = super::refusal_result(
+        &request,
+        "timeout",
+        "provider timed out".to_string(),
+        serde_json::json!({}),
+        None,
+    );
+    let outcome = super::ledger_outcome(&result).unwrap();
+    crate::run_store::ledger::finalize_attempt(
+        &db,
+        &registration,
+        &outcome,
+        &root,
+        &root.join("crucible-artifacts"),
+    )
+    .unwrap();
+
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let row: (String, String, String, String, i64) = conn
+        .query_row(
+            "SELECT status, outcome, failure_class, failure_code, quality_eligible
+             FROM eval_attempts WHERE attempt_id = ?1",
+            [&registration.identity.attempt_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        row,
+        (
+            "invalid".into(),
+            "unknown".into(),
+            "refused".into(),
+            "timeout".into(),
+            0
+        )
+    );
+}
+
+#[test]
+fn runner_exchange_terminal_retry_reuses_exact_content_and_rejects_conflict() {
+    let root = temp_root("ledger-terminal-retry");
+    let db = root.join("runner-exchange.sqlite");
+    let request = request(&root, "runner.sh");
+    let registration = super::ledger_registration(&request).unwrap();
+    crate::run_store::ledger::register_attempt(&db, &registration).unwrap();
+    let result = super::refusal_result(
+        &request,
+        "spawn_error",
+        "provider could not start".to_string(),
+        serde_json::json!({}),
+        None,
+    );
+    let outcome = super::ledger_outcome(&result).unwrap();
+    let first = crate::run_store::ledger::finalize_attempt(
+        &db,
+        &registration,
+        &outcome,
+        &root,
+        &root.join("crucible-artifacts"),
+    )
+    .unwrap();
+    let second = crate::run_store::ledger::finalize_attempt(
+        &db,
+        &registration,
+        &outcome,
+        &root,
+        &root.join("crucible-artifacts"),
+    )
+    .unwrap();
+    assert!(!first.reused);
+    assert!(second.reused);
+    assert_eq!(first.record_digest, second.record_digest);
+
+    let mut conflict = outcome;
+    conflict.failure_code = Some("different_failure".to_string());
+    assert!(crate::run_store::ledger::finalize_attempt(
+        &db,
+        &registration,
+        &conflict,
+        &root,
+        &root.join("crucible-artifacts"),
+    )
+    .is_err());
+}
