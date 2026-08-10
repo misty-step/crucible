@@ -1043,6 +1043,129 @@ fn cas_uri_lookup_and_corruption_are_visible_to_verify() {
     assert!(!report.ok);
     assert_eq!(report.corrupt_objects.len(), 1);
 }
+#[test]
+fn verify_rejects_definition_digest_tampering() {
+    let root = scratch("verify-definition-tamper");
+    let db = root.join("ledger.sqlite");
+    let registered = register_attempt(&db, &registration(&root)).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE eval_definitions SET definition_json = ?1 WHERE definition_digest = ?2",
+        params![
+            serde_json::json!({"tampered":true}).to_string(),
+            registered.definition_digest
+        ],
+    )
+    .unwrap();
+    let report = verify(&db, Some(&artifacts_root(&db))).unwrap();
+    assert!(!report.ok);
+    assert!(report
+        .corrupt_records
+        .iter()
+        .any(|finding| finding.contains("definition") && finding.contains("mismatch")));
+}
+
+#[test]
+fn verify_rejects_treatment_digest_tampering() {
+    let root = scratch("verify-treatment-tamper");
+    let db = root.join("ledger.sqlite");
+    let registered = register_attempt(&db, &registration(&root)).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE eval_treatments SET requested_json = ?1 WHERE treatment_digest = ?2",
+        params![
+            serde_json::json!({"tampered":true}).to_string(),
+            registered.treatment_digest
+        ],
+    )
+    .unwrap();
+    let report = verify(&db, Some(&artifacts_root(&db))).unwrap();
+    assert!(!report.ok);
+    assert!(report
+        .corrupt_records
+        .iter()
+        .any(|finding| finding.contains("treatment") && finding.contains("mismatch")));
+}
+
+#[test]
+fn verify_rejects_record_json_digest_tampering() {
+    let root = scratch("verify-record-tamper");
+    let db = root.join("ledger.sqlite");
+    register_attempt(&db, &registration(&root)).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE eval_attempts SET record_json = ?1 WHERE attempt_id = 'attempt-1'",
+        params![serde_json::json!({"tampered":true}).to_string()],
+    )
+    .unwrap();
+    let report = verify(&db, Some(&artifacts_root(&db))).unwrap();
+    assert!(!report.ok);
+    assert!(report
+        .corrupt_records
+        .iter()
+        .any(|finding| finding.contains("attempt attempt-1") && finding.contains("record digest")));
+}
+
+#[test]
+fn verify_rejects_attempt_projection_tampering() {
+    let root = scratch("verify-projection-tamper");
+    let db = root.join("ledger.sqlite");
+    let registration = registration(&root);
+    register_attempt(&db, &registration).unwrap();
+    finalize_attempt(&db, &registration, &completed(&root), &root).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE eval_attempts SET status = 'failed' WHERE attempt_id = 'attempt-1'",
+        [],
+    )
+    .unwrap();
+    let report = verify(&db, Some(&artifacts_root(&db))).unwrap();
+    assert!(!report.ok);
+    assert!(report
+        .corrupt_records
+        .iter()
+        .any(|finding| finding.contains("duplicated terminal projection")));
+}
+
+#[test]
+fn verify_rejects_linked_artifact_set_tampering() {
+    let root = scratch("verify-artifact-link-tamper");
+    let db = root.join("ledger.sqlite");
+    let registration = registration(&root);
+    register_attempt(&db, &registration).unwrap();
+    finalize_attempt(&db, &registration, &completed(&root), &root).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "DELETE FROM eval_attempt_artifacts WHERE attempt_id = 'attempt-1'",
+        [],
+    )
+    .unwrap();
+    let report = verify(&db, Some(&artifacts_root(&db))).unwrap();
+    assert!(!report.ok);
+    assert!(report
+        .corrupt_records
+        .iter()
+        .any(|finding| finding.contains("linked artifact set")));
+}
+
+#[test]
+fn verify_rejects_foreign_key_violation_inserted_with_checks_off() {
+    let root = scratch("verify-foreign-key");
+    let db = root.join("ledger.sqlite");
+    register_attempt(&db, &registration(&root)).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+    conn.execute(
+        "INSERT INTO eval_attempt_artifacts(attempt_id, kind, sha256, source_name, required)
+         VALUES ('missing-attempt', 'broken', '0000000000000000000000000000000000000000000000000000000000000000', NULL, 1)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let report = verify(&db, Some(&artifacts_root(&db))).unwrap();
+    assert!(!report.ok);
+    assert!(!report.foreign_key_violations.is_empty());
+}
 
 #[test]
 fn online_backup_and_clean_restore_preserve_attempts() {

@@ -13,9 +13,11 @@ use sha2::{Digest, Sha256};
 use super::artifacts::{artifacts_root, cas_path, copy_cas_object, hash_file, verify_object};
 use super::attempts::next_event_sequence;
 use super::model::{
-    canonical_digest, canonical_json, canonical_value, digest_uri, normalize_digest, parse_json,
-    VerifyReport,
+    canonical_digest, canonical_json, canonical_value, definition_material, digest_uri,
+    normalize_digest, parse_json, treatment_material, ArtifactReference, NormalizedDefinition,
+    RequestedTreatment, TerminalOutcome, VerifyReport,
 };
+use super::query::query_artifact_references;
 use super::{BACKUP_SCHEMA, CAS_TEMP_COUNTER, SCHEMA_VERSION};
 use crate::run_store::{now_unix_ms, open_initialized};
 use serde::{Deserialize, Serialize};
@@ -169,6 +171,256 @@ fn scan_cas_objects(root: &Path) -> Result<BTreeSet<String>> {
     }
     Ok(found)
 }
+fn foreign_key_violations(conn: &Connection) -> Result<Vec<String>> {
+    let mut statement = conn.prepare("PRAGMA foreign_key_check")?;
+    let rows = statement.query_map([], |row| {
+        let table: String = row.get(0)?;
+        let rowid: Option<i64> = row.get(1)?;
+        let parent: String = row.get(2)?;
+        let foreign_key: i64 = row.get(3)?;
+        Ok(format!(
+            "table={table} rowid={} parent={parent} foreign_key={foreign_key}",
+            rowid.map_or_else(|| "null".to_string(), |value| value.to_string())
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn logical_corruptions(conn: &Connection) -> Result<Vec<String>> {
+    let mut findings = Vec::new();
+    let mut definitions = conn.prepare(
+        "SELECT definition_digest, eval_id, schema_version, source_repo,
+                source_revision, definition_json
+         FROM eval_definitions ORDER BY definition_digest",
+    )?;
+    let definition_rows = definitions.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, String>(5)?,
+        ))
+    })?;
+    for row in definition_rows {
+        let (digest, eval_id, schema_version, source_repo, source_revision, raw) = row?;
+        let definition = match parse_json(&raw, "stored definition") {
+            Ok(definition) => definition,
+            Err(error) => {
+                findings.push(format!("definition {digest}: invalid JSON: {error:#}"));
+                continue;
+            }
+        };
+        let material = NormalizedDefinition {
+            eval_id,
+            schema_version,
+            definition,
+            source_repo,
+            source_revision,
+        };
+        match definition_material(&material) {
+            Ok((computed, _)) if computed == digest => {}
+            Ok((computed, _)) => findings.push(format!(
+                "definition {digest}: digest mismatch (computed {computed})"
+            )),
+            Err(error) => findings.push(format!(
+                "definition {digest}: digest recomputation failed: {error:#}"
+            )),
+        }
+    }
+
+    let mut treatments = conn.prepare(
+        "SELECT treatment_digest, model_provider, model_name, reasoning_effort,
+                harness_name, harness_version, composition, requested_json
+         FROM eval_treatments ORDER BY treatment_digest",
+    )?;
+    let treatment_rows = treatments.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, Option<String>>(6)?,
+            row.get::<_, String>(7)?,
+        ))
+    })?;
+    for row in treatment_rows {
+        let (
+            digest,
+            model_provider,
+            model_name,
+            reasoning_effort,
+            harness_name,
+            harness_version,
+            composition,
+            raw,
+        ) = row?;
+        let requested = match parse_json(&raw, "stored requested treatment") {
+            Ok(requested) => requested,
+            Err(error) => {
+                findings.push(format!("treatment {digest}: invalid JSON: {error:#}"));
+                continue;
+            }
+        };
+        let material = RequestedTreatment {
+            model_provider,
+            model_name,
+            reasoning_effort,
+            harness_name,
+            harness_version,
+            composition,
+            requested,
+        };
+        match treatment_material(&material) {
+            Ok((computed, _)) if computed == digest => {}
+            Ok((computed, _)) => findings.push(format!(
+                "treatment {digest}: digest mismatch (computed {computed})"
+            )),
+            Err(error) => findings.push(format!(
+                "treatment {digest}: digest recomputation failed: {error:#}"
+            )),
+        }
+    }
+
+    let mut attempts = conn.prepare(
+        "SELECT attempt_id, status, record_digest, record_json,
+                json_object(
+                    'status', status, 'outcome', outcome,
+                    'quality_eligible', CASE WHEN quality_eligible != 0 THEN json('true') ELSE json('false') END,
+                    'failure_class', failure_class, 'failure_code', failure_code,
+                    'retryable', CASE WHEN retryable IS NULL THEN NULL WHEN retryable != 0 THEN json('true') ELSE json('false') END,
+                    'observed_model_provider', observed_model_provider,
+                    'observed_model_name', observed_model_name,
+                    'observed_reasoning_effort', observed_reasoning_effort,
+                    'observed_harness_name', observed_harness_name,
+                    'observed_harness_version', observed_harness_version,
+                    'observed_composition', observed_composition,
+                    'score', json_object(
+                        'metric', score_metric, 'successes', successes,
+                        'sample_size', sample_size, 'point', point,
+                        'lower', lower, 'upper', upper, 'confidence', confidence,
+                        'interval_method', interval_method
+                    ),
+                    'usage', json_object(
+                        'input_tokens', input_tokens, 'cache_tokens', cache_tokens,
+                        'output_tokens', output_tokens, 'cost_usd', cost_usd,
+                        'latency_ms', latency_ms
+                    ),
+                    'decision', decision, 'started_at', started_at, 'finished_at', finished_at
+                )
+         FROM eval_attempts ORDER BY attempt_id",
+    )?;
+    let attempt_rows = attempts.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+        ))
+    })?;
+    for row in attempt_rows {
+        let (attempt_id, status, stored_digest, raw, projection_json) = row?;
+        let record = match parse_json(&raw, "stored attempt record") {
+            Ok(record) => record,
+            Err(error) => {
+                findings.push(format!(
+                    "attempt {attempt_id}: invalid record JSON: {error:#}"
+                ));
+                continue;
+            }
+        };
+        match canonical_digest(&record, "stored attempt record") {
+            Ok(computed) if computed == stored_digest => {}
+            Ok(computed) => findings.push(format!(
+                "attempt {attempt_id}: record digest mismatch (computed {computed})"
+            )),
+            Err(error) => findings.push(format!(
+                "attempt {attempt_id}: record digest recomputation failed: {error:#}"
+            )),
+        }
+        let Some(terminal) = record.get("terminal").cloned() else {
+            if status != "registered" && status != "lost" {
+                findings.push(format!(
+                    "attempt {attempt_id}: terminal projection missing for status {status}"
+                ));
+            }
+            continue;
+        };
+        let expected_terminal: TerminalOutcome = match serde_json::from_value(terminal.clone()) {
+            Ok(value) => value,
+            Err(error) => {
+                findings.push(format!(
+                    "attempt {attempt_id}: invalid terminal projection: {error:#}"
+                ));
+                continue;
+            }
+        };
+        let mut actual_terminal: TerminalOutcome = match serde_json::from_str(&projection_json) {
+            Ok(value) => value,
+            Err(error) => {
+                findings.push(format!(
+                    "attempt {attempt_id}: invalid stored projection: {error:#}"
+                ));
+                continue;
+            }
+        };
+        actual_terminal.artifacts = expected_terminal.artifacts.clone();
+        actual_terminal.judge_calibration_status =
+            expected_terminal.judge_calibration_status.clone();
+        actual_terminal.missing_artifacts = expected_terminal.missing_artifacts.clone();
+        if actual_terminal != expected_terminal {
+            findings.push(format!(
+                "attempt {attempt_id}: duplicated terminal projection does not match record JSON"
+            ));
+        }
+        let mut expected_artifacts: Vec<ArtifactReference> = match serde_json::from_value(
+            record
+                .get("artifacts")
+                .cloned()
+                .unwrap_or_else(|| Value::Array(Vec::new())),
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                findings.push(format!(
+                    "attempt {attempt_id}: invalid record artifact set: {error:#}"
+                ));
+                continue;
+            }
+        };
+        let mut actual_artifacts = match query_artifact_references(conn, &attempt_id) {
+            Ok(value) => value,
+            Err(error) => {
+                findings.push(format!(
+                    "attempt {attempt_id}: invalid linked artifact set: {error:#}"
+                ));
+                continue;
+            }
+        };
+        let artifact_key = |artifact: &ArtifactReference| {
+            (
+                artifact.kind.clone(),
+                artifact.sha256.clone(),
+                artifact.source_name.clone(),
+                artifact.size_bytes,
+                artifact.media_type.clone(),
+                artifact.cas_uri.clone(),
+                artifact.required,
+            )
+        };
+        expected_artifacts.sort_by_key(artifact_key);
+        actual_artifacts.sort_by_key(artifact_key);
+        if actual_artifacts != expected_artifacts {
+            findings.push(format!(
+                "attempt {attempt_id}: linked artifact set does not match record JSON"
+            ));
+        }
+    }
+    Ok(findings)
+}
 
 /// Verify SQLite integrity and every referenced CAS object.
 pub(crate) fn verify(db_path: &Path, artifact_root: Option<&Path>) -> Result<VerifyReport> {
@@ -209,8 +461,14 @@ pub(crate) fn verify(db_path: &Path, artifact_root: Option<&Path>) -> Result<Ver
     }
     let found = scan_cas_objects(&root)?;
     let orphan_objects = found.difference(&hashes).cloned().collect::<Vec<_>>();
-    let ok =
-        integrity == "ok" && missing.is_empty() && corrupt.is_empty() && orphan_objects.is_empty();
+    let corrupt_records = logical_corruptions(&conn)?;
+    let fk_violations = foreign_key_violations(&conn)?;
+    let ok = integrity == "ok"
+        && missing.is_empty()
+        && corrupt.is_empty()
+        && corrupt_records.is_empty()
+        && fk_violations.is_empty()
+        && orphan_objects.is_empty();
     Ok(VerifyReport {
         schema_version: SCHEMA_VERSION,
         db: db_path.display().to_string(),
@@ -219,7 +477,9 @@ pub(crate) fn verify(db_path: &Path, artifact_root: Option<&Path>) -> Result<Ver
         checked_artifacts: hashes.len(),
         missing_objects: missing,
         corrupt_objects: corrupt,
+        corrupt_records,
         orphan_objects,
+        foreign_key_violations: fk_violations,
         ok,
     })
 }
@@ -639,7 +899,11 @@ pub(crate) fn restore(
             || !staged_report.missing_objects.is_empty()
             || !staged_report.corrupt_objects.is_empty()
         {
-            bail!("staged restore failed integrity verification")
+            bail!(
+                "staged restore failed integrity verification: records={:?}, foreign_keys={:?}",
+                staged_report.corrupt_records,
+                staged_report.foreign_key_violations
+            )
         }
         install_restore_targets_selected(
             &staged_db,
@@ -651,7 +915,11 @@ pub(crate) fn restore(
         )?;
         let final_report = verify(db_path, Some(artifacts_root))?;
         if !final_report.ok {
-            bail!("restored ledger failed final integrity verification")
+            bail!(
+                "restored ledger failed final integrity verification: records={:?}, foreign_keys={:?}",
+                final_report.corrupt_records,
+                final_report.foreign_key_violations
+            )
         }
         restore_report(backup, db_path, artifacts_root, &manifest)
     })();

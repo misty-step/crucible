@@ -432,7 +432,11 @@ pub struct VerifyReport {
     pub checked_artifacts: usize,
     pub missing_objects: Vec<String>,
     pub corrupt_objects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corrupt_records: Vec<String>,
     pub orphan_objects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub foreign_key_violations: Vec<String>,
     pub ok: bool,
 }
 /// Add the ledger's forward-only tables to an existing run-store connection.
