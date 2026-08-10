@@ -1097,11 +1097,24 @@ fn harbor_ingest_keeps_turn_fallback_and_scope_failures_reliable() {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
-        assert_eq!(
-            counts,
-            (0, 0, 1),
-            "reliability must not enter score or task tables"
-        );
+        assert_eq!(counts, (1, 1, 1));
+        let run: (i64, String, i64) = conn
+            .query_row(
+                "SELECT n, cell_status, trusted FROM run_records",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(run, (0, "invalid".into(), 0));
+        let task: (i64, Option<String>) = conn
+            .query_row(
+                "SELECT quality_eligible, reliability_failure_json FROM harbor_task_results",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(task.0, 0);
+        assert!(task.1.is_some());
         let normalized: (i64, String, String, i64) = conn
             .query_row(
                 "SELECT COUNT(*), status, outcome, quality_eligible FROM eval_attempts",
@@ -1319,11 +1332,24 @@ fn harbor_ingest_persists_native_provider_auth_failure_without_grader() {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap();
-    assert_eq!(
-        counts,
-        (0, 0, 1),
-        "provider reliability must not enter score tables"
-    );
+    assert_eq!(counts, (1, 1, 1));
+    let run: (i64, String, i64) = conn
+        .query_row(
+            "SELECT n, cell_status, trusted FROM run_records",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(run, (0, "invalid".into(), 0));
+    let task: (i64, Option<String>) = conn
+        .query_row(
+            "SELECT quality_eligible, reliability_failure_json FROM harbor_task_results",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(task.0, 0);
+    assert!(task.1.is_some());
     let stored: String = conn
         .query_row(
             "SELECT receipt_json FROM harness_census_receipts WHERE trial_id = ?1",
@@ -1372,10 +1398,12 @@ fn harbor_ingest_persists_native_provider_auth_failure_without_grader() {
     assert_eq!(show["run"]["n"], 0);
     assert!(show["run"]["point"].is_null());
     assert_eq!(show["run"]["trusted"], false);
-    assert!(show
-        .get("harbor_tasks")
-        .map(|tasks| tasks.as_array().is_some_and(Vec::is_empty))
-        .unwrap_or(true));
+    let tasks = show["harbor_tasks"]
+        .as_array()
+        .expect("reliability task projection");
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["quality_eligible"], false);
+    assert!(tasks[0]["reliability_failure"].is_object());
     assert_eq!(
         show["census_receipts"][0]["failure_code"],
         "provider_authentication_failed"
@@ -2263,6 +2291,15 @@ fn harbor_ingest_binds_receipt_to_stage_cell_and_selected_task() {
         },
         "immutable stage task",
     );
+    reject_stage_variant(
+        &source,
+        "stage-identity-tool-manifest-substitution",
+        |stage| {
+            stage["cells"]["cell-001"]["summary"]["tool_manifest_digest"] =
+                Value::String(digest('0'));
+        },
+        "immutable stage cell",
+    );
 }
 
 #[test]
@@ -2584,4 +2621,171 @@ fn compare_census_cli_renders_declared_target_and_pair_status() {
     assert!(stdout.contains("target    1.0000"));
     assert!(!stdout.contains("meets_target"));
     let _ = fs::remove_file(db);
+}
+
+#[test]
+fn harbor_ingest_order_preserves_invalid_cell_and_terminal_attempts() {
+    let source = fixture_root();
+    let tasks = [
+        ("quality-a", digest('1'), digest('a')),
+        ("quality-b", digest('2'), digest('b')),
+        ("reliability", digest('3'), digest('c')),
+    ];
+    let task_pairs = tasks
+        .iter()
+        .map(|(task_id, _, comparison)| ((*task_id).to_string(), comparison.clone()))
+        .collect::<Vec<_>>();
+    let task_set = task_set_digest(&task_pairs);
+    let context_digest = digest('4');
+    let stage_manifest_digest = digest('f');
+    let cell_identity = (
+        task_set.as_str(),
+        "order-cluster",
+        context_digest.as_str(),
+        stage_manifest_digest.as_str(),
+    );
+    let mut snapshots = Vec::new();
+
+    for (name, order) in [
+        ("reliability-first", [2usize, 0, 1]),
+        ("quality-first", [0usize, 1, 2]),
+    ] {
+        let db = std::env::temp_dir().join(format!(
+            "crucible-harbor-order-{name}-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&db);
+        let roots = [
+            cell_task_root(
+                &source,
+                &format!("{name}-quality-a"),
+                "order-cell",
+                "controlled_raw",
+                (tasks[0].0, &tasks[0].1, &tasks[0].2),
+                cell_identity,
+            ),
+            cell_task_root(
+                &source,
+                &format!("{name}-quality-b"),
+                "order-cell",
+                "controlled_raw",
+                (tasks[1].0, &tasks[1].1, &tasks[1].2),
+                cell_identity,
+            ),
+            reliability_cell_task_root(
+                &source,
+                &format!("{name}-reliability"),
+                "order-cell",
+                "controlled_raw",
+                (tasks[2].0, &tasks[2].1, &tasks[2].2),
+                cell_identity,
+            ),
+        ];
+        for index in order {
+            let root = &roots[index];
+            let output = run_ingest(
+                root,
+                &db,
+                &root.join("trial.json"),
+                &root.join("result.json"),
+                Some(&root.join("grader.json")),
+            );
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let conn = Connection::open(&db).unwrap();
+        let attempts = conn
+            .prepare(
+                "SELECT task_id, status, outcome, quality_eligible
+                 FROM eval_attempts ORDER BY task_id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(attempts.len(), 3);
+        assert!(attempts.iter().all(|(_, status, _, _)| matches!(
+            status.as_str(),
+            "completed" | "failed" | "invalid"
+        )));
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM eval_attempt_events WHERE status = 'executing'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            3
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM eval_attempt_events
+                 WHERE status IN ('completed', 'failed', 'invalid')",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            3
+        );
+
+        let cell: (String, i64, i64, i64) = conn
+            .query_row(
+                "SELECT cell_status, n, trusted,
+                        (SELECT COUNT(*) FROM harbor_task_results WHERE run_id = run_records.run_id)
+                 FROM run_records",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(cell, ("invalid".into(), 2, 0, 3));
+
+        let task_rows = conn
+            .prepare(
+                "SELECT task_id, quality_eligible,
+                        COALESCE(reliability_failure_json, '')
+                 FROM harbor_task_results ORDER BY task_id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(task_rows.len(), 3);
+        assert_eq!(
+            task_rows
+                .iter()
+                .filter(|(_, quality_eligible, _)| *quality_eligible != 0)
+                .count(),
+            2
+        );
+        assert_eq!(task_rows[2].0, "reliability");
+        assert_eq!(task_rows[2].1, 0);
+        assert!(!task_rows[2].2.is_empty());
+        snapshots.push((attempts, task_rows));
+
+        for root in roots {
+            let _ = fs::remove_dir_all(root);
+        }
+        let _ = fs::remove_file(db);
+    }
+
+    assert_eq!(snapshots[0], snapshots[1]);
 }

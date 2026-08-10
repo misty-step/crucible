@@ -1,12 +1,28 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+use std::ffi::CString;
+#[cfg(unix)]
+use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::sync::mpsc;
+#[cfg(unix)]
+use std::thread;
+#[cfg(unix)]
+use std::time::Duration;
+
 use rusqlite::{params, Connection};
 use serde_json::{Map, Value};
 
-use super::artifacts::{cas_path, copy_cas_object, hash_file};
+use super::artifacts::{cas_path, copy_cas_object, hash_file, verify_artifact_references};
 use super::maintenance::{
-    backup_stage_path, install_restore_targets_selected, load_backup, BackupManifest,
+    backup_stage_path, install_restore_targets_selected,
+    install_restore_targets_selected_with_hook, load_backup, BackupManifest,
 };
 use super::model::{definition_material, validate_terminal, ManifestDefinition};
 use super::*;
@@ -649,6 +665,70 @@ fn reconciled_lost_record_matches_failure_columns() {
 }
 
 #[test]
+fn execution_claim_refreshes_reconciliation_freshness() {
+    let root = scratch("reconcile-claim-freshness");
+    let db = root.join("ledger.sqlite");
+    let active = registration(&root);
+    let mut stale = active.clone();
+    stale.identity.attempt_id = "attempt-2".to_string();
+    stale.identity.idempotency_key = "key-2".to_string();
+    register_attempt(&db, &active).unwrap();
+    register_attempt(&db, &stale).unwrap();
+
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE eval_attempts SET updated_at_unix_ms = 0 WHERE attempt_id IN (?1, ?2)",
+        params![active.identity.attempt_id, stale.identity.attempt_id],
+    )
+    .unwrap();
+    drop(conn);
+
+    let claimed = register_and_claim_attempt(&db, &active).unwrap();
+    assert!(claimed.execution_claimed);
+    let conn = Connection::open(&db).unwrap();
+    let (updated_at, executing_at): (i64, i64) = conn
+        .query_row(
+            "SELECT a.updated_at_unix_ms, e.created_at_unix_ms
+             FROM eval_attempts AS a
+             JOIN eval_attempt_events AS e ON e.attempt_id = a.attempt_id
+             WHERE a.attempt_id = ?1 AND e.status = 'executing'",
+            params![active.identity.attempt_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(updated_at > 0);
+    assert_eq!(updated_at, executing_at);
+    drop(conn);
+
+    assert_eq!(reconcile_stale_attempts(&db, updated_at - 1).unwrap(), 1);
+    let conn = Connection::open(&db).unwrap();
+    let (active_status, active_executing): (String, i64) = conn
+        .query_row(
+            "SELECT status,
+                    (SELECT COUNT(*) FROM eval_attempt_events
+                     WHERE attempt_id = ?1 AND status = 'executing')
+             FROM eval_attempts WHERE attempt_id = ?1",
+            params![active.identity.attempt_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let (stale_status, stale_executing): (String, i64) = conn
+        .query_row(
+            "SELECT status,
+                    (SELECT COUNT(*) FROM eval_attempt_events
+                     WHERE attempt_id = ?1 AND status = 'executing')
+             FROM eval_attempts WHERE attempt_id = ?1",
+            params![stale.identity.attempt_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(active_status, "registered");
+    assert_eq!(active_executing, 1);
+    assert_eq!(stale_status, "lost");
+    assert_eq!(stale_executing, 0);
+}
+
+#[test]
 fn stale_reconciliation_skips_row_when_conditional_update_changes_nothing() {
     let root = scratch("reconcile-concurrent-terminal");
     let db = root.join("ledger.sqlite");
@@ -806,6 +886,121 @@ fn zero_artifact_finalization_does_not_require_source_root() {
     let finalized = finalize_attempt(&db, &registration, &outcome, &source_root).unwrap();
     assert!(!finalized.reused);
     assert!(finalized.artifacts.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn blocked_artifact_staging_does_not_hold_writer_lock() {
+    let root = scratch("staging-writer-lock");
+    let db = root.join("ledger.sqlite");
+    let fifo = root.join("evidence.fifo");
+    let fifo_name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0);
+
+    let registration = registration(&root);
+    register_attempt(&db, &registration).unwrap();
+    let mut outcome = completed(&root);
+    outcome.artifacts[0].path = PathBuf::from("evidence.fifo");
+
+    let finalize_db = db.clone();
+    let finalize_root = root.clone();
+    let finalize_registration = registration.clone();
+    let finalizer = thread::spawn(move || {
+        finalize_attempt(
+            &finalize_db,
+            &finalize_registration,
+            &outcome,
+            &finalize_root,
+        )
+    });
+    thread::sleep(Duration::from_millis(100));
+
+    let mut concurrent = registration.clone();
+    concurrent.identity.attempt_id = "attempt-2".to_string();
+    concurrent.identity.idempotency_key = "key-2".to_string();
+    let concurrent_db = db.clone();
+    let (sender, receiver) = mpsc::channel();
+    let registrar = thread::spawn(move || {
+        sender
+            .send(register_attempt(&concurrent_db, &concurrent))
+            .unwrap();
+    });
+    let concurrent_result = receiver.recv_timeout(Duration::from_millis(750));
+
+    let mut writer = OpenOptions::new().write(true).open(&fifo).unwrap();
+    writer.write_all(b"durable evidence").unwrap();
+    drop(writer);
+    let finalized = finalizer.join().unwrap().unwrap();
+    registrar.join().unwrap();
+    assert!(
+        concurrent_result.is_ok(),
+        "registration blocked while another attempt staged a FIFO artifact"
+    );
+    assert!(!finalized.reused);
+    let registered = concurrent_result.unwrap().unwrap();
+    assert_eq!(registered.attempt_id, "attempt-2");
+}
+
+#[cfg(unix)]
+#[test]
+fn same_digest_rollback_republishes_private_stage_for_winner() {
+    let root = scratch("same-digest-rollback");
+    let db = root.join("ledger.sqlite");
+    let fifo = root.join("evidence.fifo");
+    let fifo_name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0);
+
+    let first_registration = registration(&root);
+    register_attempt(&db, &first_registration).unwrap();
+    let mut second_registration = first_registration.clone();
+    second_registration.identity.attempt_id = "attempt-2".to_string();
+    second_registration.identity.idempotency_key = "key-2".to_string();
+    register_attempt(&db, &second_registration).unwrap();
+
+    let first_outcome = completed(&root);
+    let mut second_outcome = first_outcome.clone();
+    second_outcome.artifacts[0].path = PathBuf::from("evidence.fifo");
+    let (published_sender, published_receiver) = mpsc::channel();
+    let (release_sender, release_receiver) = mpsc::channel();
+    let first_db = db.clone();
+    let first_root = root.clone();
+    let first_thread = thread::spawn(move || {
+        finalize_attempt_with(
+            &first_db,
+            &first_registration,
+            &first_outcome,
+            &first_root,
+            move |_| {
+                published_sender.send(()).unwrap();
+                release_receiver.recv().unwrap();
+                Err(anyhow::anyhow!("forced rollback"))
+            },
+        )
+    });
+    published_receiver
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+
+    let second_db = db.clone();
+    let second_root = root.clone();
+    let second_thread = thread::spawn(move || {
+        finalize_attempt(
+            &second_db,
+            &second_registration,
+            &second_outcome,
+            &second_root,
+        )
+    });
+    let mut writer = OpenOptions::new().write(true).open(&fifo).unwrap();
+    writer.write_all(b"durable evidence").unwrap();
+    drop(writer);
+    thread::sleep(Duration::from_millis(100));
+    release_sender.send(()).unwrap();
+
+    let first_error = first_thread.join().unwrap().unwrap_err();
+    assert!(first_error.to_string().contains("forced rollback"));
+    let second = second_thread.join().unwrap().unwrap();
+    verify_artifact_references(&artifacts_root(&db), &second.artifacts).unwrap();
 }
 
 #[test]
@@ -1042,6 +1237,72 @@ fn restore_rolls_back_first_install_when_database_install_fails() {
     assert!(error.to_string().contains("installing restored database"));
     assert!(!artifacts.exists());
     assert!(db_target.is_dir());
+    assert!(!db_stage.exists());
+    assert!(!artifacts_stage.exists());
+}
+
+#[test]
+fn restore_database_target_race_preserves_concurrent_winner() {
+    let root = scratch("restore-database-target-race");
+    let db_stage = root.join("db-stage");
+    let artifacts_stage = root.join("artifacts-stage");
+    let staged_db = db_stage.join("ledger.sqlite");
+    let staged_artifacts = artifacts_stage.join("artifacts");
+    let db_target = root.join("ledger.sqlite");
+    let artifacts_target = root.join("artifacts");
+    fs::create_dir_all(&db_stage).unwrap();
+    fs::create_dir_all(&staged_artifacts).unwrap();
+    fs::write(&staged_db, b"restored database").unwrap();
+    let error = install_restore_targets_selected_with_hook(
+        &staged_db,
+        &staged_artifacts,
+        &db_target,
+        &artifacts_target,
+        true,
+        false,
+        || fs::write(&db_target, b"concurrent winner").unwrap(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("installing restored database"));
+    assert_eq!(fs::read(&db_target).unwrap(), b"concurrent winner");
+    assert!(!artifacts_target.exists());
+    assert!(!db_stage.exists());
+    assert!(!artifacts_stage.exists());
+}
+
+#[test]
+fn restore_artifact_target_race_preserves_concurrent_winner() {
+    let root = scratch("restore-artifact-target-race");
+    let db_stage = root.join("db-stage");
+    let artifacts_stage = root.join("artifacts-stage");
+    let staged_db = db_stage.join("ledger.sqlite");
+    let staged_artifacts = artifacts_stage.join("artifacts");
+    let db_target = root.join("ledger.sqlite");
+    let artifacts_target = root.join("artifacts");
+    fs::create_dir_all(&db_stage).unwrap();
+    fs::create_dir_all(&staged_artifacts).unwrap();
+    fs::write(&staged_db, b"restored database").unwrap();
+    let error = install_restore_targets_selected_with_hook(
+        &staged_db,
+        &staged_artifacts,
+        &db_target,
+        &artifacts_target,
+        false,
+        true,
+        || {
+            fs::create_dir(&artifacts_target).unwrap();
+            fs::write(artifacts_target.join("winner"), b"concurrent winner").unwrap();
+        },
+    )
+    .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("creating restored artifact root"));
+    assert_eq!(
+        fs::read(artifacts_target.join("winner")).unwrap(),
+        b"concurrent winner"
+    );
+    assert!(!db_target.exists());
     assert!(!db_stage.exists());
     assert!(!artifacts_stage.exists());
 }

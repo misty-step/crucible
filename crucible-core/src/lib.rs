@@ -144,9 +144,9 @@ pub use grade::{
     LINE_TOLERANCE,
 };
 pub use harbor_exchange::{
-    harbor_outcome, harbor_reliability_policy, harbor_reward, harbor_task_result_to_exchange,
-    validate_harbor_trial_identity, HarborOutcome, HarborReliability, HarborReliabilityPolicy,
-    HarborReward, HARBOR_TRIAL_RECEIPT_SCHEMA,
+    harbor_outcome, harbor_reliability_is_runtime, harbor_reliability_policy, harbor_reward,
+    harbor_task_result_to_exchange, validate_harbor_trial_identity, HarborOutcome,
+    HarborReliability, HarborReliabilityPolicy, HarborReward, HARBOR_TRIAL_RECEIPT_SCHEMA,
 };
 pub use import::{
     parse_promptfoo_config, project_promptfoo, PromptfooAssertion, PromptfooConfig,

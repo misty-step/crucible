@@ -130,6 +130,28 @@ pub fn harbor_reliability_policy(code: &str) -> Option<HarborReliabilityPolicy> 
     }
 }
 
+/// Classify whether a Harbor reliability policy represents runtime work.
+pub fn harbor_reliability_is_runtime(class: &str, code: &str, retryable: bool) -> bool {
+    matches!(class, "timeout" | "execution" | "runtime")
+        || (class == "provider" && retryable)
+        || matches!(
+            code,
+            "adapter_timeout"
+                | "harbor_timeout"
+                | "harbor_execution_failed"
+                | "harbor_job_setup_failed"
+                | "harbor_spawn_failed"
+                | "harbor_status_failed"
+                | "harbor_output_failed"
+                | "harbor_process_failed"
+                | "harbor_trial_missing"
+                | "harbor_trial_evidence_unreadable"
+                | "provider_request_failed"
+                | "provider_rate_limited"
+                | "max_turns_exceeded"
+        )
+}
+
 /// Resolve Harbor's named or sole verifier reward with one bounded policy.
 pub fn harbor_reward(trial: &Value) -> Result<HarborReward, String> {
     let rewards = trial

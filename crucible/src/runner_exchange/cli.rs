@@ -1,4 +1,5 @@
 use super::*;
+use crate::run_store::ledger::is_terminal_status;
 use std::sync::atomic::{AtomicU64, Ordering};
 static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -112,13 +113,6 @@ where
         ));
     }
     finish_and_emit(request, result, finish)
-}
-
-fn is_terminal_status(status: &str) -> bool {
-    matches!(
-        status,
-        "completed" | "failed" | "invalid" | "cancelled" | "lost"
-    )
 }
 
 fn finish_and_emit<F>(

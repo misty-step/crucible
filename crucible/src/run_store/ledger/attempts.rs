@@ -2,16 +2,16 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
-use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::Value;
 
 use super::artifacts::{
-    artifacts_root, cleanup_created_objects, ingest_artifacts, verify_artifact_references,
-    CreatedCasObject,
+    artifacts_root, cleanup_created_objects, ingest_artifacts, publish_staged_objects,
+    remove_staged_objects, verify_artifact_references, CreatedCasObject,
 };
 use super::model::{
-    bool_i64, canonical_json, definition_material, digest_uri, i64_from_u64, normalize_digest,
-    treatment_material, validate_identity, validate_terminal, ArtifactReference,
+    bool_i64, canonical_json, definition_material, digest_uri, i64_from_u64, is_terminal_status,
+    normalize_digest, treatment_material, validate_identity, validate_terminal, ArtifactReference,
     AttemptRegistration, FinalizedAttempt, NormalizedDefinition, RegisteredAttempt,
     RequestedTreatment, TerminalOutcome,
 };
@@ -381,6 +381,10 @@ fn claim_execution_tx(
             now,
         ],
     )?;
+    tx.execute(
+        "UPDATE eval_attempts SET updated_at_unix_ms = ?1 WHERE attempt_id = ?2",
+        params![now, registration.identity.attempt_id],
+    )?;
     registered.execution_claimed = true;
     Ok(())
 }
@@ -610,10 +614,7 @@ fn terminal_update_tx(
             registration.identity.attempt_id
         )
     }
-    if matches!(
-        existing_status.as_str(),
-        "completed" | "failed" | "invalid" | "cancelled" | "lost"
-    ) {
+    if is_terminal_status(existing_status.as_str()) {
         if existing_digest == record_digest {
             return Ok(FinalizedAttempt {
                 attempt_id: registration.identity.attempt_id.clone(),
@@ -746,33 +747,36 @@ where
     F: FnMut(&Transaction<'_>) -> Result<()>,
 {
     validate_terminal(outcome)?;
-    let mut conn = open_initialized(db_path)?;
-    let mut created = Vec::<CreatedCasObject>::new();
-    let result = (|| -> Result<FinalizedAttempt> {
+    let read_conn =
+        rusqlite::Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("opening registered attempt ledger {}", db_path.display()))?;
+    read_conn
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .context("setting registered attempt read timeout")?;
+    let existing_status: Option<String> = read_conn
+        .query_row(
+            "SELECT status FROM eval_attempts WHERE attempt_id = ?1",
+            params![registration.identity.attempt_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if existing_status.as_deref().is_some_and(is_terminal_status) {
+        let references = query_artifact_references(&read_conn, &registration.identity.attempt_id)?;
+        verify_artifact_references(&artifacts_root(db_path), &references)?;
+        drop(read_conn);
+        let mut conn = open_initialized(db_path)?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .context("begin terminal attempt transaction")?;
-        let existing_status: Option<String> = tx
-            .query_row(
-                "SELECT status FROM eval_attempts WHERE attempt_id = ?1",
-                params![registration.identity.attempt_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if existing_status.as_deref().is_some_and(|status| {
-            matches!(
-                status,
-                "completed" | "failed" | "invalid" | "cancelled" | "lost"
-            )
-        }) {
-            let references = query_artifact_references(&tx, &registration.identity.attempt_id)?;
-            verify_artifact_references(&artifacts_root(db_path), &references)?;
-            let result =
-                terminal_update_tx(&tx, registration, outcome, &references, now_unix_ms()?)?;
-            after_terminal_update(&tx)?;
-            tx.commit().context("commit terminal replay")?;
-            return Ok(result);
-        }
+        let result = terminal_update_tx(&tx, registration, outcome, &references, now_unix_ms()?)?;
+        after_terminal_update(&tx)?;
+        tx.commit().context("commit terminal replay")?;
+        return Ok(result);
+    }
+    drop(read_conn);
+
+    let mut created = Vec::<CreatedCasObject>::new();
+    let result = (|| -> Result<FinalizedAttempt> {
         let (references, mut missing) = ingest_artifacts(
             source_root,
             &artifacts_root(db_path),
@@ -781,9 +785,15 @@ where
         )?;
         let mut outcome = outcome.clone();
         outcome.missing_artifacts.append(&mut missing);
+        let mut conn = open_initialized(db_path)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("begin terminal attempt transaction")?;
+        publish_staged_objects(&mut created)?;
         let result = terminal_update_tx(&tx, registration, &outcome, &references, now_unix_ms()?)?;
         after_terminal_update(&tx)?;
         tx.commit().context("commit terminal attempt")?;
+        remove_staged_objects(&created)?;
         Ok(result)
     })();
     match result {

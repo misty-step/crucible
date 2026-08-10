@@ -209,12 +209,12 @@ fn harbor_terminal_outcome(
             .get("retryable")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(policy.retryable);
-        outcome.status = if crate::runner_exchange::harbor_reliability_is_runtime(policy, retryable)
-        {
-            "failed".to_string()
-        } else {
-            "invalid".to_string()
-        };
+        outcome.status =
+            if crucible_core::harbor_reliability_is_runtime(policy.class, policy.code, retryable) {
+                "failed".to_string()
+            } else {
+                "invalid".to_string()
+            };
         outcome.outcome = "unknown".to_string();
         outcome.quality_eligible = false;
         outcome.failure_class = Some(policy.class.to_string());
@@ -863,7 +863,7 @@ fn readable_harbor_files(root: &Path) -> Vec<String> {
             };
             if file_type.is_dir() {
                 walk(&path, files);
-            } else if file_type.is_file() && std::fs::read(&path).is_ok() {
+            } else if file_type.is_file() && std::fs::File::open(&path).is_ok() {
                 files.push(path.display().to_string());
             }
         }
@@ -890,8 +890,8 @@ fn harbor_reliability_result(
     let code = policy.code;
     let retryable = policy.retryable;
     let run_dir = harbor_job_dir(jobs_root, &task.task_id)?;
-    let trial_dir = run_dir.join("_census-reliability");
-    std::fs::create_dir_all(&trial_dir)
+    let failure_dir = run_dir.join(format!("_census-reliability-{}", harbor_execution_id()));
+    std::fs::create_dir_all(&failure_dir)
         .with_context(|| format!("creating reliability evidence for task {:?}", task.task_id))?;
     let message = message.into();
     let result_json = serde_json::json!({
@@ -903,12 +903,10 @@ fn harbor_reliability_result(
             "reliability_code": code,
         },
     });
-    write_json(&trial_dir.join("result.json"), &result_json)?;
-    let log_path = run_dir.join("harbor-run.log");
-    if !log_path.exists() {
-        std::fs::write(&log_path, format!("reliability_code={code}\n{message}\n"))
-            .with_context(|| format!("writing Harbor reliability log {}", log_path.display()))?;
-    }
+    write_json(&failure_dir.join("result.json"), &result_json)?;
+    let log_path = failure_dir.join("harbor-run.log");
+    std::fs::write(&log_path, format!("reliability_code={code}\n{message}\n"))
+        .with_context(|| format!("writing Harbor reliability log {}", log_path.display()))?;
     Ok(HarborTaskResult {
         task_id: task.task_id.clone(),
         task_dir: task_dir.display().to_string(),
@@ -922,7 +920,7 @@ fn harbor_reliability_result(
         ),
         latency_ms,
         verifier_summary: None,
-        artifacts: readable_harbor_files(&run_dir),
+        artifacts: readable_harbor_files(&failure_dir),
         evidence_json: result_json,
     })
 }
@@ -1216,8 +1214,8 @@ fn ensure_harbor_trial_evidence_readable(trial_dir: &Path) -> anyhow::Result<()>
     ] {
         let path = trial_dir.join(relative);
         if path.exists() {
-            std::fs::read(&path).with_context(|| {
-                format!("trial_evidence_unreadable: reading {}", path.display())
+            std::fs::File::open(&path).with_context(|| {
+                format!("trial_evidence_unreadable: opening {}", path.display())
             })?;
         }
     }
@@ -1495,5 +1493,60 @@ mod tests {
             .artifacts
             .iter()
             .all(|artifact| artifact.cas_uri.starts_with("cas://sha256/")));
+    }
+    #[test]
+    fn pre_execution_failure_uses_attempt_owned_evidence_only() {
+        let root = scratch("reused-output");
+        let jobs_root = root.join("harbor-jobs");
+        let task = HarborTaskSpec {
+            task_id: "task".to_string(),
+            task_dir: "task".to_string(),
+        };
+        let run_dir = harbor_job_dir(&jobs_root, &task.task_id).expect("Harbor job path");
+        std::fs::create_dir_all(&run_dir).expect("prior Harbor output");
+        let stale = run_dir.join("prior-output.txt");
+        std::fs::write(&stale, "previous attempt").expect("stale output");
+
+        let result = harbor_reliability_result(
+            &harbor_config(),
+            &task,
+            Path::new("task"),
+            &jobs_root,
+            "harbor_spawn_failed",
+            "fake Harbor was unavailable",
+            0,
+        )
+        .expect("reliability result");
+        assert!(stale.exists(), "unrelated prior output must survive");
+        assert!(result
+            .artifacts
+            .iter()
+            .all(|path| !path.ends_with("prior-output.txt")));
+        assert!(result
+            .artifacts
+            .iter()
+            .all(|path| path.contains("_census-reliability-harbor-exec-")));
+        assert_eq!(result.artifacts.len(), 2);
+    }
+
+    #[test]
+    fn readable_harbor_files_opens_sparse_files_without_buffering() {
+        let root = scratch("sparse-readable");
+        let verifier = root.join("verifier");
+        std::fs::create_dir_all(&verifier).expect("verifier directory");
+        let path = verifier.join("test-stdout.txt");
+        let file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .expect("sparse file");
+        file.set_len(1u64 << 40).expect("sparse file length");
+        drop(file);
+
+        ensure_harbor_trial_evidence_readable(&root).expect("sparse evidence open");
+        assert_eq!(
+            readable_harbor_files(&root),
+            vec![path.display().to_string()]
+        );
     }
 }

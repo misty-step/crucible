@@ -27,7 +27,8 @@ pub use model::{
 };
 
 pub(crate) use artifacts::{
-    artifacts_root, cleanup_created_objects, stage_artifacts, CreatedCasObject,
+    artifacts_root, cleanup_created_objects, publish_staged_objects, remove_staged_objects,
+    stage_artifacts, CreatedCasObject,
 };
 pub(crate) use attempts::{
     finalize_attempt, finalize_attempt_with, import_terminal_attempt, register_and_claim_attempt,
@@ -35,7 +36,7 @@ pub(crate) use attempts::{
 };
 pub(crate) use import::import_manifest;
 pub(crate) use maintenance::{backup, reconcile_stale_attempts, restore, verify};
-pub(crate) use model::{canonical_json, init_schema};
+pub(crate) use model::{canonical_json, init_schema, is_terminal_status};
 pub(crate) use query::{
     list_attempts, query_artifact_references, resolve_artifact_uri, show_attempt,
 };

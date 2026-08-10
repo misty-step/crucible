@@ -15,15 +15,24 @@ use rusqlite::{params, Connection, TransactionBehavior};
 #[derive(Debug)]
 pub(crate) struct CreatedCasObject {
     digest: String,
-    path: PathBuf,
+    size_bytes: u64,
+    staged_path: PathBuf,
+    canonical_path: PathBuf,
+    canonical_created: bool,
 }
 
 #[derive(Debug)]
 struct CasCopy {
     digest: String,
     size_bytes: u64,
-    path: PathBuf,
-    created: bool,
+}
+
+#[derive(Debug)]
+struct StagedCasObject {
+    digest: String,
+    size_bytes: u64,
+    staged_path: PathBuf,
+    canonical_path: PathBuf,
 }
 
 fn validate_relative_path(path: &Path, field: &str) -> Result<()> {
@@ -139,11 +148,8 @@ fn copy_cas_object_with_status(
         return Ok(CasCopy {
             digest: actual,
             size_bytes: size,
-            path: object,
-            created: false,
         });
     }
-
     let (tmp, mut output) = loop {
         let nonce = CAS_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp = object.with_file_name(format!(
@@ -167,7 +173,7 @@ fn copy_cas_object_with_status(
         output.sync_all()?;
         drop(output);
         verify_object(&tmp, &actual, size)?;
-        let created = match fs::hard_link(&tmp, &object) {
+        match fs::hard_link(&tmp, &object) {
             Ok(()) => {
                 if let Some(parent) = object.parent() {
                     if let Err(error) = sync_directory(parent) {
@@ -175,51 +181,160 @@ fn copy_cas_object_with_status(
                         return Err(error);
                     }
                 }
-                true
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 verify_object(&object, &actual, size)?;
-                false
             }
             Err(error) => {
                 return Err(error)
                     .with_context(|| format!("installing CAS object {}", object.display()))
             }
-        };
+        }
         Ok(CasCopy {
             digest: actual,
             size_bytes: size,
-            path: object,
-            created,
         })
     })();
     let _ = fs::remove_file(&tmp);
     result
 }
 
-fn reuse_cas_object(
+fn stage_cas_object(
+    source: &Path,
+    root: &Path,
+    expected_digest: Option<&str>,
+    expected_size: Option<u64>,
+) -> Result<StagedCasObject> {
+    let expected_digest = expected_digest
+        .map(|value| normalize_digest(value, "artifact sha256"))
+        .transpose()?;
+    let staging_root = root.join(".stage");
+    fs::create_dir_all(&staging_root)
+        .with_context(|| format!("creating CAS staging directory {}", staging_root.display()))?;
+    let (staged_path, mut output) = loop {
+        let nonce = CAS_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = staging_root.join(format!("{}-{nonce}.stage", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(output) => break (path, output),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("creating CAS staging object {}", path.display()))
+            }
+        }
+    };
+    let result = (|| -> Result<(String, u64, PathBuf)> {
+        let mut input =
+            File::open(source).with_context(|| format!("opening artifact {}", source.display()))?;
+        let mut hasher = Sha256::new();
+        let mut size = 0_u64;
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            let read = input.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            output.write_all(&buffer[..read])?;
+            size = size
+                .checked_add(u64::try_from(read).context("artifact size exceeds u64")?)
+                .context("artifact size overflows u64")?;
+        }
+        output.flush()?;
+        output.sync_all()?;
+        drop(output);
+        let actual = format!("{:x}", hasher.finalize());
+        if let Some(expected) = expected_digest.as_deref() {
+            if actual != expected {
+                bail!(
+                    "artifact {} digest mismatch: expected {expected}, got {actual}",
+                    source.display()
+                )
+            }
+        }
+        if let Some(expected) = expected_size {
+            if expected != size {
+                bail!(
+                    "artifact {} size mismatch: expected {expected}, got {size}",
+                    source.display()
+                )
+            }
+        }
+        verify_object(&staged_path, &actual, size)?;
+        let canonical_path = cas_path(root, &actual)?;
+        if let Some(parent) = canonical_path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("creating CAS directory {}", parent.display()))?;
+        }
+        Ok((actual, size, canonical_path))
+    })();
+    match result {
+        Ok((digest, size_bytes, canonical_path)) => Ok(StagedCasObject {
+            digest,
+            size_bytes,
+            staged_path,
+            canonical_path,
+        }),
+        Err(error) => {
+            let _ = fs::remove_file(&staged_path);
+            Err(error)
+        }
+    }
+}
+
+fn stage_existing_cas_object(
     root: &Path,
     expected_digest: &str,
     expected_size: Option<u64>,
-) -> Result<(String, u64)> {
+) -> Result<StagedCasObject> {
     let expected = normalize_digest(expected_digest, "artifact sha256")?;
-    let object = cas_path(root, &expected)?;
-    let (actual, size) = hash_file(&object)
-        .with_context(|| format!("opening canonical CAS object {}", object.display()))?;
+    let canonical_path = cas_path(root, &expected)?;
+    let (actual, size) = hash_file(&canonical_path)
+        .with_context(|| format!("opening canonical CAS object {}", canonical_path.display()))?;
     if actual != expected {
         bail!(
             "CAS object {} is corrupt (expected sha256:{expected}, got sha256:{actual})",
-            object.display()
+            canonical_path.display()
         )
     }
-    if expected_size.is_some_and(|expected_size| expected_size != size) {
+    if expected_size.is_some_and(|value| value != size) {
         bail!(
             "CAS object {} has unexpected size {size} (expected {})",
-            object.display(),
+            canonical_path.display(),
             expected_size.unwrap()
         )
     }
-    Ok((expected, size))
+    let staged_path = loop {
+        let nonce = CAS_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = canonical_path.with_file_name(format!(
+            ".{}-{}-{nonce}.stage",
+            &expected[2..],
+            std::process::id()
+        ));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(output) => {
+                drop(output);
+                let _ = fs::remove_file(&path);
+                break path;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("creating CAS staging object {}", path.display()))
+            }
+        }
+    };
+    if let Err(error) = fs::hard_link(&canonical_path, &staged_path) {
+        let _ = fs::remove_file(&staged_path);
+        return Err(error)
+            .with_context(|| format!("staging canonical CAS object {}", canonical_path.display()));
+    }
+    Ok(StagedCasObject {
+        digest: expected,
+        size_bytes: size,
+        staged_path,
+        canonical_path,
+    })
 }
 pub(super) fn verify_artifact_references(
     cas_root: &Path,
@@ -288,35 +403,30 @@ pub(super) fn ingest_artifacts(
         validate_relative_path(&artifact.path, "artifact path")?;
         let source = source_root_path.join(&artifact.path);
         let source_name = artifact.path.to_string_lossy().into_owned();
-        let copied = match fs::canonicalize(&source) {
+        let staged = match fs::canonicalize(&source) {
             Ok(resolved) => {
                 if let Some(root) = canonical_source_root.as_deref() {
                     if !resolved.starts_with(root) {
                         bail!("artifact {} escapes source root", artifact.path.display())
                     }
                 }
-                let copied = copy_cas_object_with_status(
+                Some(stage_cas_object(
                     &resolved,
                     cas_root,
                     artifact.expected_sha256.as_deref(),
                     None,
-                )?;
-                if copied.created {
-                    created.push(CreatedCasObject {
-                        digest: copied.digest.clone(),
-                        path: copied.path.clone(),
-                    });
-                }
-                Some((copied.digest, copied.size_bytes))
+                )?)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if let Some(expected) = artifact.expected_sha256.as_deref() {
-                    Some(reuse_cas_object(cas_root, expected, None).with_context(|| {
-                        format!(
-                            "reusing CAS artifact {expected} for missing source {}",
-                            source.display()
-                        )
-                    })?)
+                    Some(
+                        stage_existing_cas_object(cas_root, expected, None).with_context(|| {
+                            format!(
+                                "reusing CAS artifact {expected} for missing source {}",
+                                source.display()
+                            )
+                        })?,
+                    )
                 } else if !artifact.required {
                     missing.push(MissingArtifact {
                         kind: artifact.kind.clone(),
@@ -331,13 +441,22 @@ pub(super) fn ingest_artifacts(
             }
             Err(error) => {
                 return Err(error)
-                    .with_context(|| format!("resolving artifact {}", source.display()))
+                    .with_context(|| format!("resolving artifact {}", source.display()));
             }
         };
-        if let Some((sha256, size_bytes)) = copied {
+        if let Some(staged) = staged {
+            let digest = staged.digest.clone();
+            let size_bytes = staged.size_bytes;
+            created.push(CreatedCasObject {
+                digest: staged.digest,
+                size_bytes,
+                staged_path: staged.staged_path,
+                canonical_path: staged.canonical_path,
+                canonical_created: false,
+            });
             references.push(artifact_reference(
                 artifact,
-                sha256,
+                digest,
                 size_bytes,
                 source_name,
             ));
@@ -354,7 +473,7 @@ pub(crate) fn artifacts_root(db_path: &Path) -> PathBuf {
         .join("crucible-artifacts")
 }
 
-/// Stage report artifacts while the caller's immediate SQLite transaction is open.
+/// Stage report artifacts before the caller opens its SQLite writer transaction.
 pub(crate) fn stage_artifacts(
     db_path: &Path,
     paths: &[ArtifactPath],
@@ -368,33 +487,82 @@ pub(crate) fn stage_artifacts(
         .map(|artifact| {
             let source = fs::canonicalize(&artifact.path)
                 .with_context(|| format!("resolving artifact {}", artifact.path.display()))?;
-            let copied = copy_cas_object_with_status(
+            let staged = stage_cas_object(
                 &source,
                 &cas_root,
                 artifact.expected_sha256.as_deref(),
                 None,
             )?;
-            if copied.created {
-                created.push(CreatedCasObject {
-                    digest: copied.digest.clone(),
-                    path: copied.path.clone(),
-                });
-            }
+            let digest = staged.digest.clone();
+            let size_bytes = staged.size_bytes;
+            created.push(CreatedCasObject {
+                digest: staged.digest,
+                size_bytes,
+                staged_path: staged.staged_path,
+                canonical_path: staged.canonical_path,
+                canonical_created: false,
+            });
             Ok(artifact_reference(
                 artifact,
-                copied.digest,
-                copied.size_bytes,
+                digest,
+                size_bytes,
                 artifact.path.display().to_string(),
             ))
         })
         .collect()
 }
 
-/// Remove only objects created by this operation that lack a durable ledger row.
+/// Publish private stages while the caller's short writer transaction is open.
+pub(crate) fn publish_staged_objects(created: &mut [CreatedCasObject]) -> Result<()> {
+    for object in created {
+        match fs::hard_link(&object.staged_path, &object.canonical_path) {
+            Ok(()) => {
+                object.canonical_created = true;
+                if let Some(parent) = object.canonical_path.parent() {
+                    sync_directory(parent)?;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                verify_object(&object.canonical_path, &object.digest, object.size_bytes)?;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("publishing CAS object {}", object.canonical_path.display())
+                })
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_staged_objects(created: &[CreatedCasObject]) -> Result<()> {
+    for object in created {
+        match fs::remove_file(&object.staged_path) {
+            Ok(()) => {
+                if let Some(parent) = object.staged_path.parent() {
+                    sync_directory(parent)?;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "removing CAS staging object {}",
+                        object.staged_path.display()
+                    )
+                })
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Remove private stages and unreferenced canonical objects created by this operation.
 pub(crate) fn cleanup_created_objects(db_path: &Path, created: &[CreatedCasObject]) -> Result<()> {
     if created.is_empty() {
         return Ok(());
     }
+    remove_staged_objects(created)?;
     let mut conn = Connection::open(db_path)
         .with_context(|| format!("opening ledger for CAS cleanup {}", db_path.display()))?;
     conn.busy_timeout(std::time::Duration::from_secs(5))
@@ -403,6 +571,9 @@ pub(crate) fn cleanup_created_objects(db_path: &Path, created: &[CreatedCasObjec
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .context("begin CAS cleanup transaction")?;
     for object in created {
+        if !object.canonical_created {
+            continue;
+        }
         let referenced: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM eval_artifacts WHERE sha256 = ?1)",
             params![object.digest],
@@ -411,16 +582,19 @@ pub(crate) fn cleanup_created_objects(db_path: &Path, created: &[CreatedCasObjec
         if referenced {
             continue;
         }
-        match fs::remove_file(&object.path) {
+        match fs::remove_file(&object.canonical_path) {
             Ok(()) => {
-                if let Some(parent) = object.path.parent() {
+                if let Some(parent) = object.canonical_path.parent() {
                     sync_directory(parent)?;
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(error).with_context(|| {
-                    format!("removing unreferenced CAS object {}", object.path.display())
+                    format!(
+                        "removing unreferenced CAS object {}",
+                        object.canonical_path.display()
+                    )
                 })
             }
         }

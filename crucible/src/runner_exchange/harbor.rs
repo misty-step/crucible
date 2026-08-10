@@ -157,31 +157,6 @@ fn classify_infrastructure_error(
     }
     None
 }
-/// Classify whether a canonical Harbor reliability policy represents runtime
-/// work that failed, rather than an invalid or non-runtime receipt.
-pub(crate) fn harbor_reliability_is_runtime(
-    policy: crucible_core::HarborReliabilityPolicy,
-    retryable: bool,
-) -> bool {
-    matches!(policy.class, "timeout" | "execution" | "runtime")
-        || (policy.class == "provider" && retryable)
-        || matches!(
-            policy.code,
-            "adapter_timeout"
-                | "harbor_timeout"
-                | "harbor_execution_failed"
-                | "harbor_job_setup_failed"
-                | "harbor_spawn_failed"
-                | "harbor_status_failed"
-                | "harbor_output_failed"
-                | "harbor_process_failed"
-                | "harbor_trial_missing"
-                | "harbor_trial_evidence_unreadable"
-                | "provider_request_failed"
-                | "provider_rate_limited"
-                | "max_turns_exceeded"
-        )
-}
 
 pub(crate) struct PreparedHarborIngest {
     pub receipt: CanonicalTaskReceipt,
@@ -1181,7 +1156,11 @@ fn direct_harbor_outcome(
         .as_deref()
         .and_then(harbor_reliability_policy)
         .is_some_and(|policy| {
-            harbor_reliability_is_runtime(policy, retryable.unwrap_or(policy.retryable))
+            crucible_core::harbor_reliability_is_runtime(
+                policy.class,
+                policy.code,
+                retryable.unwrap_or(policy.retryable),
+            )
         });
     if receipt.trial_status == "reliability_failure" {
         return TerminalOutcome {
@@ -1267,7 +1246,7 @@ pub(crate) fn ingest_harbor_files(
         &prepared.receipt,
     )?;
     let outcome = direct_harbor_outcome(&request, &result, &prepared.receipt, artifacts);
-    crate::run_store::ledger::register_attempt(db_path, &registration)?;
+    crate::run_store::ledger::register_and_claim_attempt(db_path, &registration)?;
     let mut persisted = None;
     let finalized = match crate::run_store::ledger::finalize_attempt_with(
         db_path,

@@ -7,7 +7,8 @@ use rusqlite::TransactionBehavior;
 use serde_json::Value;
 
 use super::artifacts::{
-    artifacts_root, cleanup_created_objects, ingest_artifacts, CreatedCasObject,
+    artifacts_root, cleanup_created_objects, ingest_artifacts, publish_staged_objects,
+    remove_staged_objects, CreatedCasObject,
 };
 use super::attempts::{import_terminal_attempt, ImportDisposition};
 use super::model::{
@@ -175,9 +176,6 @@ pub(crate) fn import_manifest(
     let mut conn = open_initialized(db_path)?;
     let mut created = Vec::<CreatedCasObject>::new();
     let result = (|| -> Result<ImportReport> {
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .context("begin manifest import")?;
         let mut prepared = Vec::new();
         let mut all_missing = Vec::new();
         let mut artifact_count = 0_usize;
@@ -221,6 +219,10 @@ pub(crate) fn import_manifest(
                 references,
             ));
         }
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("begin manifest import")?;
+        publish_staged_objects(&mut created)?;
         let mut imported = 0;
         let mut reused = 0;
         for (registration, outcome, references) in prepared {
@@ -232,6 +234,7 @@ pub(crate) fn import_manifest(
             }
         }
         tx.commit().context("commit manifest import")?;
+        remove_staged_objects(&created)?;
         Ok(ImportReport {
             schema_version: IMPORT_SCHEMA,
             db: db_path.display().to_string(),

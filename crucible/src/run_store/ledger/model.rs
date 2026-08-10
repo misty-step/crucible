@@ -729,11 +729,15 @@ pub(super) fn validate_identity(identity: &AttemptIdentity) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn validate_terminal(outcome: &TerminalOutcome) -> Result<()> {
-    if !matches!(
-        outcome.status.as_str(),
+pub(crate) fn is_terminal_status(status: &str) -> bool {
+    matches!(
+        status,
         "completed" | "failed" | "invalid" | "cancelled" | "lost"
-    ) {
+    )
+}
+
+pub(super) fn validate_terminal(outcome: &TerminalOutcome) -> Result<()> {
+    if !is_terminal_status(outcome.status.as_str()) {
         bail!("terminal status {:?} is not allowed", outcome.status)
     }
     if !matches!(outcome.outcome.as_str(), "pass" | "fail" | "unknown") {

@@ -132,8 +132,7 @@ pub(crate) use cli::ledger_outcome;
 pub(crate) use cli::{execute_stdio_with, finalize_and_project, ledger_registration};
 pub(crate) use harbor::{
     canonical_agent_allowed_hosts_digest, canonical_agent_kwargs_digest, canonical_task_set_digest,
-    harbor_reliability_is_runtime, ingest_harbor_files, validate_sorted_unique_harbor_hosts,
-    HarborIngestOptions,
+    ingest_harbor_files, validate_sorted_unique_harbor_hosts, HarborIngestOptions,
 };
 pub(crate) use receipt::CanonicalTaskReceipt;
 use receipt::{

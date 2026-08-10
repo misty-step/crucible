@@ -14,8 +14,9 @@ use super::artifacts::{artifacts_root, cas_path, copy_cas_object, hash_file, ver
 use super::attempts::next_event_sequence;
 use super::model::{
     canonical_digest, canonical_json, canonical_value, definition_material, digest_uri,
-    normalize_digest, parse_json, treatment_material, validate_terminal, ArtifactReference,
-    AttemptRecordEnvelope, NormalizedDefinition, RequestedTreatment, TerminalOutcome, VerifyReport,
+    is_terminal_status, normalize_digest, parse_json, treatment_material, validate_terminal,
+    ArtifactReference, AttemptRecordEnvelope, NormalizedDefinition, RequestedTreatment,
+    TerminalOutcome, VerifyReport,
 };
 use super::query::query_artifact_references;
 use super::{BACKUP_SCHEMA, CAS_TEMP_COUNTER, SCHEMA_VERSION};
@@ -188,12 +189,6 @@ fn foreign_key_violations(conn: &Connection) -> Result<Vec<String>> {
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
-fn terminal_status(status: &str) -> bool {
-    matches!(
-        status,
-        "completed" | "failed" | "invalid" | "cancelled" | "lost"
-    )
-}
 
 fn verify_attempt_events(
     conn: &Connection,
@@ -267,14 +262,14 @@ fn verify_attempt_events(
                 }
                 executing_seen = true;
             }
-            status if terminal_status(status) => {
+            status if is_terminal_status(status) => {
                 terminal_seen = true;
                 if status != attempt_status {
                     findings.push(format!(
                         "attempt {attempt_id}: terminal event {event_id} status {status} does not match attempt status {attempt_status}"
                     ));
                 }
-                if terminal_status(attempt_status) {
+                if is_terminal_status(attempt_status) {
                     let matches_attempt = detail
                         .as_ref()
                         .and_then(Value::as_object)
@@ -299,7 +294,7 @@ fn verify_attempt_events(
             )),
         }
     }
-    if terminal_status(attempt_status) && !terminal_seen {
+    if is_terminal_status(attempt_status) && !terminal_seen {
         findings.push(format!(
             "attempt {attempt_id}: terminal attempt has no terminal lifecycle event"
         ));
@@ -616,7 +611,7 @@ fn logical_corruptions(conn: &Connection) -> Result<Vec<String>> {
                     "attempt {attempt_id}: flat record projection does not match eval_attempts"
                 ));
             }
-            if terminal_status(&status) {
+            if is_terminal_status(&status) {
                 if let Err(error) = validate_terminal(&expected_flat) {
                     findings.push(format!(
                         "attempt {attempt_id}: invalid terminal projection: {error:#}"
@@ -1000,13 +995,46 @@ fn normalized_target_path(path: &Path) -> Result<PathBuf> {
     Ok(normalized)
 }
 
-pub(super) fn install_restore_targets_selected(
+fn install_staged_artifact_tree(source: &Path, target: &Path) -> Result<()> {
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let source_path = entry.path();
+        let target_path = target.join(entry.file_name());
+        let metadata = fs::symlink_metadata(&source_path)?;
+        if metadata.file_type().is_symlink() {
+            bail!("staged restore artifacts must not contain symlinks")
+        }
+        if metadata.is_dir() {
+            fs::create_dir(&target_path).with_context(|| {
+                format!(
+                    "creating restored artifact directory {}",
+                    target_path.display()
+                )
+            })?;
+            install_staged_artifact_tree(&source_path, &target_path)?;
+        } else if metadata.is_file() {
+            fs::hard_link(&source_path, &target_path).with_context(|| {
+                format!("installing restored artifact {}", target_path.display())
+            })?;
+            fsync_parent(&target_path)?;
+        } else {
+            bail!(
+                "staged restore artifact {} is not a regular file",
+                source_path.display()
+            )
+        }
+    }
+    Ok(())
+}
+
+fn install_restore_targets_selected_inner<F: FnOnce()>(
     staged_db: &Path,
     staged_artifacts: &Path,
     db_path: &Path,
     artifacts_root: &Path,
     install_db: bool,
     install_artifacts: bool,
+    before_install: F,
 ) -> Result<()> {
     let db_stage = staged_db
         .parent()
@@ -1017,16 +1045,17 @@ pub(super) fn install_restore_targets_selected(
     let mut installed_artifacts = false;
     let mut installed_db = false;
     let result = (|| -> Result<()> {
+        before_install();
         if install_artifacts {
-            fs::rename(staged_artifacts, artifacts_root)
-                .context("installing restored artifact root")?;
-            fsync_parent(artifacts_root)?;
+            fs::create_dir(artifacts_root).context("creating restored artifact root")?;
             installed_artifacts = true;
+            install_staged_artifact_tree(staged_artifacts, artifacts_root)?;
+            fsync_parent(artifacts_root)?;
         }
         if install_db {
-            fs::rename(staged_db, db_path).context("installing restored database")?;
-            fsync_parent(db_path)?;
+            fs::hard_link(staged_db, db_path).context("installing restored database")?;
             installed_db = true;
+            fsync_parent(db_path)?;
         }
         fs::remove_dir_all(db_stage).context("removing database restore staging")?;
         if artifacts_stage != db_stage {
@@ -1058,6 +1087,46 @@ pub(super) fn install_restore_targets_selected(
             Err(error)
         }
     }
+}
+
+pub(super) fn install_restore_targets_selected(
+    staged_db: &Path,
+    staged_artifacts: &Path,
+    db_path: &Path,
+    artifacts_root: &Path,
+    install_db: bool,
+    install_artifacts: bool,
+) -> Result<()> {
+    install_restore_targets_selected_inner(
+        staged_db,
+        staged_artifacts,
+        db_path,
+        artifacts_root,
+        install_db,
+        install_artifacts,
+        || {},
+    )
+}
+
+#[cfg(test)]
+pub(super) fn install_restore_targets_selected_with_hook<F: FnOnce()>(
+    staged_db: &Path,
+    staged_artifacts: &Path,
+    db_path: &Path,
+    artifacts_root: &Path,
+    install_db: bool,
+    install_artifacts: bool,
+    before_install: F,
+) -> Result<()> {
+    install_restore_targets_selected_inner(
+        staged_db,
+        staged_artifacts,
+        db_path,
+        artifacts_root,
+        install_db,
+        install_artifacts,
+        before_install,
+    )
 }
 pub(super) fn restore_stage_paths(db_parent: &Path, artifacts_parent: &Path) -> (PathBuf, PathBuf) {
     let nonce = CAS_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
