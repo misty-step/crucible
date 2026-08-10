@@ -899,19 +899,19 @@ fn runner_exchange_projection_requires_canonical_finalize_and_retries_idempotent
 fn runner_exchange_projection_redacts_nested_sensitive_values() {
     let root = temp_root("ledger-projection-redaction");
     let db = root.join("runner-exchange.sqlite");
-    let secret = "raw-runner-secret-bytes";
+    let marker = "fixture-redaction-marker";
     let mut request = request(&root, "runner.sh");
     request.adapter_payload = json!({
         "nested": {
-            "API_KEY": secret,
-            "secret": secret,
+            "API_KEY": marker,
+            "secret": marker,
             "safe": "request-value",
-            "items": [{"authorization": secret}, {"safe": 7}]
+            "items": [{"authorization": marker}, {"safe": 7}]
         }
     });
     request.extra.insert(
         "extra_fields".to_string(),
-        json!({"TOKEN": secret, "safe": "extra-value"}),
+        json!({"TOKEN": marker, "safe": "extra-value"}),
     );
     let mut result = super::failure_result(
         &request,
@@ -919,7 +919,7 @@ fn runner_exchange_projection_redacts_nested_sensitive_values() {
         "process_exit",
         "provider process exited".to_string(),
         json!({
-            "nested": {"pAsSwOrD": secret, "safe": "failure-value"}
+            "nested": {"pAsSwOrD": marker, "safe": "failure-value"}
         }),
         super::FailureExecution {
             started_at: None,
@@ -928,11 +928,11 @@ fn runner_exchange_projection_redacts_nested_sensitive_values() {
         },
     );
     result.adapter_payload = json!({
-        "nested": {"cookie": secret, "safe": "result-value"}
+        "nested": {"cookie": marker, "safe": "result-value"}
     });
     result.extra.insert(
         "extra_fields".to_string(),
-        json!({"credential": secret, "safe": "result-extra-value"}),
+        json!({"credential": marker, "safe": "result-extra-value"}),
     );
 
     let registration = super::ledger_registration(&request).unwrap();
@@ -966,7 +966,7 @@ fn runner_exchange_projection_redacts_nested_sensitive_values() {
         )
         .unwrap();
     for raw in [&request_json, &result_json, &record_json, &treatment_json] {
-        assert!(!raw.contains(secret), "durable JSON leaked the raw secret");
+        assert!(!raw.contains(marker), "durable JSON leaked the raw marker");
     }
     let stored_request: Value = serde_json::from_str(&request_json).unwrap();
     assert_eq!(
