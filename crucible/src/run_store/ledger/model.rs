@@ -208,8 +208,18 @@ pub struct AttemptImportManifest {
     pub attempts: Vec<ManifestAttempt>,
 }
 
-/// Manifest definitions use the normalized wire shape without a second type.
-pub type ManifestDefinition = NormalizedDefinition;
+/// Definition entry in the import manifest wire format.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManifestDefinition {
+    pub eval_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
+    pub definition: Value,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManifestTreatment {
@@ -567,6 +577,7 @@ pub(super) fn sensitive_key(key: &str) -> bool {
         })
         .collect::<String>();
     let compact = normalized.replace('_', "");
+    let parts = normalized.split('_').collect::<Vec<_>>();
     matches!(
         compact.as_str(),
         "apikey"
@@ -575,15 +586,34 @@ pub(super) fn sensitive_key(key: &str) -> bool {
             | "authtoken"
             | "clientsecret"
             | "privatekey"
+            | "credential"
+            | "credentials"
+            | "credentialvalue"
+            | "secretvalue"
+            | "apikeyvalue"
+            | "tokenvalue"
+            | "passwordvalue"
+            | "authorizationvalue"
+            | "accesskey"
+            | "secretkey"
             | "cookie"
             | "cookies"
             | "password"
             | "secret"
             | "token"
-    ) || compact.ends_with("apikey")
-        || compact.ends_with("token")
-        || compact.ends_with("secret")
-        || compact.ends_with("privatekey")
+    ) || parts.ends_with(&["api", "key"])
+        || parts.ends_with(&["access", "token"])
+        || parts.ends_with(&["auth", "token"])
+        || parts.ends_with(&["client", "secret"])
+        || parts.ends_with(&["private", "key"])
+        || parts.ends_with(&["credential", "value"])
+        || parts.ends_with(&["secret", "value"])
+        || parts.ends_with(&["api", "key", "value"])
+        || parts.ends_with(&["token", "value"])
+        || parts.ends_with(&["password", "value"])
+        || parts.ends_with(&["authorization", "value"])
+        || parts.ends_with(&["access", "key"])
+        || parts.ends_with(&["secret", "key"])
 }
 
 pub(super) fn canonical_json(value: &Value, label: &str) -> Result<(Value, String)> {

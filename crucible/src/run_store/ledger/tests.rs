@@ -5,7 +5,9 @@ use rusqlite::{params, Connection};
 use serde_json::{Map, Value};
 
 use super::artifacts::{cas_path, copy_cas_object, hash_file};
-use super::maintenance::{install_restore_targets_selected, load_backup, BackupManifest};
+use super::maintenance::{
+    backup_stage_path, install_restore_targets_selected, load_backup, BackupManifest,
+};
 use super::model::{definition_material, validate_terminal};
 use super::*;
 
@@ -426,30 +428,52 @@ fn sanitized_identity_digests_match_and_storage_redacts_named_credentials() {
         "secret",
         "token",
     ];
-    let first_values = keys
+    let nested_first = serde_json::json!({
+        "credential_env": "OPENROUTER_API_KEY",
+        "credential_value": "alpha-credential",
+        "secret_value": "alpha-secret",
+        "api_key_value": "alpha-api-key",
+        "token_value": "alpha-token",
+        "password_value": "alpha-password",
+        "authorization_value": "alpha-authorization",
+        "access_key": "alpha-access-key",
+        "secret_key": "alpha-secret-key",
+        "credential": "alpha-credential-name",
+        "credentials": "alpha-credentials",
+        "monkey": "alpha-safe"
+    });
+    let nested_second = serde_json::json!({
+        "credential_env": "OPENROUTER_API_KEY",
+        "credential_value": "beta-credential",
+        "secret_value": "beta-secret",
+        "api_key_value": "beta-api-key",
+        "token_value": "beta-token",
+        "password_value": "beta-password",
+        "authorization_value": "beta-authorization",
+        "access_key": "beta-access-key",
+        "secret_key": "beta-secret-key",
+        "credential": "beta-credential-name",
+        "credentials": "beta-credentials",
+        "monkey": "alpha-safe"
+    });
+    let mut first_values = keys
         .iter()
         .map(|key| ((*key).to_string(), Value::String(format!("alpha-{key}"))))
         .collect::<Map<_, _>>();
-    let second_values = keys
+    first_values.insert("adapter".to_string(), nested_first);
+    let mut second_values = keys
         .iter()
         .map(|key| ((*key).to_string(), Value::String(format!("beta-{key}"))))
         .collect::<Map<_, _>>();
+    second_values.insert("adapter".to_string(), nested_second);
     let mut first = registration(&root);
-    first.definition.definition = Value::Object(first_values);
-    first.treatment.requested = Value::Object(
-        keys.iter()
-            .map(|key| ((*key).to_string(), Value::String(format!("alpha-{key}"))))
-            .collect(),
-    );
+    first.definition.definition = Value::Object(first_values.clone());
+    first.treatment.requested = Value::Object(first_values);
     let mut second = first.clone();
     second.identity.attempt_id = "attempt-2".to_string();
     second.identity.idempotency_key = "key-2".to_string();
-    second.definition.definition = Value::Object(second_values);
-    second.treatment.requested = Value::Object(
-        keys.iter()
-            .map(|key| ((*key).to_string(), Value::String(format!("beta-{key}"))))
-            .collect(),
-    );
+    second.definition.definition = Value::Object(second_values.clone());
+    second.treatment.requested = Value::Object(second_values);
     let first_row = register_attempt(&db, &first).unwrap();
     let second_row = register_attempt(&db, &second).unwrap();
     assert_eq!(first_row.definition_digest, second_row.definition_digest);
@@ -469,14 +493,31 @@ fn sanitized_identity_digests_match_and_storage_redacts_named_credentials() {
             |row| row.get(0),
         )
         .unwrap();
-    assert!(!definition_json.contains("alpha-") && !definition_json.contains("beta-"));
-    assert!(!treatment_json.contains("alpha-") && !treatment_json.contains("beta-"));
     for raw in [definition_json, treatment_json] {
         let value: Value = serde_json::from_str(&raw).unwrap();
         for key in keys {
             assert_eq!(
                 value.get(key),
                 Some(&Value::String("[REDACTED]".to_string()))
+            );
+        }
+        assert_eq!(value["adapter"]["credential_env"], "OPENROUTER_API_KEY");
+        assert_eq!(value["adapter"]["monkey"], "alpha-safe");
+        for key in [
+            "credential_value",
+            "secret_value",
+            "api_key_value",
+            "token_value",
+            "password_value",
+            "authorization_value",
+            "access_key",
+            "secret_key",
+            "credential",
+            "credentials",
+        ] {
+            assert_eq!(
+                value["adapter"][key], "[REDACTED]",
+                "nested key {key} must be redacted"
             );
         }
     }
@@ -813,7 +854,23 @@ fn malformed_sqlite_cas_digest_is_reported_without_path_panic() {
         .corrupt_objects
         .iter()
         .any(|entry| entry.contains("not-a-digest")));
-    assert!(backup(&db, &cas, &root.join("backup")).is_err());
+    let out = root.join("backup");
+    assert!(backup(&db, &cas, &out).is_err());
+    assert!(!out.exists());
+    assert!(!fs::read_dir(&root).unwrap().flatten().any(|entry| entry
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".backup.staging-")));
+}
+#[test]
+fn backup_stage_paths_are_unique_for_same_destination() {
+    let root = scratch("backup-stage-unique");
+    let out = root.join("backup");
+    let first = backup_stage_path(&root, &out);
+    let second = backup_stage_path(&root, &out);
+    assert_ne!(first, second);
+    assert_eq!(first.parent(), Some(root.as_path()));
+    assert_eq!(second.parent(), Some(root.as_path()));
 }
 
 #[test]
@@ -845,6 +902,43 @@ fn manifest_treatment_aliases_and_definition_metadata_are_unambiguous() {
         .query_row("SELECT count(*) FROM eval_treatments", [], |row| row.get(0))
         .unwrap();
     assert_eq!(treatment_count, 1);
+}
+#[test]
+fn manifest_definition_dto_round_trips_and_imports() {
+    let root = scratch("manifest-definition-dto");
+    let db = root.join("ledger.sqlite");
+    let definition_wire = serde_json::json!({
+        "eval_id": "dto-eval",
+        "definition": {"prompt": "stable"}
+    });
+    let dto: ManifestDefinition = serde_json::from_value(definition_wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&dto).unwrap(), definition_wire);
+    let manifest = serde_json::json!({
+        "schema_version": IMPORT_SCHEMA,
+        "definitions": [definition_wire],
+        "treatments": [{"name":"default","requested":{"model_name":"model"}}],
+        "attempts": [{
+            "attempt_id":"dto-attempt",
+            "idempotency_key":"dto-key",
+            "definition":"dto-eval",
+            "treatment":"default",
+            "source":"test",
+            "benchmark_id":"bench",
+            "status":"invalid",
+            "outcome":"unknown",
+            "quality_eligible":false,
+            "failure_class":"infrastructure",
+            "failure_code":"dto_regression"
+        }]
+    });
+    let manifest_path = root.join("manifest.json");
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let report = import_manifest(&db, &manifest_path, &root).unwrap();
+    assert_eq!(report.imported, 1);
+    assert_eq!(
+        show_attempt(&db, "dto-attempt").unwrap().definition,
+        serde_json::json!({"prompt":"stable"})
+    );
 }
 
 #[test]

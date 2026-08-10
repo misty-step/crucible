@@ -598,11 +598,13 @@ fn harbor_projection_refs_survive_source_tree_deletion() {
     request["trust"]["required_evidence_kinds"] = serde_json::json!(["final_state"]);
     request["trust"]["require_transcript"] = Value::Bool(false);
     fs::write(&request_path, serde_json::to_vec_pretty(&request).unwrap()).unwrap();
-    let db = std::env::temp_dir().join(format!(
-        "crucible-harness-census-cas-{}.sqlite",
+    let db_root = std::env::temp_dir().join(format!(
+        "crucible-harness-census-cas-db-{}",
         std::process::id()
     ));
-    let _ = fs::remove_file(&db);
+    let _ = fs::remove_dir_all(&db_root);
+    fs::create_dir_all(&db_root).unwrap();
+    let db = db_root.join("runs.sqlite");
     let result_path = root.join("result.json");
     let mut result: Value = serde_json::from_slice(&fs::read(&result_path).unwrap()).unwrap();
     let transcript = result["evidence"]
@@ -754,8 +756,7 @@ fn harbor_projection_refs_survive_source_tree_deletion() {
         assert_eq!(resolved_json["uri"], uri);
         assert!(Path::new(resolved_json["path"].as_str().unwrap()).is_file());
     }
-    let _ = fs::remove_file(&db);
-    let _ = fs::remove_dir_all(db.parent().unwrap().join("crucible-artifacts"));
+    let _ = fs::remove_dir_all(db_root);
 }
 
 #[test]
@@ -1046,13 +1047,14 @@ fn harbor_ingest_persists_canonical_kwargs_and_allowed_host_digests() {
 #[test]
 fn harbor_ingest_keeps_turn_fallback_and_scope_failures_reliable() {
     let source = fixture_root();
-    for (name, trial_name, trial_id, run_id, code) in [
+    for (name, trial_name, trial_id, run_id, code, status) in [
         (
             "turn13",
             "trial-turn-13.json",
             "census-trial-turn-13",
             "census-run-turn-13",
             "max_turns_exceeded",
+            "failed",
         ),
         (
             "fallback",
@@ -1060,6 +1062,7 @@ fn harbor_ingest_keeps_turn_fallback_and_scope_failures_reliable() {
             "census-trial-fallback",
             "census-run-fallback",
             "fallback_detected",
+            "invalid",
         ),
         (
             "scope",
@@ -1067,6 +1070,7 @@ fn harbor_ingest_keeps_turn_fallback_and_scope_failures_reliable() {
             "census-trial-confinement",
             "census-run-confinement",
             "confinement_violation",
+            "invalid",
         ),
     ] {
         let root = variant_root(&source, name, trial_name, trial_id, run_id);
@@ -1105,7 +1109,7 @@ fn harbor_ingest_keeps_turn_fallback_and_scope_failures_reliable() {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .unwrap();
-        assert_eq!(normalized, (1, "invalid".into(), "unknown".into(), 0));
+        assert_eq!(normalized, (1, status.into(), "unknown".into(), 0));
         let cas_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM eval_attempt_artifacts", [], |row| {
                 row.get(0)

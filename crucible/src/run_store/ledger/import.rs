@@ -10,7 +10,7 @@ use super::attempts::{import_terminal_attempt, ImportDisposition};
 use super::model::{
     definition_material, normalize_digest, treatment_material, validate_terminal, ArtifactPath,
     AttemptIdentity, AttemptImportManifest, AttemptRegistration, ImportReport, ManifestAttempt,
-    NormalizedDefinition, RequestedTreatment, TerminalOutcome,
+    ManifestDefinition, NormalizedDefinition, RequestedTreatment, TerminalOutcome,
 };
 use super::IMPORT_SCHEMA;
 use crate::run_store::{now_unix_ms, open_initialized};
@@ -104,6 +104,15 @@ fn prepared_registration(
         treatment,
     }
 }
+fn normalized_definition(item: &ManifestDefinition) -> NormalizedDefinition {
+    NormalizedDefinition {
+        eval_id: item.eval_id.clone(),
+        schema_version: item.schema_version.clone(),
+        definition: item.definition.clone(),
+        source_repo: item.source_repo.clone(),
+        source_revision: item.source_revision.clone(),
+    }
+}
 
 /// Import a complete manifest with one database transaction after all files pass validation.
 pub(crate) fn import_manifest(
@@ -121,7 +130,7 @@ pub(crate) fn import_manifest(
     let mut definitions_by_eval = HashMap::new();
     let mut definitions_by_digest = HashMap::new();
     for item in &manifest.definitions {
-        let definition = item.clone();
+        let definition = normalized_definition(item);
         let (digest, _) = definition_material(&definition)?;
         if let Some(previous) =
             definitions_by_eval.insert(definition.eval_id.clone(), definition.clone())

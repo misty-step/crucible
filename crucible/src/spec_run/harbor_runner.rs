@@ -152,30 +152,6 @@ fn harbor_artifact_paths(
         .collect()
 }
 
-fn harbor_reliability_is_runtime(
-    policy: crucible_core::HarborReliabilityPolicy,
-    retryable: bool,
-) -> bool {
-    matches!(policy.class, "timeout" | "execution" | "runtime")
-        || (policy.class == "provider" && retryable)
-        || matches!(
-            policy.code,
-            "adapter_timeout"
-                | "harbor_timeout"
-                | "harbor_execution_failed"
-                | "harbor_job_setup_failed"
-                | "harbor_spawn_failed"
-                | "harbor_status_failed"
-                | "harbor_output_failed"
-                | "harbor_process_failed"
-                | "harbor_trial_missing"
-                | "harbor_trial_evidence_unreadable"
-                | "provider_request_failed"
-                | "provider_rate_limited"
-                | "max_turns_exceeded"
-        )
-}
-
 fn harbor_terminal_outcome(
     config: &HarborRunConfig,
     result: &HarborTaskResult,
@@ -234,7 +210,8 @@ fn harbor_terminal_outcome(
             .get("retryable")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(policy.retryable);
-        outcome.status = if harbor_reliability_is_runtime(policy, retryable) {
+        outcome.status = if crate::runner_exchange::harbor_reliability_is_runtime(policy, retryable)
+        {
             "failed".to_string()
         } else {
             "invalid".to_string()
