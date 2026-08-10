@@ -62,18 +62,16 @@ fn run_one_model(
     output_dir: &str,
 ) -> anyhow::Result<ModelReceipt> {
     let model_out = base_out.join(output_dir);
-    let options = spec_run::RunOptions::with_prompt_model(&model);
     let spec = spec_run::load_spec(spec_path)?;
-    let registration = spec_run::register_ordinary_attempt(db, &spec, spec_path, &options)?
-        .context("prompt fanout registration unexpectedly missing")?;
-    let report = match spec_run::run_loaded_spec(&spec, spec_path, Some(&model_out), &options) {
-        Ok(report) => report,
-        Err(error) => {
-            spec_run::finalize_ordinary_failure(db, &model_out, &registration, &error)?;
-            return Err(error);
-        }
-    };
-    let stored = spec_run::persist_registered_report(db, &report, &registration)?;
+    let options = spec_run::RunOptions::with_prompt_model(&model);
+    let (report, stored) = spec_run::run_and_persist_loaded_spec(
+        db,
+        &spec,
+        spec_path,
+        Some(&model_out),
+        &options,
+        &[],
+    )?;
     Ok(ModelReceipt {
         model,
         report,

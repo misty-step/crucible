@@ -763,6 +763,16 @@ fn stale_reconciliation_skips_row_when_conditional_update_changes_nothing() {
     assert_eq!(lost_events, 0);
 }
 #[test]
+fn stale_reconciliation_rejects_database_inside_checkout() {
+    let db = std::env::current_dir()
+        .unwrap()
+        .join("unsafe-stale-reconciliation.sqlite");
+    let error =
+        reconcile_stale_attempts(&db, 1).expect_err("checkout database path must be rejected");
+    assert!(error.to_string().contains("runs/"), "{error:#}");
+    assert!(!db.exists());
+}
+#[test]
 fn terminal_validation_rejects_missing_failures_and_invalid_scores() {
     let missing_failure = TerminalOutcome {
         status: "failed".to_string(),
@@ -872,6 +882,51 @@ fn cas_writer_does_not_remove_another_temporary_object() {
     fs::write(&other_writer, b"other writer").unwrap();
     copy_cas_object(&source, &cas, None, None).unwrap();
     assert_eq!(fs::read(&other_writer).unwrap(), b"other writer");
+}
+
+#[cfg(unix)]
+#[test]
+fn finalization_publishes_cas_before_waiting_for_writer() {
+    let root = scratch("cas-before-writer");
+    let db = root.join("ledger.sqlite");
+    let registration = registration(&root);
+    register_attempt(&db, &registration).unwrap();
+    let outcome = completed(&root);
+    let (ready_sender, ready_receiver) = mpsc::channel();
+    let (release_sender, release_receiver) = mpsc::channel();
+    let writer_db = db.clone();
+    let writer = thread::spawn(move || {
+        let mut conn = Connection::open(writer_db).unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        ready_sender.send(()).unwrap();
+        release_receiver.recv().unwrap();
+        tx.commit().unwrap();
+    });
+    let writer_ready = ready_receiver.recv_timeout(Duration::from_secs(1)).is_ok();
+    let artifact = outcome.artifacts[0].path.clone();
+    let (digest, _) = hash_file(&root.join(&artifact)).unwrap();
+    let canonical = cas_path(&artifacts_root(&db), &digest).unwrap();
+    let finalize_db = db.clone();
+    let finalize_root = root.clone();
+    let finalizer = thread::spawn(move || {
+        finalize_attempt(&finalize_db, &registration, &outcome, &finalize_root)
+    });
+    let published = (0..40).any(|_| {
+        if canonical.exists() {
+            true
+        } else {
+            thread::sleep(Duration::from_millis(25));
+            false
+        }
+    });
+    release_sender.send(()).unwrap();
+    writer.join().unwrap();
+    let finalized = finalizer.join().unwrap().unwrap();
+    assert!(writer_ready, "held writer did not acquire its transaction");
+    assert!(published, "CAS publication waited for the SQLite writer");
+    assert!(!finalized.reused);
 }
 
 #[test]
@@ -1360,6 +1415,23 @@ fn cas_uri_lookup_and_corruption_are_visible_to_verify() {
     assert!(!report.ok);
     assert_eq!(report.corrupt_objects.len(), 1);
 }
+
+#[test]
+fn verify_hashes_the_persisted_record_bytes_with_floating_point_scores() {
+    let root = scratch("verify-floating-record");
+    let db = root.join("ledger.sqlite");
+    let registration = registration(&root);
+    register_attempt(&db, &registration).unwrap();
+    let mut outcome = completed(&root);
+    outcome.score.successes = Some(1);
+    outcome.score.sample_size = Some(2);
+    outcome.score.point = Some(0.5);
+    outcome.score.lower = Some(0.09452865480086614);
+    outcome.score.upper = Some(0.9054713451991339);
+    finalize_attempt(&db, &registration, &outcome, &root).unwrap();
+    let report = verify(&db, Some(&artifacts_root(&db))).unwrap();
+    assert!(report.ok, "{:?}", report.corrupt_records);
+}
 #[test]
 fn verify_rejects_definition_digest_tampering() {
     let root = scratch("verify-definition-tamper");
@@ -1581,6 +1653,39 @@ fn verify_rejects_negative_size_for_empty_cas_object() {
         .corrupt_objects
         .iter()
         .any(|finding| finding.contains("artifact size is negative")));
+}
+
+#[test]
+fn verify_rejects_recomputed_registered_projection_tampering() {
+    let root = scratch("verify-registered-projection-tamper");
+    let db = root.join("ledger.sqlite");
+    register_attempt(&db, &registration(&root)).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    let raw: String = conn
+        .query_row(
+            "SELECT record_json FROM eval_attempts WHERE attempt_id = 'attempt-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut record: Value = serde_json::from_str(&raw).unwrap();
+    record["failure_class"] = Value::String("infrastructure".to_string());
+    let (record, digest) = super::model::canonical_json(&record, "test record").unwrap();
+    conn.execute(
+        "UPDATE eval_attempts
+         SET failure_class = 'infrastructure', record_json = ?1, record_digest = ?2
+         WHERE attempt_id = 'attempt-1'",
+        params![serde_json::to_string(&record).unwrap(), digest],
+    )
+    .unwrap();
+    drop(conn);
+
+    let report = verify(&db, Some(&artifacts_root(&db))).unwrap();
+    assert!(!report.ok);
+    assert!(report
+        .corrupt_records
+        .iter()
+        .any(|finding| finding.contains("registered projection")));
 }
 
 #[test]

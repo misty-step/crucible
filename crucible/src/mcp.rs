@@ -747,8 +747,7 @@ fn crucible_run(arguments: Value) -> Result<Value> {
     let args: CrucibleRunArgs =
         serde_json::from_value(arguments).context("parse crucible_run arguments")?;
     let db_path = args.db.clone().unwrap_or_else(run_store::default_db_path);
-    let mut ordinary_registration = None;
-    let report = if let Some(spec) = args.spec {
+    let (report, stored) = if let Some(spec) = args.spec {
         let eval = args.eval.as_deref().unwrap_or("all");
         if eval != RunEval::All.id() {
             anyhow::bail!("eval selects built-in receipts and cannot be combined with spec");
@@ -759,22 +758,14 @@ fn crucible_run(arguments: Value) -> Result<Value> {
         }
         .with_ledger_db_path(&db_path);
         let loaded = spec_run::load_spec(&spec)?;
-        ordinary_registration =
-            spec_run::register_ordinary_attempt(&db_path, &loaded, &spec, &options)?;
-        match spec_run::run_loaded_spec(&loaded, &spec, args.out.as_deref(), &options) {
-            Ok(report) => report,
-            Err(error) => {
-                if let Some(registration) = ordinary_registration.as_ref() {
-                    spec_run::finalize_ordinary_failure(
-                        &db_path,
-                        args.out.as_deref().unwrap_or(Path::new(".")),
-                        registration,
-                        &error,
-                    )?;
-                }
-                return Err(error);
-            }
-        }
+        spec_run::run_and_persist_loaded_spec(
+            &db_path,
+            &loaded,
+            &spec,
+            args.out.as_deref(),
+            &options,
+            &[],
+        )?
     } else {
         if args.model.is_some() {
             anyhow::bail!("model override can only be used with a declared prompt_benchmark spec");
@@ -783,11 +774,9 @@ fn crucible_run(arguments: Value) -> Result<Value> {
             .out
             .as_deref()
             .ok_or_else(|| anyhow!("built-in receipt runs require out"))?;
-        eval_run::run(parse_run_eval(args.eval.as_deref())?, out)?
-    };
-    let stored = match ordinary_registration.as_ref() {
-        Some(registration) => spec_run::persist_registered_report(&db_path, &report, registration)?,
-        None => run_store::persist_report(&db_path, &report)?,
+        let report = eval_run::run(parse_run_eval(args.eval.as_deref())?, out)?;
+        let stored = run_store::persist_report(&db_path, &report)?;
+        (report, stored)
     };
 
     let report_json = serde_json::to_value(&report)?;

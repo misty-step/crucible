@@ -1,5 +1,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -10,7 +12,7 @@ use super::model::{
     digest_uri, normalize_digest, ArtifactPath, ArtifactReference, MissingArtifact,
 };
 use super::CAS_TEMP_COUNTER;
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection};
 
 #[derive(Debug)]
 pub(crate) struct CreatedCasObject {
@@ -19,14 +21,52 @@ pub(crate) struct CreatedCasObject {
     staged_path: PathBuf,
     canonical_path: PathBuf,
     canonical_created: bool,
+    publication_guard: Option<CasPublicationGuard>,
 }
 
+#[cfg(unix)]
 #[derive(Debug)]
-struct CasCopy {
-    digest: String,
-    size_bytes: u64,
+struct CasPublicationGuard {
+    _directory: File,
 }
 
+#[cfg(not(unix))]
+#[derive(Debug)]
+struct CasPublicationGuard;
+
+#[cfg(unix)]
+impl CasPublicationGuard {
+    fn acquire(path: &Path) -> Result<Self> {
+        let directory = File::open(path)
+            .with_context(|| format!("opening CAS publication directory {}", path.display()))?;
+        if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("locking CAS publication directory {}", path.display()));
+        }
+        Ok(Self {
+            _directory: directory,
+        })
+    }
+}
+
+#[cfg(not(unix))]
+impl CasPublicationGuard {
+    fn acquire(_path: &Path) -> Result<Self> {
+        Ok(Self)
+    }
+}
+
+fn publication_lock_path(canonical_path: &Path) -> Result<&Path> {
+    canonical_path
+        .parent()
+        .and_then(Path::parent)
+        .with_context(|| {
+            format!(
+                "CAS object {} is missing its sha256 directory",
+                canonical_path.display()
+            )
+        })
+}
 #[derive(Debug)]
 struct StagedCasObject {
     digest: String,
@@ -108,95 +148,30 @@ pub(super) fn copy_cas_object(
     expected_digest: Option<&str>,
     expected_size: Option<u64>,
 ) -> Result<(String, u64)> {
-    let copied = copy_cas_object_with_status(source, root, expected_digest, expected_size)?;
-    Ok((copied.digest, copied.size_bytes))
-}
-
-fn copy_cas_object_with_status(
-    source: &Path,
-    root: &Path,
-    expected_digest: Option<&str>,
-    expected_size: Option<u64>,
-) -> Result<CasCopy> {
-    let (actual, size) = hash_file(source)?;
-    let expected_digest = expected_digest
-        .map(|value| normalize_digest(value, "artifact sha256"))
-        .transpose()?;
-    if let Some(expected) = expected_digest.as_deref() {
-        if actual != expected {
-            bail!(
-                "artifact {} digest mismatch: expected {expected}, got {actual}",
-                source.display()
-            )
-        }
-    }
-    if let Some(expected) = expected_size {
-        if expected != size {
-            bail!(
-                "artifact {} size mismatch: expected {expected}, got {size}",
-                source.display()
-            )
-        }
-    }
-    let object = cas_path(root, &actual)?;
-    if let Some(parent) = object.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating CAS directory {}", parent.display()))?;
-    }
-    if object.exists() {
-        verify_object(&object, &actual, size)?;
-        return Ok(CasCopy {
-            digest: actual,
-            size_bytes: size,
-        });
-    }
-    let (tmp, mut output) = loop {
-        let nonce = CAS_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = object.with_file_name(format!(
-            ".{}-{}-{nonce}.tmp",
-            &actual[2..],
-            std::process::id()
-        ));
-        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
-            Ok(output) => break (tmp, output),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("creating CAS temporary object {}", tmp.display()))
-            }
-        }
-    };
-    let result = (|| -> Result<CasCopy> {
-        let mut input = File::open(source)?;
-        std::io::copy(&mut input, &mut output)?;
-        output.flush()?;
-        output.sync_all()?;
-        drop(output);
-        verify_object(&tmp, &actual, size)?;
-        match fs::hard_link(&tmp, &object) {
-            Ok(()) => {
-                if let Some(parent) = object.parent() {
-                    if let Err(error) = sync_directory(parent) {
-                        let _ = fs::remove_file(&object);
-                        return Err(error);
-                    }
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                verify_object(&object, &actual, size)?;
-            }
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("installing CAS object {}", object.display()))
-            }
-        }
-        Ok(CasCopy {
-            digest: actual,
-            size_bytes: size,
-        })
+    let staged = stage_cas_object(source, root, expected_digest, expected_size)?;
+    let digest = staged.digest.clone();
+    let size_bytes = staged.size_bytes;
+    let mut created = [CreatedCasObject {
+        digest,
+        size_bytes,
+        staged_path: staged.staged_path,
+        canonical_path: staged.canonical_path,
+        canonical_created: false,
+        publication_guard: None,
+    }];
+    let result = (|| -> Result<()> {
+        publish_staged_objects(&mut created)?;
+        remove_staged_objects(&created)?;
+        Ok(())
     })();
-    let _ = fs::remove_file(&tmp);
-    result
+    if let Err(error) = result {
+        let _ = remove_staged_objects(&created);
+        if created[0].canonical_created {
+            let _ = fs::remove_file(&created[0].canonical_path);
+        }
+        return Err(error);
+    }
+    Ok((created[0].digest.clone(), created[0].size_bytes))
 }
 
 fn stage_cas_object(
@@ -217,6 +192,15 @@ fn stage_cas_object(
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(output) => break (path, output),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(&staging_root).with_context(|| {
+                    format!(
+                        "recreating CAS staging directory {}",
+                        staging_root.display()
+                    )
+                })?;
+                continue;
+            }
             Err(error) => {
                 return Err(error)
                     .with_context(|| format!("creating CAS staging object {}", path.display()))
@@ -277,6 +261,7 @@ fn stage_cas_object(
         }),
         Err(error) => {
             let _ = fs::remove_file(&staged_path);
+            let _ = remove_empty_stage_directory(&staging_root);
             Err(error)
         }
     }
@@ -453,6 +438,7 @@ pub(super) fn ingest_artifacts(
                 staged_path: staged.staged_path,
                 canonical_path: staged.canonical_path,
                 canonical_created: false,
+                publication_guard: None,
             });
             references.push(artifact_reference(
                 artifact,
@@ -501,6 +487,7 @@ pub(crate) fn stage_artifacts(
                 staged_path: staged.staged_path,
                 canonical_path: staged.canonical_path,
                 canonical_created: false,
+                publication_guard: None,
             });
             Ok(artifact_reference(
                 artifact,
@@ -512,8 +499,21 @@ pub(crate) fn stage_artifacts(
         .collect()
 }
 
-/// Publish private stages while the caller's short writer transaction is open.
+/// Publish private stages before the caller opens its short writer transaction.
 pub(crate) fn publish_staged_objects(created: &mut [CreatedCasObject]) -> Result<()> {
+    if created.is_empty() {
+        return Ok(());
+    }
+    let lock_path = publication_lock_path(&created[0].canonical_path)?.to_path_buf();
+    for object in &created[1..] {
+        let object_lock_path = publication_lock_path(&object.canonical_path)?;
+        if object_lock_path != lock_path {
+            bail!("CAS publication cannot span multiple roots")
+        }
+    }
+    if created[0].publication_guard.is_none() {
+        created[0].publication_guard = Some(CasPublicationGuard::acquire(&lock_path)?);
+    }
     for object in created {
         match fs::hard_link(&object.staged_path, &object.canonical_path) {
             Ok(()) => {
@@ -535,11 +535,40 @@ pub(crate) fn publish_staged_objects(created: &mut [CreatedCasObject]) -> Result
     Ok(())
 }
 
+fn remove_empty_stage_directory(path: &Path) -> Result<()> {
+    if path
+        .file_name()
+        .map(|name| name != ".stage")
+        .unwrap_or(true)
+    {
+        return Ok(());
+    }
+    match fs::remove_dir(path) {
+        Ok(()) => {
+            if let Some(parent) = path.parent() {
+                sync_directory(parent)?;
+            }
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+            ) => {}
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("removing empty CAS staging directory {}", path.display())
+            })
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn remove_staged_objects(created: &[CreatedCasObject]) -> Result<()> {
     for object in created {
+        let parent = object.staged_path.parent();
         match fs::remove_file(&object.staged_path) {
             Ok(()) => {
-                if let Some(parent) = object.staged_path.parent() {
+                if let Some(parent) = parent {
                     sync_directory(parent)?;
                 }
             }
@@ -553,6 +582,9 @@ pub(crate) fn remove_staged_objects(created: &[CreatedCasObject]) -> Result<()> 
                 })
             }
         }
+        if let Some(parent) = parent {
+            remove_empty_stage_directory(parent)?;
+        }
     }
     Ok(())
 }
@@ -562,26 +594,34 @@ pub(crate) fn cleanup_created_objects(db_path: &Path, created: &[CreatedCasObjec
     if created.is_empty() {
         return Ok(());
     }
-    remove_staged_objects(created)?;
-    let mut conn = Connection::open(db_path)
-        .with_context(|| format!("opening ledger for CAS cleanup {}", db_path.display()))?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))
-        .context("setting CAS cleanup sqlite busy_timeout")?;
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .context("begin CAS cleanup transaction")?;
-    for object in created {
-        if !object.canonical_created {
-            continue;
+    if created[0].publication_guard.is_none()
+        && created.iter().any(|object| object.canonical_created)
+    {
+        bail!("CAS cleanup is missing its publication guard")
+    }
+    let unreferenced = {
+        let conn = Connection::open(db_path)
+            .with_context(|| format!("opening ledger for CAS cleanup {}", db_path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .context("setting CAS cleanup sqlite busy_timeout")?;
+        let mut unreferenced = Vec::new();
+        for object in created {
+            if !object.canonical_created {
+                continue;
+            }
+
+            let referenced: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM eval_artifacts WHERE sha256 = ?1)",
+                params![object.digest],
+                |row| row.get(0),
+            )?;
+            if !referenced {
+                unreferenced.push(object);
+            }
         }
-        let referenced: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM eval_artifacts WHERE sha256 = ?1)",
-            params![object.digest],
-            |row| row.get(0),
-        )?;
-        if referenced {
-            continue;
-        }
+        unreferenced
+    };
+    for object in unreferenced {
         match fs::remove_file(&object.canonical_path) {
             Ok(()) => {
                 if let Some(parent) = object.canonical_path.parent() {
@@ -599,6 +639,5 @@ pub(crate) fn cleanup_created_objects(db_path: &Path, created: &[CreatedCasObjec
             }
         }
     }
-    tx.commit().context("commit CAS cleanup transaction")?;
     Ok(())
 }

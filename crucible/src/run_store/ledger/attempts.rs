@@ -785,11 +785,11 @@ where
         )?;
         let mut outcome = outcome.clone();
         outcome.missing_artifacts.append(&mut missing);
+        publish_staged_objects(&mut created)?;
         let mut conn = open_initialized(db_path)?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .context("begin terminal attempt transaction")?;
-        publish_staged_objects(&mut created)?;
         let result = terminal_update_tx(&tx, registration, &outcome, &references, now_unix_ms()?)?;
         after_terminal_update(&tx)?;
         tx.commit().context("commit terminal attempt")?;

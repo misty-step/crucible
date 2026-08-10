@@ -1162,8 +1162,7 @@ fn run_eval(
     if let Some(models) = models {
         return run_fanout::run(spec, eval, out, json, strict_tracked, models, db);
     }
-    let mut ordinary_registration = None;
-    let report = if let Some(spec_path) = spec {
+    let (report, stored) = if let Some(spec_path) = spec {
         if eval != eval_run::RunEval::All {
             anyhow::bail!(
                 "--eval selects built-in receipts and cannot be combined with a spec path"
@@ -1175,34 +1174,15 @@ fn run_eval(
         }
         .with_ledger_db_path(db);
         let loaded = spec_run::load_spec(spec_path)?;
-        ordinary_registration =
-            spec_run::register_ordinary_attempt(db, &loaded, spec_path, &options)?;
-        match spec_run::run_loaded_spec_with_harbor_tasks(
-            &loaded, spec_path, out, &options, task_ids,
-        ) {
-            Ok(report) => report,
-            Err(error) => {
-                if let Some(registration) = ordinary_registration.as_ref() {
-                    spec_run::finalize_ordinary_failure(
-                        db,
-                        out.unwrap_or(Path::new(".")),
-                        registration,
-                        &error,
-                    )?;
-                }
-                return Err(error);
-            }
-        }
+        spec_run::run_and_persist_loaded_spec(db, &loaded, spec_path, out, &options, task_ids)?
     } else {
         if model.is_some() {
             anyhow::bail!("--model can only be used with a declared prompt_benchmark spec");
         }
         let out = out.with_context(|| "built-in receipt runs require --out <DIR>")?;
-        eval_run::run(eval, out)?
-    };
-    let stored = match ordinary_registration.as_ref() {
-        Some(registration) => spec_run::persist_registered_report(db, &report, registration)?,
-        None => run_store::persist_report(db, &report)?,
+        let report = eval_run::run(eval, out)?;
+        let stored = run_store::persist_report(db, &report)?;
+        (report, stored)
     };
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);

@@ -1246,6 +1246,24 @@ pub(crate) fn ingest_harbor_files(
         &prepared.receipt,
     )?;
     let outcome = direct_harbor_outcome(&request, &result, &prepared.receipt, artifacts);
+    let prevalidated =
+        match crate::run_store::prevalidate_harbor_trial(&options.root, &prepared.receipt) {
+            Ok(prevalidated) => Some(prevalidated),
+            Err(error) => {
+                let is_terminal_replay = db_path.is_file()
+                    && crate::run_store::ledger::show_attempt(
+                        db_path,
+                        &registration.identity.attempt_id,
+                    )
+                    .is_ok_and(|detail| {
+                        crate::run_store::ledger::is_terminal_status(&detail.attempt.status)
+                    });
+                if !is_terminal_replay {
+                    return Err(error);
+                }
+                None
+            }
+        };
     crate::run_store::ledger::register_and_claim_attempt(db_path, &registration)?;
     let mut persisted = None;
     let finalized = match crate::run_store::ledger::finalize_attempt_with(
@@ -1260,12 +1278,12 @@ pub(crate) fn ingest_harbor_files(
             )?;
             persisted = Some(crate::run_store::persist_harbor_trial_tx(
                 tx,
-                &options.root,
                 &staged,
                 &request,
                 &result,
                 &prepared.receipt,
                 &prepared.trial,
+                prevalidated.as_ref(),
             )?);
             Ok(())
         },

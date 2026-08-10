@@ -725,43 +725,41 @@ struct HarborTaskInsert {
 
 /// Persist a run report and all recognized evidence into the SQLite ledger.
 pub fn persist_report(db_path: &Path, report: &RunReport) -> Result<PersistedReport> {
-    persist_report_with_registrations(db_path, report, &[])
+    persist_report_with_registrations(db_path, report, None)
 }
 
-/// Persist a report while reusing registrations committed before execution.
+/// Persist a report while reusing a registration committed before execution.
 pub(crate) fn persist_report_with_registration(
     db_path: &Path,
     report: &RunReport,
     registration: &AttemptRegistration,
 ) -> Result<PersistedReport> {
-    persist_report_with_registrations(db_path, report, std::slice::from_ref(registration))
+    persist_report_with_registrations(db_path, report, Some(registration))
 }
 
 fn persist_report_with_registrations(
     db_path: &Path,
     report: &RunReport,
-    registrations: &[AttemptRegistration],
+    registration: Option<&AttemptRegistration>,
 ) -> Result<PersistedReport> {
     validate_db_write_path(db_path)?;
-    if !registrations.is_empty() && registrations.len() != report.evals.len() {
+    if registration.is_some() && report.evals.len() != 1 {
         bail!(
-            "registered report cardinality {} does not match eval cardinality {}",
-            registrations.len(),
+            "registered report cardinality must be exactly one eval (got {})",
             report.evals.len()
         );
     }
     let mut conn = open_initialized(db_path)?;
     let report_json = serde_json::to_string(report).context("serializing run report")?;
-    let invocation_id = if registrations.is_empty() {
-        new_invocation_id(now_unix_ms()?)
-    } else {
-        registered_invocation_id(registrations)
+    let invocation_id = match registration {
+        Some(registration) => registered_invocation_id(registration),
+        None => new_invocation_id(now_unix_ms()?),
     };
     let run_report_path = Path::new(&report.output_dir)
         .join("run-report.json")
         .display()
         .to_string();
-    if !registrations.is_empty() {
+    if registration.is_some() {
         let existing_json: Option<String> = conn
             .query_row(
                 "SELECT report_json FROM invocations WHERE invocation_id = ?1",
@@ -801,10 +799,10 @@ fn persist_report_with_registrations(
                 ledger::stage_artifacts(db_path, &paths, &mut created)
             })
             .collect::<Result<Vec<_>>>()?;
+        ledger::publish_staged_objects(&mut created)?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .context("opening run-store transaction")?;
-        ledger::publish_staged_objects(&mut created)?;
         tx.execute(
             "INSERT INTO invocations (
                 invocation_id, created_at_unix_ms, output_dir, run_report_path,
@@ -855,27 +853,25 @@ fn persist_report_with_registrations(
             // spec file's containing directory (never the process CWD) so a
             // CLI/MCP invocation from anywhere still records the right repo.
             let (git_sha, repo) = git_provenance(metadata.spec_path.as_deref());
-            let registration =
-                registrations
-                    .get(index)
-                    .cloned()
-                    .unwrap_or_else(|| AttemptRegistration {
-                        identity: AttemptIdentity {
-                            attempt_id: format!("ordinary:{run_id}"),
-                            idempotency_key: format!("ordinary:{run_id}"),
-                            source: "crucible.persist_report".to_string(),
-                            benchmark_id: eval.id.clone(),
-                            task_id: None,
-                        },
-                        definition: normalized_definition(
-                            eval,
-                            report.schema_version,
-                            &metadata,
-                            repo.as_deref(),
-                            git_sha.as_deref(),
-                        ),
-                        treatment: normalized_treatment(&metadata, &runner_kind, &config_id),
-                    });
+            let registration = registration
+                .cloned()
+                .unwrap_or_else(|| AttemptRegistration {
+                    identity: AttemptIdentity {
+                        attempt_id: format!("ordinary:{run_id}"),
+                        idempotency_key: format!("ordinary:{run_id}"),
+                        source: "crucible.persist_report".to_string(),
+                        benchmark_id: eval.id.clone(),
+                        task_id: None,
+                    },
+                    definition: normalized_definition(
+                        eval,
+                        report.schema_version,
+                        &metadata,
+                        repo.as_deref(),
+                        git_sha.as_deref(),
+                    ),
+                    treatment: normalized_treatment(&metadata, &runner_kind, &config_id),
+                });
             let terminal_outcome = normalized_terminal_outcome(eval, &metadata);
             tx.execute(
                 "INSERT INTO run_records (
@@ -1056,15 +1052,14 @@ fn persist_report_with_registrations(
         }
     }
 }
-fn registered_invocation_id(registrations: &[AttemptRegistration]) -> String {
-    let mut parts: Vec<&[u8]> = Vec::with_capacity(registrations.len() + 1);
-    parts.push(b"crucible.ordinary.invocation.v1");
-    parts.extend(
-        registrations
-            .iter()
-            .map(|registration| registration.identity.attempt_id.as_bytes()),
-    );
-    format!("ordinary:{}", stable_hash_bytes(parts))
+fn registered_invocation_id(registration: &AttemptRegistration) -> String {
+    format!(
+        "ordinary:{}",
+        stable_hash_bytes([
+            &b"crucible.ordinary.invocation.v1"[..],
+            registration.identity.attempt_id.as_bytes(),
+        ])
+    )
 }
 
 fn existing_persisted_report(
@@ -1620,10 +1615,36 @@ fn validate_staged_receipt_identity(root: &Path, receipt: &CanonicalTaskReceipt)
     }
     Ok(())
 }
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedHarborTrial {
+    report_path: PathBuf,
+    stage_manifest_digest: String,
+}
+
+pub(crate) fn prevalidate_harbor_trial(
+    root: &Path,
+    receipt: &CanonicalTaskReceipt,
+) -> Result<PreparedHarborTrial> {
+    let stage_manifest_digest = canonical_stage_manifest_digest(root)?;
+    if receipt.stage_manifest_digest != stage_manifest_digest {
+        anyhow::bail!("census receipt stage_manifest_digest identity does not match canonical stage-manifest.json");
+    }
+    validate_staged_receipt_identity(root, receipt)?;
+    let report_ref = receipt
+        .evidence_refs
+        .first()
+        .context("census receipt is missing its Harbor trial evidence reference")?;
+    let report_path = content_ref_path(root, "run_report_path", report_ref)?;
+    Ok(PreparedHarborTrial {
+        report_path,
+        stage_manifest_digest,
+    })
+}
 
 fn persisted_harbor_trial(
     db_path: &Path,
     receipt: &CanonicalTaskReceipt,
+    stage_manifest_digest: &str,
     exchange_record_id: i64,
     projected: &ProjectedHarborRefs,
 ) -> PersistedHarborTrial {
@@ -1649,7 +1670,7 @@ fn persisted_harbor_trial(
         failure_code: receipt.failure_code.clone(),
         request_ref: projected.request_ref.clone(),
         result_ref: projected.result_ref.clone(),
-        stage_manifest_digest: receipt.stage_manifest_digest.clone(),
+        stage_manifest_digest: stage_manifest_digest.to_string(),
         grader_receipt_ref: projected.grader_receipt_ref.clone(),
         transcript_ref: projected.transcript_ref.clone(),
         evidence_refs: projected.evidence_refs.clone(),
@@ -1830,12 +1851,12 @@ fn ensure_census_run_record(
 /// Persist one Harbor projection inside the canonical terminal transaction.
 pub(crate) fn persist_harbor_trial_tx(
     tx: &Transaction<'_>,
-    root: &Path,
     staged_artifacts: &[crate::run_store::ledger::ArtifactReference],
     request: &RunnerExchangeRequest,
     result: &RunnerExchangeResult,
     receipt: &CanonicalTaskReceipt,
     trial: &Value,
+    prevalidated: Option<&PreparedHarborTrial>,
 ) -> Result<PersistedHarborTrial> {
     let db_path = Path::new(
         tx.path()
@@ -1896,6 +1917,7 @@ pub(crate) fn persist_harbor_trial_tx(
             return Ok(persisted_harbor_trial(
                 db_path,
                 receipt,
+                &receipt.stage_manifest_digest,
                 exchange_record_id,
                 &projected,
             ));
@@ -1906,12 +1928,9 @@ pub(crate) fn persist_harbor_trial_tx(
             receipt.trial_id
         );
     }
+    let prevalidated =
+        prevalidated.context("new Harbor projection requires prevalidated source artifacts")?;
 
-    let actual_stage_manifest_digest = canonical_stage_manifest_digest(root)?;
-    if receipt.stage_manifest_digest != actual_stage_manifest_digest {
-        anyhow::bail!("census receipt stage_manifest_digest identity does not match canonical stage-manifest.json");
-    }
-    validate_staged_receipt_identity(root, receipt)?;
     let mut existing = Vec::new();
     let mut statement = tx.prepare(
         "SELECT receipt_json FROM harness_census_receipts WHERE cell_run_id = ?1 ORDER BY task_id",
@@ -2111,11 +2130,7 @@ pub(crate) fn persist_harbor_trial_tx(
         || existing
             .iter()
             .any(|item| item.trial_status == "reliability_failure");
-    let report_ref = receipt
-        .evidence_refs
-        .first()
-        .context("census receipt is missing its Harbor trial evidence reference")?;
-    let report_path = content_ref_path(root, "run_report_path", report_ref)?;
+    let report_path = &prevalidated.report_path;
     let (run_report_path, run_report_cas_uri, evidence_cas_uri) = (
         Some(report_path.display().to_string()),
         projected.evidence_refs.first().cloned(),
@@ -2283,6 +2298,7 @@ pub(crate) fn persist_harbor_trial_tx(
     Ok(persisted_harbor_trial(
         db_path,
         receipt,
+        &prevalidated.stage_manifest_digest,
         exchange_record_id,
         &projected,
     ))
@@ -8742,8 +8758,16 @@ mod tests {
             crate::spec_run::register_ordinary_attempt(&db, &spec, &spec_path, &options)
                 .expect("register ordinary attempt")
                 .expect("prompt registration");
-        persist_report_with_registration(&db, &report, &registration)
+        let first = persist_report_with_registration(&db, &report, &registration)
             .expect("persist report using registration");
+        let second = persist_report_with_registration(&db, &report, &registration)
+            .expect("replay registered report");
+        assert_eq!(first.invocation_id, second.invocation_id);
+        let mut multi_eval = report.clone();
+        multi_eval.evals.push(report.evals[0].clone());
+        let error = persist_report_with_registration(&db, &multi_eval, &registration)
+            .expect_err("registered reports must be singleton");
+        assert!(error.to_string().contains("exactly one eval"));
         let attempts = ledger::list_attempts(&db, &ledger::AttemptListFilter::default())
             .expect("list normalized attempts");
         assert_eq!(attempts.attempts.len(), 1);

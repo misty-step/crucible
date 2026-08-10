@@ -17,7 +17,7 @@ use super::model::{
     ManifestDefinition, NormalizedDefinition, RequestedTreatment, TerminalOutcome,
 };
 use super::IMPORT_SCHEMA;
-use crate::run_store::{now_unix_ms, open_initialized};
+use crate::run_store::{now_unix_ms, open_initialized, validate_db_write_path};
 fn manifest_requested_treatment(requested: &Value) -> RequestedTreatment {
     let string = |name: &str| {
         requested
@@ -124,6 +124,7 @@ pub(crate) fn import_manifest(
     manifest_path: &Path,
     source_root: &Path,
 ) -> Result<ImportReport> {
+    validate_db_write_path(db_path)?;
     let manifest_bytes = fs::read(manifest_path)
         .with_context(|| format!("reading manifest {}", manifest_path.display()))?;
     let manifest: AttemptImportManifest = serde_json::from_slice(&manifest_bytes)
@@ -219,10 +220,10 @@ pub(crate) fn import_manifest(
                 references,
             ));
         }
+        publish_staged_objects(&mut created)?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .context("begin manifest import")?;
-        publish_staged_objects(&mut created)?;
         let mut imported = 0;
         let mut reused = 0;
         for (registration, outcome, references) in prepared {

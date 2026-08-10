@@ -80,9 +80,9 @@ impl RunOptions {
 }
 static ORDINARY_EXECUTION_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-/// Register one ordinary key-recall or prompt-benchmark attempt before the
-/// runner performs any provider or corpus work. Harbor owns its per-task
-/// registrations separately.
+/// Register one ordinary key-recall, prompt-benchmark, or agentic-judge attempt
+/// before the runner performs any provider or corpus work. Harbor owns its
+/// per-task registrations separately.
 pub(crate) fn register_ordinary_attempt(
     db_path: &Path,
     spec: &EvalSpec,
@@ -94,7 +94,7 @@ pub(crate) fn register_ordinary_attempt(
     };
     if !matches!(
         runner.kind,
-        RunnerKind::KeyRecall | RunnerKind::PromptBenchmark
+        RunnerKind::KeyRecall | RunnerKind::PromptBenchmark | RunnerKind::AgenticJudge
     ) {
         return Ok(None);
     }
@@ -187,6 +187,42 @@ pub(crate) fn persist_registered_report(
     }
 }
 
+/// Register, execute, finalize handled failures, and persist one ordinary run.
+/// Harbor keeps its per-task registrations inside the Harbor runner.
+pub(crate) fn run_and_persist_loaded_spec(
+    db_path: &Path,
+    spec: &EvalSpec,
+    spec_path: &Path,
+    out: Option<&Path>,
+    options: &RunOptions,
+    harbor_task_ids: &[String],
+) -> anyhow::Result<(RunReport, crate::run_store::PersistedReport)> {
+    let registration = register_ordinary_attempt(db_path, spec, spec_path, options)?;
+    let output_dir = out
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| default_output_dir_for_spec(spec, spec_path));
+    let report = match run_loaded_spec_with_harbor_tasks(
+        spec,
+        spec_path,
+        Some(&output_dir),
+        options,
+        harbor_task_ids,
+    ) {
+        Ok(report) => report,
+        Err(error) => {
+            if let Some(registration) = registration.as_ref() {
+                finalize_ordinary_failure(db_path, &output_dir, registration, &error)?;
+            }
+            return Err(error);
+        }
+    };
+    let stored = match registration.as_ref() {
+        Some(registration) => persist_registered_report(db_path, &report, registration)?,
+        None => crate::run_store::persist_report(db_path, &report)?,
+    };
+    Ok((report, stored))
+}
+
 fn ordinary_registration(
     spec: &EvalSpec,
     spec_path: &Path,
@@ -226,6 +262,23 @@ fn ordinary_registration(
             });
             (provider, Some(config.model), requested)
         }
+        (RunnerKind::AgenticJudge, CorpusSpec::AgenticJudge { config, .. }) => {
+            let provider = serde_json::to_value(config.provider)?
+                .as_str()
+                .map(str::to_string);
+            let requested = serde_json::json!({
+                "runner_kind": "agentic_judge",
+                "model_provider": provider.clone(),
+                "model_name": config.model.clone(),
+                "judge_prompt_hash": stable_hash_bytes([config.judge_prompt.as_bytes()]),
+                "temperature": config.temperature,
+                "harness_name": config.harness.clone(),
+                "tool_allowlist": config.tool_allowlist.clone(),
+                "generator_model": config.generator_model.clone(),
+                "format_sensitivity_check": config.format_sensitivity_check,
+            });
+            (provider, Some(config.model.clone()), requested)
+        }
         (RunnerKind::KeyRecall, _) => {
             (None, None, serde_json::json!({"runner_kind": "key_recall"}))
         }
@@ -260,22 +313,6 @@ fn ordinary_registration(
             requested,
         },
     })
-}
-
-/// Execute an already-loaded [`EvalSpec`] value, rather than reading it from
-/// disk. `spec_path` is still required — it anchors relative fixture/corpus
-/// paths and supplies the spec-id fallback — but the spec that actually runs is
-/// the `spec` argument, not the file's contents. This is the entry point the
-/// environment matrix (`crucible run --env`) uses to run a spec transformed by
-/// an [`crucible_core::Environment`] without writing the transformed spec back
-/// to disk.
-pub(crate) fn run_loaded_spec(
-    spec: &EvalSpec,
-    spec_path: &Path,
-    out: Option<&Path>,
-    options: &RunOptions,
-) -> anyhow::Result<RunReport> {
-    run_loaded_spec_with_harbor_tasks(spec, spec_path, out, options, &[])
 }
 
 pub(crate) fn run_loaded_spec_with_harbor_tasks(
@@ -4409,6 +4446,82 @@ mod tests {
             min_effect_of_interest: None,
             runner: None,
         }
+    }
+    #[test]
+    fn agentic_judge_registration_precedes_handled_provider_failure() {
+        let root = unique_temp_dir("ordinary-agentic-registration").expect("temp root");
+        let db = root.join("runs.sqlite");
+        let spec_path = root.join("agentic-judge.json");
+        let output = root.join("output");
+        let mut config = agentic_judge_config();
+        config.credential_env =
+            format!("CRUCIBLE_MISSING_AGENTIC_JUDGE_KEY_{}", std::process::id());
+        config.generator_model = Some("test/generator".to_string());
+        config.harness = Some("test-harness".to_string());
+        config.tool_allowlist = vec!["read".to_string()];
+        config.format_sensitivity_check = true;
+        let mut spec = agentic_judge_spec();
+        spec.runner = Some(RunnerSpec {
+            kind: RunnerKind::AgenticJudge,
+            corpus: CorpusSpec::AgenticJudge {
+                config,
+                tasks: vec![AgenticJudgeTask {
+                    task_id: "judge-task".to_string(),
+                    candidate: "candidate".to_string(),
+                    rubric: "must pass".to_string(),
+                    expected_pass: None,
+                    refuse_on_mismatch: false,
+                    reference: None,
+                }],
+            },
+        });
+        std::fs::write(
+            &spec_path,
+            serde_json::to_vec(&spec).expect("serialize spec"),
+        )
+        .expect("write spec");
+
+        let error = run_and_persist_loaded_spec(
+            &db,
+            &spec,
+            &spec_path,
+            Some(&output),
+            &RunOptions::default(),
+            &[],
+        )
+        .expect_err("missing provider credentials should be handled as a failed run");
+        assert!(error
+            .to_string()
+            .contains("CRUCIBLE_MISSING_AGENTIC_JUDGE_KEY"));
+
+        let attempts = crate::run_store::ledger::list_attempts(
+            &db,
+            &crate::run_store::ledger::AttemptListFilter::default(),
+        )
+        .expect("list registered attempt");
+        assert_eq!(attempts.attempts.len(), 1);
+        assert_eq!(attempts.attempts[0].status, "failed");
+        let detail = crate::run_store::ledger::show_attempt(&db, &attempts.attempts[0].attempt_id)
+            .expect("show registered attempt");
+        assert_eq!(detail.requested_treatment["runner_kind"], "agentic_judge");
+        assert_eq!(detail.requested_treatment["model_provider"], "open_router");
+        assert_eq!(detail.requested_treatment["model_name"], "test/judge");
+        assert_eq!(
+            detail.requested_treatment["judge_prompt_hash"],
+            stable_hash_bytes([&b"Grade the candidate against the rubric."[..]])
+        );
+        assert_eq!(detail.requested_treatment["temperature"], 0);
+        assert_eq!(detail.requested_treatment["harness_name"], "test-harness");
+        assert_eq!(
+            detail.requested_treatment["tool_allowlist"],
+            serde_json::json!(["read"])
+        );
+        assert_eq!(
+            detail.requested_treatment["generator_model"],
+            "test/generator"
+        );
+        assert_eq!(detail.requested_treatment["format_sensitivity_check"], true);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     fn agentic_judge_config() -> AgenticJudgeConfig {
