@@ -19,10 +19,13 @@ use std::time::Duration;
 use rusqlite::{params, Connection};
 use serde_json::{Map, Value};
 
-use super::artifacts::{cas_path, copy_cas_object, hash_file, verify_artifact_references};
+use super::artifacts::{
+    cas_path, copy_cas_object, hash_file, ingest_artifacts, publish_staged_objects_with_sync,
+    verify_artifact_references,
+};
 use super::maintenance::{
     backup_stage_path, install_restore_targets_selected,
-    install_restore_targets_selected_with_hook, load_backup, BackupManifest,
+    install_restore_targets_selected_with_hook, load_backup, restore_with_hooks, BackupManifest,
 };
 use super::model::{definition_material, validate_terminal, ManifestDefinition};
 use super::*;
@@ -609,8 +612,8 @@ fn system_prompt_changes_definition_digest() {
 }
 
 #[test]
-fn reconciled_lost_record_matches_failure_columns() {
-    let root = scratch("reconcile-record");
+fn stale_unclaimed_registration_becomes_canonical_lost_record() {
+    let root = scratch("canonical-stale-loss");
     let db = root.join("ledger.sqlite");
     register_attempt(&db, &registration(&root)).unwrap();
     let conn = Connection::open(&db).unwrap();
@@ -620,21 +623,23 @@ fn reconciled_lost_record_matches_failure_columns() {
     )
     .unwrap();
     drop(conn);
+
     assert_eq!(reconcile_stale_attempts(&db, 1).unwrap(), 1);
     let conn = Connection::open(&db).unwrap();
-    let (status, outcome, quality_eligible, failure_class, failure_code, retryable, raw): (
-        String,
-        String,
-        i64,
-        String,
-        String,
-        i64,
-        String,
-    ) = conn
+    let (
+        status,
+        outcome,
+        quality_eligible,
+        failure_class,
+        failure_code,
+        retryable,
+        record_digest,
+        raw,
+    ): (String, String, i64, String, String, i64, String, String) = conn
         .query_row(
             "SELECT status, outcome, quality_eligible, failure_class,
-                        failure_code, retryable, record_json
-                 FROM eval_attempts WHERE attempt_id = 'attempt-1'",
+                    failure_code, retryable, record_digest, record_json
+             FROM eval_attempts WHERE attempt_id = 'attempt-1'",
             [],
             |row| {
                 Ok((
@@ -645,106 +650,115 @@ fn reconciled_lost_record_matches_failure_columns() {
                     row.get(4)?,
                     row.get(5)?,
                     row.get(6)?,
+                    row.get(7)?,
                 ))
             },
         )
         .unwrap();
     let record: Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(status, "lost");
-    assert_eq!(outcome, "unknown");
-    assert_eq!(quality_eligible, 0);
-    assert_eq!(failure_class, "infrastructure");
-    assert_eq!(failure_code, "stale_attempt");
-    assert_eq!(retryable, 1);
-    assert_eq!(record["status"], "lost");
-    assert_eq!(record["outcome"], "unknown");
-    assert_eq!(record["quality_eligible"], false);
-    assert_eq!(record["failure_class"], "infrastructure");
-    assert_eq!(record["failure_code"], "stale_attempt");
-    assert_eq!(record["retryable"], true);
+    assert_eq!(
+        (status, outcome, quality_eligible),
+        ("lost".to_string(), "unknown".to_string(), 0)
+    );
+    assert_eq!(
+        (failure_class, failure_code, retryable),
+        ("infrastructure".to_string(), "stale_attempt".to_string(), 1)
+    );
+    for flat in [
+        "status",
+        "outcome",
+        "quality_eligible",
+        "failure_class",
+        "failure_code",
+        "retryable",
+    ] {
+        assert!(record.get(flat).is_none(), "{flat} must not be duplicated");
+    }
+    assert_eq!(record["terminal"]["status"], "lost");
+    assert_eq!(record["terminal"]["outcome"], "unknown");
+    assert_eq!(record["terminal"]["quality_eligible"], false);
+    assert_eq!(record["terminal"]["failure_class"], "infrastructure");
+    assert_eq!(record["terminal"]["failure_code"], "stale_attempt");
+    assert_eq!(record["terminal"]["retryable"], true);
+    assert_eq!(record["artifacts"], serde_json::json!([]));
+    assert_eq!(
+        canonical_json(&record, "lost attempt record").unwrap().1,
+        record_digest
+    );
+
+    let (sequence, event_status, detail): (i64, String, String) = conn
+        .query_row(
+            "SELECT sequence, status, detail_json FROM eval_attempt_events
+             WHERE attempt_id = 'attempt-1' AND status = 'lost'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    let detail: Value = serde_json::from_str(&detail).unwrap();
+    assert_eq!(sequence, 1);
+    assert_eq!(event_status, "lost");
+    assert_eq!(
+        detail["record_digest"].as_str(),
+        Some(record_digest.as_str())
+    );
+    assert_eq!(detail["outcome"], "unknown");
+    assert_eq!(detail["quality_eligible"], false);
+    drop(conn);
+    let report = verify(&db, Some(&artifacts_root(&db))).unwrap();
+    assert!(report.ok, "{:?}", report.corrupt_records);
 }
 
 #[test]
-fn execution_claim_refreshes_reconciliation_freshness() {
-    let root = scratch("reconcile-claim-freshness");
+fn claimed_long_run_remains_finalizable_after_stale_reconciliation() {
+    let root = scratch("claimed-long-run-finalizable");
     let db = root.join("ledger.sqlite");
-    let active = registration(&root);
-    let mut stale = active.clone();
-    stale.identity.attempt_id = "attempt-2".to_string();
-    stale.identity.idempotency_key = "key-2".to_string();
-    register_attempt(&db, &active).unwrap();
-    register_attempt(&db, &stale).unwrap();
-
+    let registration = registration(&root);
+    let claimed = register_and_claim_attempt(&db, &registration).unwrap();
+    assert!(claimed.execution_claimed);
     let conn = Connection::open(&db).unwrap();
     conn.execute(
-        "UPDATE eval_attempts SET updated_at_unix_ms = 0 WHERE attempt_id IN (?1, ?2)",
-        params![active.identity.attempt_id, stale.identity.attempt_id],
+        "UPDATE eval_attempts SET updated_at_unix_ms = 0 WHERE attempt_id = 'attempt-1'",
+        [],
     )
     .unwrap();
     drop(conn);
 
-    let claimed = register_and_claim_attempt(&db, &active).unwrap();
-    assert!(claimed.execution_claimed);
-    let conn = Connection::open(&db).unwrap();
-    let (updated_at, executing_at): (i64, i64) = conn
-        .query_row(
-            "SELECT a.updated_at_unix_ms, e.created_at_unix_ms
-             FROM eval_attempts AS a
-             JOIN eval_attempt_events AS e ON e.attempt_id = a.attempt_id
-             WHERE a.attempt_id = ?1 AND e.status = 'executing'",
-            params![active.identity.attempt_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
-    assert!(updated_at > 0);
-    assert_eq!(updated_at, executing_at);
-    drop(conn);
-
-    assert_eq!(reconcile_stale_attempts(&db, updated_at - 1).unwrap(), 1);
-    let conn = Connection::open(&db).unwrap();
-    let (active_status, active_executing): (String, i64) = conn
-        .query_row(
-            "SELECT status,
-                    (SELECT COUNT(*) FROM eval_attempt_events
-                     WHERE attempt_id = ?1 AND status = 'executing')
-             FROM eval_attempts WHERE attempt_id = ?1",
-            params![active.identity.attempt_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
-    let (stale_status, stale_executing): (String, i64) = conn
-        .query_row(
-            "SELECT status,
-                    (SELECT COUNT(*) FROM eval_attempt_events
-                     WHERE attempt_id = ?1 AND status = 'executing')
-             FROM eval_attempts WHERE attempt_id = ?1",
-            params![stale.identity.attempt_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(active_status, "registered");
-    assert_eq!(active_executing, 1);
-    assert_eq!(stale_status, "lost");
-    assert_eq!(stale_executing, 0);
+    assert_eq!(reconcile_stale_attempts(&db, 1).unwrap(), 0);
+    let finalized = finalize_attempt(&db, &registration, &completed(&root), &root).unwrap();
+    assert!(!finalized.reused);
+    assert_eq!(finalized.status, "completed");
+    assert_eq!(finalized.outcome, "pass");
 }
 
 #[test]
-fn stale_reconciliation_skips_row_when_conditional_update_changes_nothing() {
-    let root = scratch("reconcile-concurrent-terminal");
+fn canonical_stale_transition_rolls_back_when_attempt_update_is_suppressed() {
+    let root = scratch("reconcile-suppressed-update");
     let db = root.join("ledger.sqlite");
     register_attempt(&db, &registration(&root)).unwrap();
     let conn = Connection::open(&db).unwrap();
     conn.execute_batch(
-        "CREATE TRIGGER reconcile_race BEFORE UPDATE OF record_digest ON eval_attempts
+        "CREATE TRIGGER suppress_stale_update BEFORE UPDATE OF record_digest ON eval_attempts
          WHEN OLD.attempt_id = 'attempt-1' AND OLD.status = 'registered'
          BEGIN
              SELECT RAISE(IGNORE);
          END;",
     )
     .unwrap();
+    conn.execute(
+        "UPDATE eval_attempts SET updated_at_unix_ms = 0 WHERE attempt_id = 'attempt-1'",
+        [],
+    )
+    .unwrap();
     drop(conn);
 
-    assert_eq!(reconcile_stale_attempts(&db, 1).unwrap(), 0);
+    let error = reconcile_stale_attempts(&db, 1)
+        .expect_err("suppressed canonical transition must fail atomically");
+    assert!(
+        error
+            .to_string()
+            .contains("terminal transition changed 0 rows"),
+        "{error:#}"
+    );
     let conn = Connection::open(&db).unwrap();
     let (status, event_count, lost_events): (String, i64, i64) = conn
         .query_row(
@@ -882,6 +896,46 @@ fn cas_writer_does_not_remove_another_temporary_object() {
     fs::write(&other_writer, b"other writer").unwrap();
     copy_cas_object(&source, &cas, None, None).unwrap();
     assert_eq!(fs::read(&other_writer).unwrap(), b"other writer");
+}
+
+#[test]
+fn cas_first_hash_ancestry_syncs_only_for_created_entries() {
+    let root = scratch("cas-first-hash-ancestry-sync");
+    let cas = root.join("cas");
+    fs::create_dir_all(&cas).unwrap();
+    let outcome = completed(&root);
+    let (digest, _) = hash_file(&root.join("evidence.txt")).unwrap();
+    let canonical = cas_path(&cas, &digest).unwrap();
+
+    let mut first_created = Vec::new();
+    ingest_artifacts(&root, &cas, &outcome.artifacts, &mut first_created).unwrap();
+    let mut first_syncs = Vec::new();
+    publish_staged_objects_with_sync(&mut first_created, |path| {
+        first_syncs.push(path.to_path_buf());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        first_syncs,
+        vec![
+            cas.clone(),
+            cas.join("sha256"),
+            canonical.parent().unwrap().to_path_buf(),
+        ]
+    );
+    remove_staged_objects(&first_created).unwrap();
+    drop(first_created);
+
+    let mut reused = Vec::new();
+    ingest_artifacts(&root, &cas, &outcome.artifacts, &mut reused).unwrap();
+    let mut reuse_syncs = Vec::new();
+    publish_staged_objects_with_sync(&mut reused, |path| {
+        reuse_syncs.push(path.to_path_buf());
+        Ok(())
+    })
+    .unwrap();
+    assert!(reuse_syncs.is_empty());
+    remove_staged_objects(&reused).unwrap();
 }
 
 #[cfg(unix)]
@@ -1685,7 +1739,7 @@ fn verify_rejects_recomputed_registered_projection_tampering() {
     assert!(report
         .corrupt_records
         .iter()
-        .any(|finding| finding.contains("registered projection")));
+        .any(|finding| finding.contains("invalid record envelope")));
 }
 
 #[test]
@@ -1706,7 +1760,7 @@ fn verify_rejects_attempt_projection_tampering() {
     assert!(report
         .corrupt_records
         .iter()
-        .any(|finding| finding.contains("duplicated terminal projection")));
+        .any(|finding| finding.contains("terminal projection does not match record JSON")));
 }
 
 #[test]
@@ -1805,6 +1859,147 @@ fn restore_fixture(name: &str) -> (PathBuf, PathBuf, BackupManifest) {
     backup(&db, &cas, &backup_dir).unwrap();
     let (manifest, _) = load_backup(&backup_dir).unwrap();
     (root, backup_dir, manifest)
+}
+
+#[test]
+fn restore_rejects_parent_traversal_and_preserves_aliased_victim() {
+    let (root, backup_dir, _) = restore_fixture("restore-parent-traversal-victim");
+    let alias = root.join("alias");
+    fs::create_dir(&alias).unwrap();
+    let victim = root.join("victim.sqlite");
+    fs::write(&victim, b"victim bytes").unwrap();
+    let artifacts = root.join("traversal-target").join("artifacts");
+
+    let error = restore(
+        &backup_dir,
+        &alias.join("..").join("victim.sqlite"),
+        &artifacts,
+    )
+    .unwrap_err();
+
+    assert!(format!("{error:#}").contains("parent traversal"));
+    assert_eq!(fs::read(&victim).unwrap(), b"victim bytes");
+    assert!(!artifacts.exists());
+}
+
+#[test]
+fn restore_retries_owned_stage_directory_collision_without_removing_it() {
+    let (root, backup_dir, _) = restore_fixture("restore-stage-collision-owned");
+    let restored = root.join("restored");
+    let db_target = restored.join("ledger.sqlite");
+    let artifacts_target = restored.join("artifacts");
+    let mut first = true;
+    let mut collision = None;
+
+    restore_with_hooks(
+        &backup_dir,
+        &db_target,
+        &artifacts_target,
+        |db_stage, _| {
+            if first {
+                fs::create_dir(db_stage).unwrap();
+                fs::write(db_stage.join("owner"), b"preexisting").unwrap();
+                collision = Some(db_stage.to_path_buf());
+                first = false;
+            }
+        },
+        |_| {},
+        || {},
+    )
+    .unwrap();
+
+    assert_eq!(
+        fs::read(collision.unwrap().join("owner")).unwrap(),
+        b"preexisting"
+    );
+    assert!(db_target.is_file());
+    assert!(artifacts_target.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_refuses_stage_symlink_and_preserves_its_victim() {
+    let (root, backup_dir, _) = restore_fixture("restore-stage-symlink-victim");
+    let restored = root.join("restored");
+    let db_target = restored.join("ledger.sqlite");
+    let artifacts_target = restored.join("artifacts");
+    let victim = root.join("victim");
+    fs::create_dir(&victim).unwrap();
+    fs::write(victim.join("owner"), b"victim").unwrap();
+    let mut first = true;
+    let mut created_db_stage = None;
+    let mut collision = None;
+
+    let error = restore_with_hooks(
+        &backup_dir,
+        &db_target,
+        &artifacts_target,
+        |db_stage, artifacts_stage| {
+            if first {
+                std::os::unix::fs::symlink(&victim, artifacts_stage).unwrap();
+                created_db_stage = Some(db_stage.to_path_buf());
+                collision = Some(artifacts_stage.to_path_buf());
+                first = false;
+            }
+        },
+        |_| {},
+        || {},
+    )
+    .unwrap_err();
+
+    assert!(format!("{error:#}").contains("restore staging path"));
+    assert_eq!(fs::read(victim.join("owner")).unwrap(), b"victim");
+    assert!(!created_db_stage.unwrap().exists());
+    assert!(fs::symlink_metadata(collision.unwrap())
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(!db_target.exists());
+    assert!(!artifacts_target.exists());
+}
+
+#[test]
+fn restore_rejects_staged_database_manifest_mismatch() {
+    let (root, backup_dir, _) = restore_fixture("restore-staged-manifest-mismatch");
+    let restored = root.join("restored");
+    let db_target = restored.join("ledger.sqlite");
+    let artifacts_target = restored.join("artifacts");
+
+    let error = restore_with_hooks(
+        &backup_dir,
+        &db_target,
+        &artifacts_target,
+        |_, _| {},
+        |staged_db| fs::write(staged_db, b"corrupt staged database").unwrap(),
+        || {},
+    )
+    .unwrap_err();
+
+    assert!(format!("{error:#}").contains("staged restore database does not match"));
+    assert!(!db_target.exists());
+    assert!(!artifacts_target.exists());
+}
+
+#[test]
+fn restore_install_race_preserves_concurrent_database_winner() {
+    let (root, backup_dir, _) = restore_fixture("restore-outer-install-race");
+    let restored = root.join("restored");
+    let db_target = restored.join("ledger.sqlite");
+    let artifacts_target = restored.join("artifacts");
+
+    let error = restore_with_hooks(
+        &backup_dir,
+        &db_target,
+        &artifacts_target,
+        |_, _| {},
+        |_| {},
+        || fs::write(&db_target, b"concurrent winner").unwrap(),
+    )
+    .unwrap_err();
+
+    assert!(format!("{error:#}").contains("installing restored database"));
+    assert_eq!(fs::read(&db_target).unwrap(), b"concurrent winner");
+    assert!(!artifacts_target.exists());
 }
 #[test]
 fn restore_staging_roots_follow_their_destination_parents() {

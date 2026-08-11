@@ -1118,6 +1118,49 @@ fn canonical_redacted_json<T: Serialize>(value: &T, label: &str) -> Result<Strin
     serde_json::to_string(&value).with_context(|| format!("serializing redacted {label}"))
 }
 
+/// Claim a Runner Exchange execution, or return its stored terminal result.
+pub(crate) fn begin_runner_exchange(
+    db_path: &Path,
+    request: &RunnerExchangeRequest,
+) -> Result<(ledger::RegisteredAttempt, Option<RunnerExchangeResult>)> {
+    let registration = crate::runner_exchange::ledger_registration(request)?;
+    let registered = ledger::register_and_claim_attempt(db_path, &registration)?;
+    if !ledger::is_terminal_status(&registered.status) {
+        return Ok((registered, None));
+    }
+
+    let expected_request = canonical_redacted_json(request, "runner exchange request")?;
+    let conn = open_initialized(db_path)?;
+    let stored: Option<(String, String)> = conn
+        .query_row(
+            "SELECT request_json, result_json
+             FROM runner_exchange_records
+             WHERE invocation_id = ?1 AND exchange_id = ?2
+             ORDER BY record_id
+             LIMIT 1",
+            params![request.provenance.invocation_id, request.exchange_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .context("looking up stored Runner Exchange result")?;
+    let (stored_request, stored_result) = stored.with_context(|| {
+        format!(
+            "terminal Runner Exchange attempt has no stored result for invocation {} exchange {}",
+            request.provenance.invocation_id, request.exchange_id
+        )
+    })?;
+    if stored_request != expected_request {
+        bail!(
+            "Runner Exchange retry conflicts with stored request for invocation {} exchange {}",
+            request.provenance.invocation_id,
+            request.exchange_id
+        )
+    }
+    let result = serde_json::from_str(&stored_result)
+        .context("deserializing stored Runner Exchange result")?;
+    Ok((registered, Some(result)))
+}
+
 fn insert_runner_exchange_record(
     tx: &Transaction<'_>,
     request: &RunnerExchangeRequest,

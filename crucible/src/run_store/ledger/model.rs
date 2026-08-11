@@ -417,36 +417,6 @@ pub(super) struct AttemptRecordEnvelope {
     #[serde(default)]
     pub quality_eligible: Option<bool>,
     #[serde(default)]
-    pub failure_class: Option<String>,
-    #[serde(default)]
-    pub failure_code: Option<String>,
-    #[serde(default)]
-    pub retryable: Option<bool>,
-    #[serde(default)]
-    pub observed_model_provider: Option<String>,
-    #[serde(default)]
-    pub observed_model_name: Option<String>,
-    #[serde(default)]
-    pub observed_reasoning_effort: Option<String>,
-    #[serde(default)]
-    pub observed_harness_name: Option<String>,
-    #[serde(default)]
-    pub observed_harness_version: Option<String>,
-    #[serde(default)]
-    pub observed_composition: Option<String>,
-    #[serde(default)]
-    pub judge_calibration_status: Option<String>,
-    #[serde(default)]
-    pub score: ScoreFields,
-    #[serde(default)]
-    pub usage: UsageFields,
-    #[serde(default)]
-    pub decision: Option<String>,
-    #[serde(default)]
-    pub started_at: Option<String>,
-    #[serde(default)]
-    pub finished_at: Option<String>,
-    #[serde(default)]
     pub terminal: Option<TerminalOutcome>,
     #[serde(default)]
     pub artifacts: Vec<ArtifactReference>,

@@ -541,7 +541,7 @@ pub(super) fn next_event_sequence(tx: &Transaction<'_>, attempt_id: &str) -> Res
     )?)
 }
 
-fn terminal_update_tx(
+pub(super) fn terminal_update_tx(
     tx: &Transaction<'_>,
     registration: &AttemptRegistration,
     outcome: &TerminalOutcome,
@@ -650,7 +650,7 @@ fn terminal_update_tx(
         i64_from_u64(usage.latency_ms, "latency_ms")?,
     ];
     let record_json = serde_json::to_string(&record_value)?;
-    tx.execute(
+    let changed = tx.execute(
         "UPDATE eval_attempts SET
              record_digest=?1, status=?2, outcome=?3, quality_eligible=?4,
              failure_class=?5, failure_code=?6, retryable=?7,
@@ -662,7 +662,7 @@ fn terminal_update_tx(
              input_tokens=?22, cache_tokens=?23, output_tokens=?24,
              cost_usd=?25, latency_ms=?26, decision=?27, started_at=?28,
              finished_at=?29, record_json=?30, updated_at_unix_ms=?31
-         WHERE attempt_id=?32",
+         WHERE attempt_id=?32 AND status='registered'",
         params![
             record_digest,
             outcome.status,
@@ -698,6 +698,12 @@ fn terminal_update_tx(
             registration.identity.attempt_id,
         ],
     )?;
+    if changed != 1 {
+        bail!(
+            "attempt {} terminal transition changed {changed} rows",
+            registration.identity.attempt_id
+        )
+    }
     let sequence = next_event_sequence(tx, &registration.identity.attempt_id)?;
     tx.execute(
         "INSERT INTO eval_attempt_events(

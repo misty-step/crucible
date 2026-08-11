@@ -243,7 +243,7 @@ fn ordinary_registration(
     {
         corpus.remove("config");
     }
-    let (provider, model, requested) = match (&runner.kind, &runner.corpus) {
+    let (provider, model, harness_name, requested) = match (&runner.kind, &runner.corpus) {
         (RunnerKind::PromptBenchmark, CorpusSpec::PromptBenchmark { config, .. }) => {
             let config = prompt_config_with_overrides(config, options);
             let provider = serde_json::to_value(config.provider)?
@@ -260,7 +260,7 @@ fn ordinary_registration(
                 "tool_allowlist": config.tool_allowlist.clone(),
                 "prompt_variant": options.prompt_variant.clone(),
             });
-            (provider, Some(config.model), requested)
+            (provider, Some(config.model), config.harness, requested)
         }
         (RunnerKind::AgenticJudge, CorpusSpec::AgenticJudge { config, .. }) => {
             let provider = serde_json::to_value(config.provider)?
@@ -277,11 +277,19 @@ fn ordinary_registration(
                 "generator_model": config.generator_model.clone(),
                 "format_sensitivity_check": config.format_sensitivity_check,
             });
-            (provider, Some(config.model.clone()), requested)
+            (
+                provider,
+                Some(config.model.clone()),
+                config.harness.clone(),
+                requested,
+            )
         }
-        (RunnerKind::KeyRecall, _) => {
-            (None, None, serde_json::json!({"runner_kind": "key_recall"}))
-        }
+        (RunnerKind::KeyRecall, _) => (
+            None,
+            None,
+            None,
+            serde_json::json!({"runner_kind": "key_recall"}),
+        ),
         _ => anyhow::bail!(
             "ordinary registration does not support runner {:?}",
             runner.kind
@@ -307,7 +315,7 @@ fn ordinary_registration(
             model_provider: provider,
             model_name: model,
             reasoning_effort: None,
-            harness_name: None,
+            harness_name,
             harness_version: None,
             composition: None,
             requested,
@@ -4501,6 +4509,23 @@ mod tests {
         .expect("list registered attempt");
         assert_eq!(attempts.attempts.len(), 1);
         assert_eq!(attempts.attempts[0].status, "failed");
+        assert_eq!(
+            attempts.attempts[0].harness.as_deref(),
+            Some("test-harness")
+        );
+        let harness_attempts = crate::run_store::ledger::list_attempts(
+            &db,
+            &crate::run_store::ledger::AttemptListFilter {
+                harness: Some("test-harness".to_string()),
+                ..crate::run_store::ledger::AttemptListFilter::default()
+            },
+        )
+        .expect("filter judge attempt by harness");
+        assert_eq!(harness_attempts.attempts.len(), 1);
+        assert_eq!(
+            harness_attempts.attempts[0].attempt_id,
+            attempts.attempts[0].attempt_id
+        );
         let detail = crate::run_store::ledger::show_attempt(&db, &attempts.attempts[0].attempt_id)
             .expect("show registered attempt");
         assert_eq!(detail.requested_treatment["runner_kind"], "agentic_judge");
@@ -6800,12 +6825,38 @@ mod tests {
             .parent()
             .expect("workspace root")
             .join("evals/prompt-smoke-v0.json");
-        let spec = super::load_spec(&spec_path).expect("prompt fixture");
+        let mut spec = super::load_spec(&spec_path).expect("prompt fixture");
+        let absent_registration = super::ordinary_registration(
+            &spec,
+            &spec_path,
+            &super::RunOptions::default(),
+            "ordinary-prompt-without-harness".to_string(),
+        )
+        .expect("absent-harness registration");
+        assert_eq!(absent_registration.treatment.harness_name, None);
+        assert_eq!(
+            absent_registration.treatment.requested["harness_name"],
+            serde_json::Value::Null
+        );
+        let CorpusSpec::PromptBenchmark { config, .. } =
+            &mut spec.runner.as_mut().expect("prompt runner").corpus
+        else {
+            panic!("prompt fixture must use prompt_benchmark");
+        };
+        config.harness = Some("ordinary-prompt-harness".to_string());
         let db = root.join("ledger.sqlite");
         let registration =
             super::register_ordinary_attempt(&db, &spec, &spec_path, &super::RunOptions::default())
                 .expect("registration")
                 .expect("prompt registration");
+        assert_eq!(
+            registration.treatment.harness_name.as_deref(),
+            Some("ordinary-prompt-harness")
+        );
+        assert_eq!(
+            registration.treatment.requested["harness_name"],
+            "ordinary-prompt-harness"
+        );
         super::finalize_ordinary_failure(
             &db,
             &root,
@@ -6823,6 +6874,19 @@ mod tests {
             Some("runner_execution_failed")
         );
         assert_eq!(detail.attempt.retryable, Some(true));
+        let harness_attempts = crate::run_store::ledger::list_attempts(
+            &db,
+            &crate::run_store::ledger::AttemptListFilter {
+                harness: Some("ordinary-prompt-harness".to_string()),
+                ..crate::run_store::ledger::AttemptListFilter::default()
+            },
+        )
+        .expect("filter prompt attempt by harness");
+        assert_eq!(harness_attempts.attempts.len(), 1);
+        assert_eq!(
+            harness_attempts.attempts[0].attempt_id,
+            registration.identity.attempt_id
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -206,21 +206,6 @@ fn verify_registered_projection(
         || envelope.status.as_deref() != Some("registered")
         || envelope.outcome.as_deref() != Some("unknown")
         || envelope.quality_eligible != Some(false)
-        || envelope.failure_class.is_some()
-        || envelope.failure_code.is_some()
-        || envelope.retryable.is_some()
-        || envelope.observed_model_provider.is_some()
-        || envelope.observed_model_name.is_some()
-        || envelope.observed_reasoning_effort.is_some()
-        || envelope.observed_harness_name.is_some()
-        || envelope.observed_harness_version.is_some()
-        || envelope.observed_composition.is_some()
-        || envelope.judge_calibration_status.is_some()
-        || envelope.score != Default::default()
-        || envelope.usage != Default::default()
-        || envelope.decision.is_some()
-        || envelope.started_at.is_some()
-        || envelope.finished_at.is_some()
         || envelope.terminal.is_some()
         || !envelope.artifacts.is_empty()
         || actual_terminal != Some(&expected_terminal)
@@ -488,61 +473,36 @@ fn logical_corruptions(conn: &Connection) -> Result<Vec<String>> {
                 None
             }
         };
-        if let Some(expected_terminal) = envelope.terminal.as_ref() {
-            if let Err(error) = validate_terminal(expected_terminal) {
+        if status != "registered" {
+            if envelope.status.is_some()
+                || envelope.outcome.is_some()
+                || envelope.quality_eligible.is_some()
+            {
                 findings.push(format!(
-                    "attempt {attempt_id}: invalid terminal projection: {error:#}"
+                    "attempt {attempt_id}: terminal record contains a flat projection"
                 ));
             }
-            if let Some(mut actual_terminal) = actual_terminal.clone() {
-                actual_terminal.artifacts = expected_terminal.artifacts.clone();
-                actual_terminal.judge_calibration_status =
-                    expected_terminal.judge_calibration_status.clone();
-                actual_terminal.missing_artifacts = expected_terminal.missing_artifacts.clone();
-                if actual_terminal != *expected_terminal {
-                    findings.push(format!(
-                        "attempt {attempt_id}: duplicated terminal projection does not match record JSON"
-                    ));
-                }
-            }
-        } else {
-            if status != "registered" && status != "lost" {
-                findings.push(format!(
-                    "attempt {attempt_id}: terminal projection missing for status {status}"
-                ));
-            }
-            let expected_flat = TerminalOutcome {
-                status: envelope.status.clone().unwrap_or_default(),
-                outcome: envelope.outcome.clone().unwrap_or_default(),
-                quality_eligible: envelope.quality_eligible.unwrap_or(false),
-                failure_class: envelope.failure_class.clone(),
-                failure_code: envelope.failure_code.clone(),
-                retryable: envelope.retryable,
-                observed_model_provider: envelope.observed_model_provider.clone(),
-                observed_model_name: envelope.observed_model_name.clone(),
-                observed_reasoning_effort: envelope.observed_reasoning_effort.clone(),
-                observed_harness_name: envelope.observed_harness_name.clone(),
-                observed_harness_version: envelope.observed_harness_version.clone(),
-                observed_composition: envelope.observed_composition.clone(),
-                judge_calibration_status: envelope.judge_calibration_status.clone(),
-                score: envelope.score.clone(),
-                usage: envelope.usage.clone(),
-                decision: envelope.decision.clone(),
-                started_at: envelope.started_at.clone(),
-                finished_at: envelope.finished_at.clone(),
-                ..TerminalOutcome::default()
-            };
-            if actual_terminal.as_ref() != Some(&expected_flat) {
-                findings.push(format!(
-                    "attempt {attempt_id}: flat record projection does not match eval_attempts"
-                ));
-            }
-            if is_terminal_status(&status) {
-                if let Err(error) = validate_terminal(&expected_flat) {
+            if let Some(expected_terminal) = envelope.terminal.as_ref() {
+                if let Err(error) = validate_terminal(expected_terminal) {
                     findings.push(format!(
                         "attempt {attempt_id}: invalid terminal projection: {error:#}"
                     ));
                 }
+                if let Some(mut actual_terminal) = actual_terminal.clone() {
+                    actual_terminal.artifacts = expected_terminal.artifacts.clone();
+                    actual_terminal.judge_calibration_status =
+                        expected_terminal.judge_calibration_status.clone();
+                    actual_terminal.missing_artifacts = expected_terminal.missing_artifacts.clone();
+                    if actual_terminal != *expected_terminal {
+                        findings.push(format!(
+                            "attempt {attempt_id}: terminal projection does not match record JSON"
+                        ));
+                    }
+                }
+            } else {
+                findings.push(format!(
+                    "attempt {attempt_id}: terminal projection missing for status {status}"
+                ));
             }
         }
 

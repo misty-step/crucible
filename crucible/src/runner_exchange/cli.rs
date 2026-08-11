@@ -5,8 +5,8 @@ static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Execute one stdin request with durable registration and execution claim before provider work.
 ///
-/// `begin` commits the normalized registration and claims provider execution. `finish` commits
-/// every result after execution, including validation and driver failures.
+/// `begin` commits the normalized registration, claims provider execution, or returns the exact
+/// stored result for a terminal retry. `finish` commits every result after execution.
 pub fn execute_stdio_with<B, F>(
     root: &Path,
     executable_override: Option<&Path>,
@@ -14,7 +14,12 @@ pub fn execute_stdio_with<B, F>(
     mut finish: F,
 ) -> Result<()>
 where
-    B: FnMut(&RunnerExchangeRequest) -> Result<crate::run_store::ledger::RegisteredAttempt>,
+    B: FnMut(
+        &RunnerExchangeRequest,
+    ) -> Result<(
+        crate::run_store::ledger::RegisteredAttempt,
+        Option<RunnerExchangeResult>,
+    )>,
     F: FnMut(&RunnerExchangeRequest, &RunnerExchangeResult) -> Result<()>,
 {
     let request_wire = match read_stdin_bounded(MAX_REQUEST_BYTES) {
@@ -27,8 +32,14 @@ where
                 format!("reading request from stdin failed: {error}"),
                 json!({}),
             );
-            let registered = begin(&request)?;
-            return emit_after_registration(&request, registered, result, &mut finish);
+            let (registered, stored_result) = begin(&request)?;
+            return emit_after_registration(
+                &request,
+                registered,
+                stored_result,
+                result,
+                &mut finish,
+            );
         }
     };
     let request: RunnerExchangeRequest = match serde_json::from_slice(&request_wire) {
@@ -41,20 +52,21 @@ where
                 "stdin is not a runner exchange request JSON object".to_string(),
                 json!({"parse_error": error.to_string()}),
             );
-            let registered = begin(&request)?;
-            return emit_after_registration(&request, registered, result, &mut finish);
+            let (registered, stored_result) = begin(&request)?;
+            return emit_after_registration(
+                &request,
+                registered,
+                stored_result,
+                result,
+                &mut finish,
+            );
         }
     };
-    let registered = begin(&request)?;
+    let (registered, stored_result) = begin(&request)?;
     if is_terminal_status(&registered.status) {
-        let result = refusal_result(
-            &request,
-            "already_finalized",
-            "runner exchange attempt is already finalized".to_string(),
-            json!({"status": registered.status}),
-            None,
+        return emit_result(
+            stored_result.context("terminal Runner Exchange retry has no stored result")?,
         );
-        return emit_result(result);
     }
     if !registered.execution_claimed {
         let result = refusal_result(
@@ -88,6 +100,7 @@ where
 fn emit_after_registration<F>(
     request: &RunnerExchangeRequest,
     registered: crate::run_store::ledger::RegisteredAttempt,
+    stored_result: Option<RunnerExchangeResult>,
     result: RunnerExchangeResult,
     finish: &mut F,
 ) -> Result<()>
@@ -95,13 +108,9 @@ where
     F: FnMut(&RunnerExchangeRequest, &RunnerExchangeResult) -> Result<()>,
 {
     if is_terminal_status(&registered.status) {
-        return emit_result(refusal_result(
-            request,
-            "already_finalized",
-            "runner exchange attempt is already finalized".to_string(),
-            json!({"status": registered.status}),
-            None,
-        ));
+        return emit_result(
+            stored_result.context("terminal Runner Exchange retry has no stored result")?,
+        );
     }
     if !registered.execution_claimed {
         return emit_result(refusal_result(

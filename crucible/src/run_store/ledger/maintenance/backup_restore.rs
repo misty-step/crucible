@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::io::{ErrorKind, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -261,28 +261,45 @@ fn restore_report(
     })
 }
 
-/// Restore a verified backup into absent targets, or complete a matching partial install.
+/// Resolve one restore target without permitting lexical parent traversal.
 fn normalized_target_path(path: &Path) -> Result<PathBuf> {
+    if path
+        .components()
+        .any(|component| component == Component::ParentDir)
+    {
+        bail!(
+            "restore target {} must not contain parent traversal",
+            path.display()
+        )
+    }
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir()?.join(path)
     };
-    let mut probe = absolute.clone();
+    let name = absolute
+        .file_name()
+        .with_context(|| format!("restore target {} has no file name", path.display()))?
+        .to_os_string();
+    let mut probe = absolute
+        .parent()
+        .with_context(|| format!("restore target {} has no parent", path.display()))?
+        .to_path_buf();
     let mut missing = Vec::new();
     while !probe.exists() {
-        let name = probe.file_name().with_context(|| {
+        let component = probe.file_name().with_context(|| {
             format!("restore target {} has no existing ancestor", path.display())
         })?;
-        missing.push(name.to_os_string());
+        missing.push(component.to_os_string());
         if !probe.pop() {
             bail!("restore target {} has no existing ancestor", path.display())
         }
     }
     let mut normalized = fs::canonicalize(&probe)?;
-    for name in missing.iter().rev() {
-        normalized.push(name);
+    for component in missing.iter().rev() {
+        normalized.push(component);
     }
+    normalized.push(name);
     Ok(normalized)
 }
 
@@ -380,6 +397,7 @@ fn install_restore_targets_selected_inner<F: FnOnce()>(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn install_restore_targets_selected(
     staged_db: &Path,
     staged_artifacts: &Path,
@@ -419,6 +437,66 @@ pub(crate) fn install_restore_targets_selected_with_hook<F: FnOnce()>(
         before_install,
     )
 }
+fn refuse_restore_stage_symlink(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            bail!(
+                "restore staging path {} must not be a symlink",
+                path.display()
+            )
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error)
+            .with_context(|| format!("inspecting restore staging path {}", path.display())),
+    }
+}
+
+fn allocate_restore_stage_dirs<F: FnMut(&Path, &Path)>(
+    db_parent: &Path,
+    artifacts_parent: &Path,
+    before_create: &mut F,
+) -> Result<(PathBuf, PathBuf)> {
+    loop {
+        let (db_stage, artifacts_stage) = restore_stage_paths(db_parent, artifacts_parent);
+        before_create(&db_stage, &artifacts_stage);
+        match fs::create_dir(&db_stage) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                refuse_restore_stage_symlink(&db_stage)?;
+                continue;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("creating database restore staging {}", db_stage.display())
+                })
+            }
+        }
+        match fs::create_dir(&artifacts_stage) {
+            Ok(()) => return Ok((db_stage, artifacts_stage)),
+            Err(error) => {
+                fs::remove_dir(&db_stage).with_context(|| {
+                    format!(
+                        "removing unused database restore staging {}",
+                        db_stage.display()
+                    )
+                })?;
+                fsync_parent(&db_stage)?;
+                if error.kind() == ErrorKind::AlreadyExists {
+                    refuse_restore_stage_symlink(&artifacts_stage)?;
+                    continue;
+                }
+                return Err(error).with_context(|| {
+                    format!(
+                        "creating artifact restore staging {}",
+                        artifacts_stage.display()
+                    )
+                });
+            }
+        }
+    }
+}
+
 pub(crate) fn restore_stage_paths(db_parent: &Path, artifacts_parent: &Path) -> (PathBuf, PathBuf) {
     let nonce = CAS_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     (
@@ -432,11 +510,19 @@ pub(crate) fn restore_stage_paths(db_parent: &Path, artifacts_parent: &Path) -> 
         )),
     )
 }
-pub(crate) fn restore(
+fn restore_inner<S, C, I>(
     backup: &Path,
     db_path: &Path,
     artifacts_root: &Path,
-) -> Result<RestoreReport> {
+    mut before_stage_create: S,
+    after_database_copy: C,
+    before_install: I,
+) -> Result<RestoreReport>
+where
+    S: FnMut(&Path, &Path),
+    C: FnOnce(&Path),
+    I: FnOnce(),
+{
     let db_target = normalized_target_path(db_path)?;
     let artifacts_target = normalized_target_path(artifacts_root)?;
     if db_target == artifacts_target
@@ -449,8 +535,8 @@ pub(crate) fn restore(
             artifacts_root.display()
         )
     }
-    let db_meta = fs::symlink_metadata(db_path).ok();
-    let artifacts_meta = fs::symlink_metadata(artifacts_root).ok();
+    let db_meta = fs::symlink_metadata(&db_target).ok();
+    let artifacts_meta = fs::symlink_metadata(&artifacts_target).ok();
     if db_meta
         .as_ref()
         .is_some_and(|meta| meta.file_type().is_symlink())
@@ -467,30 +553,41 @@ pub(crate) fn restore(
     let db_exists = db_meta.is_some();
     let artifacts_exist = artifacts_meta.is_some();
     if db_exists {
-        validate_database_against_manifest(db_path, &manifest)
+        validate_database_against_manifest(&db_target, &manifest)
             .context("existing restore database does not match backup")?;
     }
     if artifacts_exist {
-        validate_artifacts_against_manifest(artifacts_root, &manifest)
+        validate_artifacts_against_manifest(&artifacts_target, &manifest)
             .context("existing restore artifacts do not match backup")?;
     }
     if db_exists && artifacts_exist {
-        return restore_report(backup, db_path, artifacts_root, &manifest);
+        return restore_report(backup, &db_target, &artifacts_target, &manifest);
     }
 
-    let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = db_target.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let artifact_parent = artifacts_root.parent().unwrap_or_else(|| Path::new("."));
+    let artifact_parent = artifacts_target.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(artifact_parent)?;
-    let (db_stage, artifacts_stage) = restore_stage_paths(parent, artifact_parent);
+    let (db_stage, artifacts_stage) =
+        allocate_restore_stage_dirs(parent, artifact_parent, &mut before_stage_create)?;
     let install_db = !db_exists;
     let install_artifacts = !artifacts_exist;
+    let mut installation_completed = false;
     let result = (|| -> Result<RestoreReport> {
-        fs::create_dir_all(&db_stage)?;
         let staged_artifacts = artifacts_stage.join("artifacts");
-        fs::create_dir_all(&staged_artifacts)?;
+        fs::create_dir(&staged_artifacts)?;
         let staged_db = db_stage.join("ledger.sqlite");
         fs::copy(&backup_db, &staged_db)?;
+        OpenOptions::new()
+            .read(true)
+            .open(&staged_db)
+            .context("opening staged restore database for sync")?
+            .sync_all()
+            .context("syncing staged restore database")?;
+        fsync_parent(&staged_db)?;
+        after_database_copy(&staged_db);
+        validate_database_against_manifest(&staged_db, &manifest)
+            .context("staged restore database does not match backup manifest")?;
         for artifact in &manifest.artifacts {
             let hash = normalize_digest(&artifact.sha256, "backup artifact sha256")?;
             let source = cas_path(&backup.join("artifacts"), &hash)?;
@@ -512,15 +609,17 @@ pub(crate) fn restore(
                 staged_report.foreign_key_violations
             )
         }
-        install_restore_targets_selected(
+        install_restore_targets_selected_inner(
             &staged_db,
             &staged_artifacts,
-            db_path,
-            artifacts_root,
+            &db_target,
+            &artifacts_target,
             install_db,
             install_artifacts,
+            before_install,
         )?;
-        let final_report = verify(db_path, Some(artifacts_root))?;
+        installation_completed = true;
+        let final_report = verify(&db_target, Some(&artifacts_target))?;
         if !final_report.ok {
             bail!(
                 "restored ledger failed final integrity verification: records={:?}, foreign_keys={:?}",
@@ -528,18 +627,18 @@ pub(crate) fn restore(
                 final_report.foreign_key_violations
             )
         }
-        restore_report(backup, db_path, artifacts_root, &manifest)
+        restore_report(backup, &db_target, &artifacts_target, &manifest)
     })();
     match result {
         Ok(report) => Ok(report),
         Err(error) => {
-            if install_db {
-                let _ = fs::remove_file(db_path);
-                let _ = fsync_parent(db_path);
+            if installation_completed && install_db {
+                let _ = fs::remove_file(&db_target);
+                let _ = fsync_parent(&db_target);
             }
-            if install_artifacts {
-                let _ = fs::remove_dir_all(artifacts_root);
-                let _ = fsync_parent(artifacts_root);
+            if installation_completed && install_artifacts {
+                let _ = fs::remove_dir_all(&artifacts_target);
+                let _ = fsync_parent(&artifacts_target);
             }
             let _ = fs::remove_dir_all(&db_stage);
             let _ = fs::remove_dir_all(&artifacts_stage);
@@ -548,4 +647,37 @@ pub(crate) fn restore(
             Err(error)
         }
     }
+}
+
+/// Restore a verified backup into absent targets, or complete a matching partial install.
+pub(crate) fn restore(
+    backup: &Path,
+    db_path: &Path,
+    artifacts_root: &Path,
+) -> Result<RestoreReport> {
+    restore_inner(backup, db_path, artifacts_root, |_, _| {}, |_| {}, || {})
+}
+
+#[cfg(test)]
+pub(crate) fn restore_with_hooks<S, C, I>(
+    backup: &Path,
+    db_path: &Path,
+    artifacts_root: &Path,
+    before_stage_create: S,
+    after_database_copy: C,
+    before_install: I,
+) -> Result<RestoreReport>
+where
+    S: FnMut(&Path, &Path),
+    C: FnOnce(&Path),
+    I: FnOnce(),
+{
+    restore_inner(
+        backup,
+        db_path,
+        artifacts_root,
+        before_stage_create,
+        after_database_copy,
+        before_install,
+    )
 }

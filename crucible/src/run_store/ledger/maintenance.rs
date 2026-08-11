@@ -9,6 +9,7 @@ pub(crate) use backup_restore::{backup, restore};
 pub(crate) use backup_restore::{
     backup_stage_path, install_restore_targets_selected,
     install_restore_targets_selected_with_hook, load_backup, restore_stage_paths,
+    restore_with_hooks,
 };
 pub(crate) use stale::reconcile_stale_attempts;
 pub(crate) use verification::verify;

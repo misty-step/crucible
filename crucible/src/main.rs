@@ -890,18 +890,12 @@ fn main() -> ExitCode {
                 ..
             } => {
                 let db = db.clone().unwrap_or_else(run_store::default_db_path);
-                let registration_db = db.clone();
+                let begin_db = db.clone();
                 let finish_db = db.clone();
                 runner_exchange::execute_stdio_with(
                     root,
                     executable.as_deref(),
-                    move |request| {
-                        let registration = runner_exchange::ledger_registration(request)?;
-                        run_store::ledger::register_and_claim_attempt(
-                            &registration_db,
-                            &registration,
-                        )
-                    },
+                    move |request| run_store::begin_runner_exchange(&begin_db, request),
                     move |request, result| {
                         runner_exchange::finalize_and_project(&finish_db, root, request, result)
                     },

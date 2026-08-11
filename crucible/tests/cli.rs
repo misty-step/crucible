@@ -3504,12 +3504,8 @@ fn exchange_input_digest(workspace: &Path) -> String {
     format!("sha256:{:x}", hasher.finalize())
 }
 
-fn run_exchange_cli(
-    root: &Path,
-    db: &Path,
-    request: &serde_json::Value,
-) -> (std::process::Output, serde_json::Value) {
-    let mut child = crucible()
+fn spawn_exchange_cli(root: &Path, db: &Path) -> Child {
+    crucible()
         .arg("runner-exchange")
         .arg("execute")
         .arg("--root")
@@ -3531,7 +3527,15 @@ fn run_exchange_cli(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn runner exchange CLI");
+        .expect("spawn runner exchange CLI")
+}
+
+fn run_exchange_cli(
+    root: &Path,
+    db: &Path,
+    request: &serde_json::Value,
+) -> (std::process::Output, serde_json::Value) {
+    let mut child = spawn_exchange_cli(root, db);
     let mut stdin = child.stdin.take().expect("runner exchange stdin");
     writeln!(stdin, "{request}").expect("write runner exchange request");
     drop(stdin);
@@ -3541,9 +3545,8 @@ fn run_exchange_cli(
     (output, result)
 }
 
-#[test]
-fn runner_exchange_cli_smokes_success_refusal_and_malformed_authority() {
-    let root = temp_root("runner-exchange-cli");
+fn runner_exchange_success_fixture(tag: &str) -> (PathBuf, PathBuf, serde_json::Value) {
+    let root = temp_root(tag);
     let db = root.join("runner-exchange.sqlite");
     let workspace = root.join("workspace");
     std::fs::create_dir_all(&workspace).expect("create exchange workspace");
@@ -3599,6 +3602,13 @@ fn runner_exchange_cli_smokes_success_refusal_and_malformed_authority() {
     )
     .expect("write child result");
     request["input"]["digest"] = json!(exchange_input_digest(&workspace));
+    (root, db, request)
+}
+
+#[test]
+fn runner_exchange_cli_smokes_success_refusal_and_malformed_authority() {
+    let (root, db, request) = runner_exchange_success_fixture("runner-exchange-cli");
+    let workspace = root.join("workspace");
 
     let (success_output, success) = run_exchange_cli(&root, &db, &request);
     assert!(
@@ -3616,9 +3626,12 @@ fn runner_exchange_cli_smokes_success_refusal_and_malformed_authority() {
         .iter()
         .any(|item| item["kind"] == "transcript"));
     let (replay_output, replay) = run_exchange_cli(&root, &db, &request);
-    assert!(!replay_output.status.success());
-    assert_eq!(replay["status"], "refused");
-    assert_eq!(replay["error"]["code"], "already_finalized");
+    assert!(
+        replay_output.status.success(),
+        "terminal replay exits zero: {}",
+        String::from_utf8_lossy(&replay_output.stderr)
+    );
+    assert_eq!(replay, success, "terminal replay returns the stored result");
     assert_eq!(
         std::fs::read_to_string(workspace.join("provider-count.txt")).unwrap(),
         "x"
@@ -3696,6 +3709,64 @@ fn runner_exchange_cli_smokes_success_refusal_and_malformed_authority() {
         })
         .expect("count legacy exchange records");
     assert_eq!(legacy_count, 4);
+}
+
+#[test]
+fn runner_exchange_cli_transport_loss_retry_replays_stored_success_without_provider_work() {
+    let (root, db, request) =
+        runner_exchange_success_fixture("runner-exchange-transport-loss-replay");
+    let workspace = root.join("workspace");
+    let mut child = spawn_exchange_cli(&root, &db);
+    drop(
+        child
+            .stdout
+            .take()
+            .expect("runner exchange stdout transport"),
+    );
+    let mut stdin = child.stdin.take().expect("runner exchange stdin");
+    writeln!(stdin, "{request}").expect("write runner exchange request");
+    drop(stdin);
+    let lost = child
+        .wait_with_output()
+        .expect("wait for lost runner exchange transport");
+    assert!(
+        !lost.status.success(),
+        "closed stdout must fail after committing the result"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("provider-count.txt")).unwrap(),
+        "x",
+        "the first execution reaches provider work once"
+    );
+
+    let stored_json: String = Connection::open(&db)
+        .expect("open runner exchange ledger")
+        .query_row(
+            "SELECT result_json FROM runner_exchange_records
+             WHERE invocation_id = ?1 AND exchange_id = ?2",
+            [
+                request["provenance"]["invocation_id"].as_str().unwrap(),
+                request["exchange_id"].as_str().unwrap(),
+            ],
+            |row| row.get(0),
+        )
+        .expect("load committed runner exchange result");
+    let stored: serde_json::Value =
+        serde_json::from_str(&stored_json).expect("parse committed runner exchange result");
+    assert_eq!(stored["status"], "success");
+
+    let (retry_output, retry) = run_exchange_cli(&root, &db, &request);
+    assert!(
+        retry_output.status.success(),
+        "retry emits the stored success: {}",
+        String::from_utf8_lossy(&retry_output.stderr)
+    );
+    assert_eq!(retry, stored, "retry result is the canonical stored result");
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("provider-count.txt")).unwrap(),
+        "x",
+        "terminal retry performs zero provider calls"
+    );
 }
 
 #[test]

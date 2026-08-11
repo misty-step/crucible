@@ -60,9 +60,10 @@ fn publication_lock_path(canonical_path: &Path) -> Result<&Path> {
     canonical_path
         .parent()
         .and_then(Path::parent)
+        .and_then(Path::parent)
         .with_context(|| {
             format!(
-                "CAS object {} is missing its sha256 directory",
+                "CAS object {} is missing its CAS root",
                 canonical_path.display()
             )
         })
@@ -104,6 +105,42 @@ fn sync_directory(path: &Path) -> Result<()> {
 
 #[cfg(not(unix))]
 fn sync_directory(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+fn ensure_cas_directory_ancestry(
+    cas_root: &Path,
+    canonical_path: &Path,
+    sync: &mut impl FnMut(&Path) -> Result<()>,
+) -> Result<()> {
+    let canonical_parent = canonical_path
+        .parent()
+        .with_context(|| format!("CAS object {} has no parent", canonical_path.display()))?;
+    let relative_parent = canonical_parent.strip_prefix(cas_root).with_context(|| {
+        format!(
+            "CAS object {} is outside root {}",
+            canonical_path.display(),
+            cas_root.display()
+        )
+    })?;
+    let mut directory = cas_root.to_path_buf();
+    for component in relative_parent.components() {
+        directory.push(component);
+        match fs::create_dir(&directory) {
+            Ok(()) => {
+                let parent = directory.parent().with_context(|| {
+                    format!("CAS directory {} has no parent", directory.display())
+                })?;
+                sync(parent)?;
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists && directory.is_dir() => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("creating CAS directory {}", directory.display()))
+            }
+        }
+    }
     Ok(())
 }
 
@@ -246,10 +283,6 @@ fn stage_cas_object(
         }
         verify_object(&staged_path, &actual, size)?;
         let canonical_path = cas_path(root, &actual)?;
-        if let Some(parent) = canonical_path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("creating CAS directory {}", parent.display()))?;
-        }
         Ok((actual, size, canonical_path))
     })();
     match result {
@@ -501,6 +534,13 @@ pub(crate) fn stage_artifacts(
 
 /// Publish private stages before the caller opens its short writer transaction.
 pub(crate) fn publish_staged_objects(created: &mut [CreatedCasObject]) -> Result<()> {
+    publish_staged_objects_with_sync(created, sync_directory)
+}
+
+pub(super) fn publish_staged_objects_with_sync(
+    created: &mut [CreatedCasObject],
+    mut sync: impl FnMut(&Path) -> Result<()>,
+) -> Result<()> {
     if created.is_empty() {
         return Ok(());
     }
@@ -515,11 +555,12 @@ pub(crate) fn publish_staged_objects(created: &mut [CreatedCasObject]) -> Result
         created[0].publication_guard = Some(CasPublicationGuard::acquire(&lock_path)?);
     }
     for object in created {
+        ensure_cas_directory_ancestry(&lock_path, &object.canonical_path, &mut sync)?;
         match fs::hard_link(&object.staged_path, &object.canonical_path) {
             Ok(()) => {
                 object.canonical_created = true;
                 if let Some(parent) = object.canonical_path.parent() {
-                    sync_directory(parent)?;
+                    sync(parent)?;
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
