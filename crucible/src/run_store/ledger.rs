@@ -37,7 +37,9 @@ pub(crate) use attempts::{
     register_and_claim_attempt, register_attempt, renew_attempt_execution,
 };
 pub(crate) use import::import_manifest;
-pub(crate) use maintenance::{backup, reconcile_stale_attempts, restore, verify};
+pub(crate) use maintenance::{
+    backup, reconcile_stale_attempts, recover_crash_orphans, restore, verify,
+};
 pub(crate) use model::{canonical_json, init_schema, is_terminal_status, FinalizedAttempt};
 pub(crate) use query::{
     list_attempts, query_artifact_references, resolve_artifact_uri, show_attempt,

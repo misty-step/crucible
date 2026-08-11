@@ -39,6 +39,8 @@ pub struct HarborReliabilityPolicy {
     pub class: &'static str,
     pub stage: &'static str,
     pub retryable: bool,
+    pub quality_eligible: bool,
+    pub runtime: bool,
 }
 /// The two outcome classes a completed Harbor process can produce.
 #[derive(Debug, Clone, PartialEq)]
@@ -47,109 +49,74 @@ pub enum HarborOutcome {
     Reliability(HarborReliability),
 }
 
-/// Return the canonical Harbor code, class, stage, and retry policy.
+/// Return the canonical Harbor reliability policy.
 ///
 /// Unknown codes are rejected so callers cannot project arbitrary strings into
 /// the public reliability surface.
 pub fn harbor_reliability_policy(code: &str) -> Option<HarborReliabilityPolicy> {
-    let policy = |code, class, stage, retryable| HarborReliabilityPolicy {
-        code,
-        class,
-        stage,
-        retryable,
-    };
-    match code {
-        "provider_request_failed" => {
-            Some(policy("provider_request_failed", "provider", "run", true))
-        }
-        "provider_rate_limited" => Some(policy("provider_rate_limited", "provider", "run", true)),
-        "provider_authentication_failed" => Some(policy(
+    let (code, class, stage, retryable, runtime) = match code {
+        "provider_request_failed" => ("provider_request_failed", "provider", "run", true, true),
+        "provider_rate_limited" => ("provider_rate_limited", "provider", "run", true, true),
+        "provider_authentication_failed" => (
             "provider_authentication_failed",
             "provider",
             "run",
             false,
-        )),
-        "provider_budget_exceeded" => {
-            Some(policy("provider_budget_exceeded", "provider", "run", false))
-        }
-        "provider_policy_refused" => {
-            Some(policy("provider_policy_refused", "provider", "run", false))
-        }
-        "adapter_timeout" => Some(policy("adapter_timeout", "timeout", "run", true)),
-        "harbor_timeout" => Some(policy("harbor_timeout", "timeout", "run", true)),
-        "verifier_reward_missing" => {
-            Some(policy("verifier_reward_missing", "harness", "grade", false))
-        }
-        "verifier_reward_invalid" => {
-            Some(policy("verifier_reward_invalid", "harness", "grade", false))
-        }
-        "harbor_execution_failed" => {
-            Some(policy("harbor_execution_failed", "harness", "run", false))
-        }
-        "harbor_command_invalid" => {
-            Some(policy("harbor_command_invalid", "harness", "launch", false))
-        }
-        "harbor_job_setup_failed" => Some(policy(
-            "harbor_job_setup_failed",
-            "harness",
-            "launch",
             false,
-        )),
-        "harbor_spawn_failed" => Some(policy("harbor_spawn_failed", "harness", "launch", false)),
-        "harbor_status_failed" => Some(policy("harbor_status_failed", "harness", "collect", false)),
-        "harbor_output_failed" => Some(policy("harbor_output_failed", "harness", "collect", false)),
-        "harbor_process_failed" => {
-            Some(policy("harbor_process_failed", "harness", "collect", false))
-        }
-        "harbor_trial_missing" => Some(policy("harbor_trial_missing", "harness", "collect", false)),
-        "harbor_trial_evidence_unreadable" => Some(policy(
+        ),
+        "provider_budget_exceeded" => ("provider_budget_exceeded", "provider", "run", false, false),
+        "provider_policy_refused" => ("provider_policy_refused", "provider", "run", false, false),
+        "adapter_timeout" => ("adapter_timeout", "timeout", "run", true, true),
+        "harbor_timeout" => ("harbor_timeout", "timeout", "run", true, true),
+        "verifier_reward_missing" => ("verifier_reward_missing", "harness", "grade", false, false),
+        "verifier_reward_invalid" => ("verifier_reward_invalid", "harness", "grade", false, false),
+        "harbor_execution_failed" => ("harbor_execution_failed", "harness", "run", false, true),
+        "harbor_command_invalid" => ("harbor_command_invalid", "harness", "launch", false, false),
+        "harbor_job_setup_failed" => ("harbor_job_setup_failed", "harness", "launch", false, true),
+        "harbor_spawn_failed" => ("harbor_spawn_failed", "harness", "launch", false, true),
+        "harbor_status_failed" => ("harbor_status_failed", "harness", "collect", false, true),
+        "harbor_output_failed" => ("harbor_output_failed", "harness", "collect", false, true),
+        "harbor_process_failed" => ("harbor_process_failed", "harness", "collect", false, true),
+        "harbor_trial_missing" => ("harbor_trial_missing", "harness", "collect", false, true),
+        "harbor_trial_evidence_unreadable" => (
             "harbor_trial_evidence_unreadable",
             "harness",
             "collect",
             false,
-        )),
-        "harbor_trial_malformed" => Some(policy(
-            "harbor_trial_malformed",
-            "harness",
-            "collect",
-            false,
-        )),
-        "fallback_detected" => Some(policy("fallback_detected", "fallback", "collect", false)),
-        "max_turns_exceeded" => Some(policy("max_turns_exceeded", "timeout", "collect", false)),
-        "confinement_violation" => Some(policy("confinement_violation", "scope", "collect", false)),
-        "response_identity_unverified" => Some(policy(
+            true,
+        ),
+        "harbor_trial_malformed" => ("harbor_trial_malformed", "harness", "collect", false, false),
+        "fallback_detected" => ("fallback_detected", "fallback", "collect", false, false),
+        "max_turns_exceeded" => ("max_turns_exceeded", "timeout", "collect", false, true),
+        "confinement_violation" => ("confinement_violation", "scope", "collect", false, false),
+        "response_identity_unverified" => (
             "response_identity_unverified",
             "receipt",
             "collect",
             false,
-        )),
-        "exchange_non_success" => {
-            Some(policy("exchange_non_success", "provider", "collect", false))
-        }
-        _ => None,
-    }
+            false,
+        ),
+        "exchange_non_success" => ("exchange_non_success", "provider", "collect", false, false),
+        _ => return None,
+    };
+    Some(HarborReliabilityPolicy {
+        code,
+        class,
+        stage,
+        retryable,
+        quality_eligible: false,
+        runtime,
+    })
 }
 
 /// Classify whether a Harbor reliability policy represents runtime work.
+///
+/// Canonical code classification comes from its policy. The class and
+/// retryability inputs preserve generic ordinary-runner behavior.
 pub fn harbor_reliability_is_runtime(class: &str, code: &str, retryable: bool) -> bool {
-    matches!(class, "timeout" | "execution" | "runtime")
+    harbor_reliability_policy(code).is_some_and(|policy| policy.runtime)
+        || matches!(class, "timeout" | "execution" | "runtime")
         || (class == "provider" && retryable)
-        || matches!(
-            code,
-            "adapter_timeout"
-                | "harbor_timeout"
-                | "harbor_execution_failed"
-                | "harbor_job_setup_failed"
-                | "harbor_spawn_failed"
-                | "harbor_status_failed"
-                | "harbor_output_failed"
-                | "harbor_process_failed"
-                | "harbor_trial_missing"
-                | "harbor_trial_evidence_unreadable"
-                | "provider_request_failed"
-                | "provider_rate_limited"
-                | "max_turns_exceeded"
-        )
 }
 
 /// Resolve Harbor's named or sole verifier reward with one bounded policy.

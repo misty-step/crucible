@@ -88,6 +88,113 @@ fn terminal_outcome(
     ))
 }
 
+fn native_harbor_aggregate_terminal(
+    spec: &EvalSpec,
+    spec_path: &Path,
+    report: &RunReport,
+) -> anyhow::Result<(
+    crate::run_store::ledger::AttemptRegistration,
+    crate::run_store::ledger::TerminalOutcome,
+)> {
+    use crate::run_store::ledger::{
+        AttemptIdentity, AttemptRegistration, NormalizedDefinition, RequestedTreatment, UsageFields,
+    };
+
+    let runner = spec
+        .runner
+        .as_ref()
+        .context("native Harbor aggregate requires a runner")?;
+    let CorpusSpec::HarborTasks { config, .. } = &runner.corpus else {
+        anyhow::bail!("native Harbor aggregate requires corpus.source=harbor_tasks");
+    };
+    let eval = report
+        .evals
+        .first()
+        .context("native Harbor aggregate report has no eval result")?;
+    let benchmark_id = spec_id(spec, spec_path);
+    let report_digest =
+        crate::runner_exchange::canonical_json_sha256(report, "native Harbor aggregate report")?;
+    let attempt_id = format!("harbor-aggregate:{report_digest}");
+    let reasoning_effort = config
+        .agent_kwargs
+        .get("reasoning_effort")
+        .or_else(|| config.agent_kwargs.get("thinking"))
+        .cloned();
+    let model_provider = config
+        .model
+        .as_deref()
+        .and_then(|model| model.split_once('/'))
+        .map(|(provider, _)| provider.to_string());
+    let requested = serde_json::json!({
+        "runner_kind": "harbor_task",
+        "agent": config.agent,
+        "agent_import_path": config.agent_import_path,
+        "model_name": config.model,
+        "composition": config.agent_kwargs.get("composition"),
+        "reasoning_effort": reasoning_effort,
+        "network_authority": if config.agent_allowed_hosts.is_empty() { "task_manifest" } else { "agent_allowlist" },
+        "agent_allowed_hosts": config.agent_allowed_hosts,
+        "resource_envelope": config.resource_envelope,
+        "harbor_version": super::harbor_runner::REQUIRED_HARBOR_VERSION,
+        "job_timeout_ms": config.job_timeout_ms,
+    });
+    let (source_revision, source_repo) = crate::run_store::git_provenance(spec_path.to_str());
+    let registration = AttemptRegistration {
+        identity: AttemptIdentity {
+            attempt_id: attempt_id.clone(),
+            idempotency_key: attempt_id,
+            source: "native_harbor".to_string(),
+            benchmark_id: benchmark_id.clone(),
+            task_id: None,
+        },
+        definition: NormalizedDefinition {
+            eval_id: benchmark_id,
+            schema_version: Some(spec.schema_version.clone()),
+            definition: serde_json::to_value(spec)?,
+            source_repo,
+            source_revision,
+        },
+        treatment: RequestedTreatment {
+            model_provider: model_provider.clone(),
+            model_name: config.model.clone(),
+            reasoning_effort: reasoning_effort.clone(),
+            harness_name: Some(config.agent.clone()),
+            harness_version: Some(super::harbor_runner::REQUIRED_HARBOR_VERSION.to_string()),
+            composition: config.agent_kwargs.get("composition").cloned(),
+            requested,
+        },
+        request_envelope: None,
+    };
+    let outcome =
+        crate::run_store::ordinary_terminal_outcome(crate::run_store::OrdinaryTerminalInput {
+            eval,
+            reliability: None,
+            allowed_for_quality: true,
+            observed_model_provider: model_provider,
+            observed_model_name: config.model.clone(),
+            observed_reasoning_effort: reasoning_effort,
+            observed_harness_name: Some(config.agent.clone()),
+            observed_harness_version: None,
+            observed_composition: config.agent_kwargs.get("composition").cloned(),
+            judge_calibration_status: None,
+            usage: UsageFields::default(),
+            decision: Some(spec.decision.clone()),
+        });
+    Ok((registration, outcome))
+}
+
+fn persist_native_harbor_aggregate_report(
+    db_path: &Path,
+    spec: &EvalSpec,
+    spec_path: &Path,
+    report: &RunReport,
+) -> anyhow::Result<crate::run_store::PersistedReport> {
+    let (registration, terminal_outcome) =
+        native_harbor_aggregate_terminal(spec, spec_path, report)?;
+    crate::run_store::ledger::register_attempt(db_path, &registration)?;
+    persist_registered_report(db_path, report, &registration, &terminal_outcome)
+}
+
 /// Register one ordinary key-recall, prompt-benchmark, or agentic-judge attempt
 /// before the runner performs any provider or corpus work. Harbor owns its
 /// per-task registrations separately.
@@ -176,8 +283,8 @@ fn persist_registered_report(
     }
 }
 
-/// Register, execute, finalize handled failures, and persist one ordinary run.
-/// Harbor keeps its per-task registrations inside the Harbor runner.
+/// Register, execute, finalize handled failures, and persist one run.
+/// Harbor keeps its per-task registrations and adds one completed aggregate here.
 pub(crate) fn run_and_persist_loaded_spec(
     db_path: &Path,
     spec: &EvalSpec,
@@ -236,7 +343,7 @@ pub(crate) fn run_and_persist_loaded_spec(
             Ok((result.report, stored))
         }
         LoadedSpecExecution::Harbor(report) => {
-            let stored = crate::run_store::persist_report(db_path, &report)?;
+            let stored = persist_native_harbor_aggregate_report(db_path, spec, spec_path, &report)?;
             Ok((report, stored))
         }
     }

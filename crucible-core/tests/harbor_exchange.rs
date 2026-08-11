@@ -1,7 +1,7 @@
 use crucible_core::{
-    harbor_outcome, harbor_reliability_policy, harbor_reward, harbor_task_result_to_exchange,
-    validate_harbor_trial_identity, EvidenceReference, ExchangeResultProvenance, ExchangeStatus,
-    ExchangeUsage, HarborOutcome, RunnerExchangeRequest,
+    harbor_outcome, harbor_reliability_is_runtime, harbor_reliability_policy, harbor_reward,
+    harbor_task_result_to_exchange, validate_harbor_trial_identity, EvidenceReference,
+    ExchangeResultProvenance, ExchangeStatus, ExchangeUsage, HarborOutcome, RunnerExchangeRequest,
 };
 
 fn harbor_request() -> RunnerExchangeRequest {
@@ -235,4 +235,101 @@ fn provider_policy_refusal_is_provider_run_and_non_retryable() {
         (policy.class, policy.stage, policy.retryable),
         ("provider", "run", false)
     );
+}
+
+fn assert_policy(
+    code: &'static str,
+    class: &'static str,
+    stage: &'static str,
+    retryable: bool,
+    runtime: bool,
+) {
+    let policy = harbor_reliability_policy(code).expect("canonical policy");
+    assert_eq!(
+        (
+            policy.code,
+            policy.class,
+            policy.stage,
+            policy.retryable,
+            policy.quality_eligible,
+            policy.runtime,
+        ),
+        (code, class, stage, retryable, false, runtime),
+        "{code}"
+    );
+    assert_eq!(
+        harbor_reliability_is_runtime(class, code, retryable),
+        runtime,
+        "{code}"
+    );
+}
+
+#[test]
+fn harbor_reliability_policy_preserves_every_code_result() {
+    assert_policy("provider_request_failed", "provider", "run", true, true);
+    assert_policy("provider_rate_limited", "provider", "run", true, true);
+    assert_policy(
+        "provider_authentication_failed",
+        "provider",
+        "run",
+        false,
+        false,
+    );
+    assert_policy("provider_budget_exceeded", "provider", "run", false, false);
+    assert_policy("provider_policy_refused", "provider", "run", false, false);
+    assert_policy("adapter_timeout", "timeout", "run", true, true);
+    assert_policy("harbor_timeout", "timeout", "run", true, true);
+    assert_policy("verifier_reward_missing", "harness", "grade", false, false);
+    assert_policy("verifier_reward_invalid", "harness", "grade", false, false);
+    assert_policy("harbor_execution_failed", "harness", "run", false, true);
+    assert_policy("harbor_command_invalid", "harness", "launch", false, false);
+    assert_policy("harbor_job_setup_failed", "harness", "launch", false, true);
+    assert_policy("harbor_spawn_failed", "harness", "launch", false, true);
+    assert_policy("harbor_status_failed", "harness", "collect", false, true);
+    assert_policy("harbor_output_failed", "harness", "collect", false, true);
+    assert_policy("harbor_process_failed", "harness", "collect", false, true);
+    assert_policy("harbor_trial_missing", "harness", "collect", false, true);
+    assert_policy(
+        "harbor_trial_evidence_unreadable",
+        "harness",
+        "collect",
+        false,
+        true,
+    );
+    assert_policy("harbor_trial_malformed", "harness", "collect", false, false);
+    assert_policy("fallback_detected", "fallback", "collect", false, false);
+    assert_policy("max_turns_exceeded", "timeout", "collect", false, true);
+    assert_policy("confinement_violation", "scope", "collect", false, false);
+    assert_policy(
+        "response_identity_unverified",
+        "receipt",
+        "collect",
+        false,
+        false,
+    );
+    assert_policy("exchange_non_success", "provider", "collect", false, false);
+}
+
+#[test]
+fn runtime_classification_preserves_unknown_ordinary_codes() {
+    assert!(harbor_reliability_is_runtime(
+        "execution",
+        "daedalus_execution_failed",
+        false
+    ));
+    assert!(harbor_reliability_is_runtime(
+        "provider",
+        "provider_unlisted",
+        true
+    ));
+    assert!(!harbor_reliability_is_runtime(
+        "provider",
+        "provider_unlisted",
+        false
+    ));
+    assert!(!harbor_reliability_is_runtime(
+        "receipt",
+        "receipt_unlisted",
+        true
+    ));
 }

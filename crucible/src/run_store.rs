@@ -5629,6 +5629,147 @@ mod tests {
         assert_eq!(task.verifier_summary.as_deref(), Some("1"));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_harbor_aggregate_is_canonical_replayable_and_backup_safe() {
+        let root = temp_dir("native-harbor-aggregate");
+        let db = root.join("runs.sqlite");
+        let report = harbor_report(&root, "oracle", "crucible-smoke", true);
+        let aggregate_id = "native-harbor-aggregate";
+        let registration = AttemptRegistration {
+            identity: AttemptIdentity {
+                attempt_id: aggregate_id.to_string(),
+                idempotency_key: aggregate_id.to_string(),
+                source: "native_harbor".to_string(),
+                benchmark_id: report.evals[0].id.clone(),
+                task_id: None,
+            },
+            definition: NormalizedDefinition {
+                eval_id: report.evals[0].id.clone(),
+                schema_version: Some("crucible.eval_spec.v1".to_string()),
+                definition: serde_json::json!({"id": report.evals[0].id}),
+                source_repo: None,
+                source_revision: None,
+            },
+            treatment: RequestedTreatment {
+                model_provider: None,
+                model_name: None,
+                reasoning_effort: None,
+                harness_name: Some("oracle".to_string()),
+                harness_version: Some("0.13.1".to_string()),
+                composition: None,
+                requested: serde_json::json!({
+                    "runner_kind": "harbor_task",
+                    "agent": "oracle",
+                }),
+            },
+            request_envelope: None,
+        };
+        let terminal_outcome = typed_completed_outcome(&report.evals[0], true);
+
+        let mut child = registration.clone();
+        child.identity.attempt_id = "native-harbor-child".to_string();
+        child.identity.idempotency_key = child.identity.attempt_id.clone();
+        child.identity.task_id = Some("crucible-smoke".to_string());
+        ledger::register_attempt(&db, &child).expect("register existing Harbor child");
+        ledger::finalize_attempt(
+            &db,
+            &child,
+            &terminal_outcome,
+            Path::new(&report.output_dir),
+        )
+        .expect("finalize existing Harbor child");
+        let child_before =
+            ledger::show_attempt(&db, &child.identity.attempt_id).expect("show Harbor child");
+
+        ledger::register_attempt(&db, &registration).expect("register Harbor aggregate");
+        let first =
+            persist_report_with_registration(&db, &report, &registration, &terminal_outcome)
+                .expect("persist native Harbor aggregate");
+        let attempts = ledger::list_attempts(&db, &ledger::AttemptListFilter::default())
+            .expect("list Harbor attempts");
+        assert_eq!(attempts.attempts.len(), 2);
+        let aggregate = ledger::show_attempt(&db, aggregate_id).expect("show Harbor aggregate");
+        assert_eq!(aggregate.attempt.task_id, None);
+        assert_eq!(aggregate.attempt.status, "completed");
+        assert_eq!(aggregate.artifacts.len(), report.evals[0].artifacts.len());
+        assert!(aggregate
+            .artifacts
+            .iter()
+            .all(|artifact| artifact.cas_uri.starts_with("cas://sha256/")));
+        let child_after =
+            ledger::show_attempt(&db, &child.identity.attempt_id).expect("show Harbor child");
+        assert_eq!(child_after.record, child_before.record);
+        assert_eq!(child_after.events.len(), child_before.events.len());
+
+        let runs = list_runs(
+            &db,
+            RunListFilter {
+                benchmark: Some(report.evals[0].id.as_str()),
+                ..Default::default()
+            },
+        )
+        .expect("list Harbor aggregate projection");
+        let projected = show_run(&db, &runs.runs[0].run_id).expect("show Harbor projection");
+        assert_eq!(projected.artifacts.len(), report.evals[0].artifacts.len());
+
+        let cas = ledger::artifacts_root(&db);
+        let preserved = aggregate
+            .artifacts
+            .iter()
+            .map(|artifact| {
+                let path = ledger::resolve_artifact_uri(&db, &cas, &artifact.cas_uri)
+                    .expect("resolve aggregate artifact");
+                (
+                    artifact.sha256.clone(),
+                    std::fs::read(path).expect("read aggregate artifact"),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        for source in &report.evals[0].artifacts {
+            std::fs::remove_file(source).expect("delete loose Harbor output");
+        }
+
+        let second =
+            persist_report_with_registration(&db, &report, &registration, &terminal_outcome)
+                .expect("replay native Harbor aggregate");
+        assert_eq!(second.invocation_id, first.invocation_id);
+        let replayed = ledger::show_attempt(&db, aggregate_id).expect("show replayed aggregate");
+        assert_eq!(
+            replayed.attempt.record_digest,
+            aggregate.attempt.record_digest
+        );
+
+        let backup = root.join("backup");
+        let backup_report = ledger::backup(&db, &cas, &backup).expect("backup Harbor aggregate");
+        assert_eq!(backup_report.artifacts, preserved.len());
+        let restored_db = root.join("restored/runs.sqlite");
+        let restored_cas = root.join("restored-artifacts");
+        ledger::restore(&backup, &restored_db, &restored_cas).expect("restore Harbor aggregate");
+        let restored =
+            ledger::show_attempt(&restored_db, aggregate_id).expect("show restored aggregate");
+        assert_eq!(
+            restored
+                .artifacts
+                .iter()
+                .map(|artifact| artifact.sha256.as_str())
+                .collect::<Vec<_>>(),
+            aggregate
+                .artifacts
+                .iter()
+                .map(|artifact| artifact.sha256.as_str())
+                .collect::<Vec<_>>()
+        );
+        for artifact in restored.artifacts {
+            let path = ledger::resolve_artifact_uri(&restored_db, &restored_cas, &artifact.cas_uri)
+                .expect("resolve restored aggregate artifact");
+            assert_eq!(
+                std::fs::read(path).expect("read restored aggregate artifact"),
+                preserved[&artifact.sha256]
+            );
+        }
+    }
+
     #[test]
     fn persists_harbor_reliability_without_a_quality_outcome() {
         let root = temp_dir("persist-harbor-reliability");

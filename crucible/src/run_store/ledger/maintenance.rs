@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 mod backup;
+mod recovery;
 mod restore;
 #[cfg(target_os = "linux")]
 mod restore_validation;
@@ -8,6 +9,7 @@ mod stale;
 mod verification;
 
 pub(crate) use backup::backup;
+pub(crate) use recovery::recover_crash_orphans;
 pub(crate) use restore::restore;
 pub(crate) use stale::reconcile_stale_attempts;
 pub(crate) use verification::verify;
@@ -51,4 +53,13 @@ pub struct RestoreReport {
     pub artifacts_root: String,
     pub attempts: usize,
     pub artifacts: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OrphanRecoveryReport {
+    pub schema_version: &'static str,
+    pub db: String,
+    pub artifacts_root: String,
+    pub removed_objects: Vec<String>,
+    pub retained_objects: Vec<String>,
 }

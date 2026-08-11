@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::Context;
+use crucible_core::EvalSpec;
 use serde::Serialize;
 
 use crate::eval_run::{self, RunEval, RunReport};
@@ -24,14 +25,22 @@ pub(crate) fn run(
 
     let models = parse_model_list(models)?;
     let output_dirs = model_output_dirs(&models)?;
+    let spec = spec_run::load_spec(spec_path)?;
     let base_out = match out {
         Some(out) => out.to_path_buf(),
-        None => spec_run::default_output_dir(spec_path)?,
+        None => spec_run::default_output_dir_for_spec(&spec, spec_path),
     };
 
-    let mut receipts = Vec::new();
+    let mut receipts = Vec::with_capacity(models.len());
     for (model, output_dir) in models.into_iter().zip(output_dirs) {
-        receipts.push(run_one_model(spec_path, &base_out, db, model, &output_dir)?);
+        receipts.push(run_one_model(
+            &spec,
+            spec_path,
+            &base_out,
+            db,
+            model,
+            &output_dir,
+        )?);
     }
 
     if json {
@@ -55,6 +64,7 @@ pub(crate) fn run(
 }
 
 fn run_one_model(
+    spec: &EvalSpec,
     spec_path: &Path,
     base_out: &Path,
     db: &Path,
@@ -62,11 +72,10 @@ fn run_one_model(
     output_dir: &str,
 ) -> anyhow::Result<ModelReceipt> {
     let model_out = base_out.join(output_dir);
-    let spec = spec_run::load_spec(spec_path)?;
     let options = spec_run::RunOptions::with_prompt_model(&model);
     let (report, stored) = spec_run::run_and_persist_loaded_spec(
         db,
-        &spec,
+        spec,
         spec_path,
         Some(&model_out),
         &options,

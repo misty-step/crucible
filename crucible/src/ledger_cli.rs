@@ -37,6 +37,15 @@ pub(super) enum LedgerCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Remove unreferenced CAS objects left by an interrupted ledger commit.
+    RecoverOrphans {
+        #[arg(long, value_name = "PATH")]
+        db: Option<PathBuf>,
+        #[arg(long, value_name = "DIR")]
+        artifacts: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Create an immutable online SQLite backup and CAS snapshot.
     Backup {
         #[arg(long, value_name = "PATH")]
@@ -292,6 +301,27 @@ pub(super) fn run(command: LedgerCommand) -> anyhow::Result<()> {
             } else {
                 anyhow::bail!("ledger verification failed")
             }
+        }
+        LedgerCommand::RecoverOrphans {
+            db,
+            artifacts,
+            json,
+        } => {
+            let db = db.unwrap_or_else(run_store::default_db_path);
+            let report = run_store::ledger::recover_crash_orphans(&db, artifacts.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "removed {} crash-orphan object(s)",
+                    report.removed_objects.len()
+                );
+                println!(
+                    "retained {} referenced object(s)",
+                    report.retained_objects.len()
+                );
+            }
+            Ok(())
         }
         LedgerCommand::Backup {
             db,

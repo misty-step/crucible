@@ -2563,6 +2563,7 @@ mod tests {
             &["crucible", "ledger", "list"],
             &["crucible", "ledger", "show", "attempt-1"],
             &["crucible", "ledger", "verify"],
+            &["crucible", "ledger", "recover-orphans"],
             &[
                 "crucible",
                 "ledger",
