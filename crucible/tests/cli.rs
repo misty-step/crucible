@@ -3974,6 +3974,138 @@ fn runner_exchange_cli_emits_structured_result_for_malformed_stdin() {
 }
 
 #[test]
+fn runner_exchange_cli_redacts_embedded_credentials_before_durable_refusal() {
+    const EMBEDDED: &str = "FAKE_ACTUAL_SECRET";
+    let (root, db, mut embedded) =
+        runner_exchange_success_fixture("runner-exchange-credential-redaction");
+    embedded["exchange_id"] = json!("exchange-embedded-credential");
+    embedded["authority"]["credential_refs"] = json!([EMBEDDED]);
+    let (embedded_output, embedded_result) = run_exchange_cli(&root, &db, &embedded);
+    assert!(!embedded_output.status.success());
+    assert_eq!(embedded_result["status"], "refused");
+    assert_eq!(embedded_result["error"]["code"], "invalid_request");
+    for output in [&embedded_output.stdout, &embedded_output.stderr] {
+        assert!(
+            !String::from_utf8_lossy(output).contains(EMBEDDED),
+            "the refusal output must not echo the embedded credential"
+        );
+    }
+
+    let mut broker_ref = embedded.clone();
+    broker_ref["exchange_id"] = json!("exchange-broker-reference");
+    broker_ref["authority"]["credential_refs"] = json!(["ref:example/default"]);
+    let (broker_output, broker_result) = run_exchange_cli(&root, &db, &broker_ref);
+    assert!(!broker_output.status.success());
+    assert_eq!(broker_result["status"], "refused");
+    assert_eq!(
+        broker_result["error"]["code"],
+        "credential_authority_refused"
+    );
+
+    let conn = Connection::open(&db).expect("reopen credential-refusal ledger");
+    let mut json_statement = conn
+        .prepare(
+            "SELECT body FROM (
+                 SELECT definition_json AS body FROM eval_definitions
+                 UNION ALL SELECT requested_json FROM eval_treatments
+                 UNION ALL SELECT record_json FROM eval_attempts
+                 UNION ALL SELECT detail_json FROM eval_attempt_events
+                 UNION ALL SELECT request_json FROM runner_exchange_records
+                 UNION ALL SELECT result_json FROM runner_exchange_records
+             )",
+        )
+        .expect("prepare durable JSON search");
+    let durable_json = json_statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .expect("search durable JSON")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("read durable JSON");
+    for body in &durable_json {
+        assert!(
+            !body.contains(EMBEDDED),
+            "stored record or event JSON leaked the embedded credential"
+        );
+    }
+
+    let mut request_statement = conn
+        .prepare(
+            "SELECT exchange_id, request_json FROM runner_exchange_records
+             WHERE exchange_id IN (?1, ?2)",
+        )
+        .expect("prepare stored request query");
+    let stored_requests = request_statement
+        .query_map(
+            rusqlite::params![
+                embedded["exchange_id"].as_str(),
+                broker_ref["exchange_id"].as_str()
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .expect("query stored requests")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("read stored requests");
+    let stored_request = |exchange_id: &str| {
+        let (_, raw) = stored_requests
+            .iter()
+            .find(|(stored_id, _)| stored_id == exchange_id)
+            .expect("stored Runner Exchange request");
+        serde_json::from_str::<serde_json::Value>(raw).expect("parse stored request")
+    };
+    let stored_embedded = stored_request("exchange-embedded-credential");
+    let stored_broker_ref = stored_request("exchange-broker-reference");
+    assert_eq!(
+        stored_embedded["authority"]["credential_refs"],
+        json!(["[REDACTED]"])
+    );
+    assert_eq!(
+        stored_broker_ref["authority"]["credential_refs"],
+        json!(["ref:example/default"])
+    );
+
+    let mut attempt_statement = conn
+        .prepare("SELECT treatment_digest, record_json FROM eval_attempts")
+        .expect("prepare attempt identity query");
+    let attempts = attempt_statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .expect("query attempt identities")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("read attempt identities");
+    let treatment_digest = |exchange_id: &str| {
+        attempts
+            .iter()
+            .find_map(|(digest, raw)| {
+                let record: serde_json::Value =
+                    serde_json::from_str(raw).expect("parse attempt record");
+                (record["request_envelope"]["exchange_id"].as_str() == Some(exchange_id))
+                    .then(|| digest.clone())
+            })
+            .expect("attempt treatment identity")
+    };
+    assert_ne!(
+        treatment_digest("exchange-embedded-credential"),
+        treatment_digest("exchange-broker-reference"),
+        "a valid broker reference remains part of treatment identity"
+    );
+    drop(attempt_statement);
+    drop(request_statement);
+    drop(json_statement);
+    drop(conn);
+    for path in [db.clone(), PathBuf::from(format!("{}-wal", db.display()))] {
+        if let Ok(bytes) = std::fs::read(&path) {
+            assert!(
+                !bytes
+                    .windows(EMBEDDED.len())
+                    .any(|window| window == EMBEDDED.as_bytes()),
+                "SQLite storage leaked the embedded credential at {}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[test]
 fn runner_exchange_cli_fails_closed_when_receipt_cannot_persist() {
     let root = temp_root("runner-exchange-ledger-failure");
     let mut child = crucible()

@@ -12,9 +12,9 @@ use super::artifacts::{
 };
 use super::attempts::{import_terminal_attempt, ImportDisposition};
 use super::model::{
-    definition_material, normalize_digest, treatment_material, validate_terminal, ArtifactPath,
-    AttemptIdentity, AttemptImportManifest, AttemptRegistration, ImportReport, ManifestAttempt,
-    NormalizedDefinition, RequestedTreatment, TerminalOutcome,
+    definition_material, normalize_digest, treatment_material, validate_terminal,
+    AttemptImportManifest, AttemptRegistration, ImportReport, NormalizedDefinition,
+    RequestedTreatment,
 };
 use super::IMPORT_SCHEMA;
 use crate::run_store::{now_unix_ms, open_initialized, validate_db_write_path};
@@ -33,32 +33,6 @@ fn manifest_requested_treatment(requested: &Value) -> RequestedTreatment {
         harness_version: string("harness_version"),
         composition: string("composition"),
         requested: requested.clone(),
-    }
-}
-
-fn manifest_outcome(attempt: &ManifestAttempt, artifacts: Vec<ArtifactPath>) -> TerminalOutcome {
-    TerminalOutcome {
-        status: attempt.status.clone(),
-        outcome: attempt.outcome.clone(),
-        quality_eligible: attempt.quality_eligible,
-        failure_class: attempt.failure_class.clone(),
-        failure_code: attempt.failure_code.clone(),
-        retryable: attempt.retryable,
-        observed_model_provider: attempt.observed_model_provider.clone(),
-        observed_model_name: attempt.observed_model_name.clone(),
-        observed_reasoning_effort: attempt.observed_reasoning_effort.clone(),
-        observed_harness_name: attempt.observed_harness_name.clone(),
-        observed_harness_version: attempt.observed_harness_version.clone(),
-        observed_composition: attempt.observed_composition.clone(),
-        judge_calibration_status: attempt.judge_calibration_status.clone(),
-        score: attempt.score.clone(),
-        usage: attempt.usage.clone(),
-        decision: attempt.decision.clone(),
-        started_at: attempt.started_at.clone(),
-        finished_at: attempt.finished_at.clone(),
-        result_envelope: None,
-        artifacts,
-        missing_artifacts: attempt.missing_artifacts.clone(),
     }
 }
 
@@ -90,25 +64,6 @@ fn resolve_treatment(
         .get(&format!("sha256:{digest}"))
         .cloned()
         .with_context(|| format!("unknown treatment reference {reference:?}"))
-}
-
-fn prepared_registration(
-    attempt: &ManifestAttempt,
-    definition: NormalizedDefinition,
-    treatment: RequestedTreatment,
-) -> AttemptRegistration {
-    AttemptRegistration {
-        identity: AttemptIdentity {
-            attempt_id: attempt.attempt_id.clone(),
-            idempotency_key: attempt.idempotency_key.clone(),
-            source: attempt.source.clone(),
-            benchmark_id: attempt.benchmark_id.clone(),
-            task_id: attempt.task_id.clone(),
-        },
-        definition,
-        treatment,
-        request_envelope: None,
-    }
 }
 
 /// Import a complete manifest with CAS publication and references in one immediate transaction.
@@ -173,7 +128,7 @@ pub(crate) fn import_manifest(
         let mut all_missing = Vec::new();
         let mut artifact_count = 0_usize;
         for attempt in &manifest.attempts {
-            all_missing.extend(attempt.missing_artifacts.iter().cloned());
+            all_missing.extend(attempt.outcome.missing_artifacts.iter().cloned());
             let definition = resolve_definition(
                 &attempt.definition,
                 &definitions_by_eval,
@@ -184,18 +139,11 @@ pub(crate) fn import_manifest(
                 &treatments_by_name,
                 &treatments_by_digest,
             )?;
-            let artifact_paths = attempt
-                .artifacts
-                .iter()
-                .map(|artifact| ArtifactPath {
-                    kind: artifact.kind.clone(),
-                    path: artifact.path.clone(),
-                    expected_sha256: artifact.sha256.clone(),
-                    media_type: artifact.media_type.clone(),
-                    required: artifact.required,
-                })
-                .collect::<Vec<_>>();
-            validate_terminal(&manifest_outcome(attempt, Vec::new()))?;
+            let mut outcome = attempt.outcome.clone();
+            outcome.result_envelope = None;
+            let artifact_paths = std::mem::take(&mut outcome.artifacts);
+            validate_terminal(&outcome)?;
+
             let (references, missing) = ingest_artifacts(
                 source_root,
                 &artifacts_root(db_path),
@@ -204,10 +152,15 @@ pub(crate) fn import_manifest(
             )?;
             artifact_count += references.len();
             all_missing.extend(missing.iter().cloned());
-            let mut outcome = manifest_outcome(attempt, artifact_paths);
+            outcome.artifacts = artifact_paths;
             outcome.missing_artifacts.extend(missing);
             prepared.push((
-                prepared_registration(attempt, definition, treatment),
+                AttemptRegistration {
+                    identity: attempt.identity.clone(),
+                    definition,
+                    treatment,
+                    request_envelope: None,
+                },
                 outcome,
                 references,
             ));
@@ -251,3 +204,6 @@ pub(crate) fn import_manifest(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

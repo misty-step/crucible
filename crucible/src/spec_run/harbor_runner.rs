@@ -1,13 +1,62 @@
+use super::harbor_ledger::{harbor_execution_id, NativeHarborLedger};
 use super::*;
-static HARBOR_EXECUTION_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-fn harbor_execution_id() -> String {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or(0);
-    let counter = HARBOR_EXECUTION_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("harbor-exec-{millis}-{}-{counter}", std::process::id())
+#[derive(Debug)]
+struct PreparedHarborRun {
+    identity: HarborIdentity,
+    spec_dir: Option<PathBuf>,
+    harbor_version: String,
+}
+
+fn prepare_harbor_run(
+    spec: &EvalSpec,
+    spec_path: &Path,
+    config: &HarborRunConfig,
+    tasks: &[&HarborTaskSpec],
+) -> anyhow::Result<PreparedHarborRun> {
+    preflight_spec(spec, RunnerKind::HarborTask)?;
+    for task in tasks {
+        let task_dir = resolve_spec_path(spec_path, &task.task_dir);
+        if !task_dir.exists() {
+            anyhow::bail!(
+                "harbor task {:?} declares task_dir {} which does not exist",
+                task.task_id,
+                task_dir.display()
+            );
+        }
+        require_harbor_mount_under_home("task_dir", &task_dir)?;
+    }
+    validate_harbor_agent_selection(config)?;
+    let identity = harbor_identity(config)?;
+    let spec_dir = config
+        .agent_import_path
+        .as_ref()
+        .map(|_| resolve_harbor_spec_dir(spec_path))
+        .transpose()?;
+    let harbor_version = check_harbor_available()?;
+    Ok(PreparedHarborRun {
+        identity,
+        spec_dir,
+        harbor_version,
+    })
+}
+
+fn fail_harbor_run<T>(
+    ledger: &NativeHarborLedger,
+    start: usize,
+    failure_code: &str,
+    error: anyhow::Error,
+    config: &HarborRunConfig,
+    jobs_root: &Path,
+) -> anyhow::Result<T> {
+    ledger.fail_with_cleanup(
+        start,
+        failure_code,
+        error,
+        |task, task_dir, code, message| {
+            harbor_reliability_result(config, task, task_dir, jobs_root, code, message, 0)
+        },
+    )
 }
 
 #[cfg(test)]
@@ -45,458 +94,6 @@ fn harbor_aggregate_score(results: &[HarborTaskResult]) -> (Score, u64, u64, u64
     (score, scored, passed, reliability_failures)
 }
 
-struct RegisteredHarborTask {
-    task: HarborTaskSpec,
-    task_dir: PathBuf,
-    started_at: String,
-    registration: crate::run_store::ledger::AttemptRegistration,
-}
-
-struct PreparedHarborRun {
-    identity: HarborIdentity,
-    spec_dir: Option<PathBuf>,
-    harbor_version: String,
-}
-
-struct HarborAttemptLifecycle {
-    db_path: PathBuf,
-    out: PathBuf,
-    config: HarborRunConfig,
-    jobs_root: PathBuf,
-    attempts: Vec<RegisteredHarborTask>,
-}
-
-impl HarborAttemptLifecycle {
-    fn new(db_path: PathBuf, out: PathBuf, config: HarborRunConfig, jobs_root: PathBuf) -> Self {
-        Self {
-            db_path,
-            out,
-            config,
-            jobs_root,
-            attempts: Vec::new(),
-        }
-    }
-
-    fn register_all(
-        &mut self,
-        spec: &EvalSpec,
-        spec_path: &Path,
-        execution_id: &str,
-        tasks: &[&HarborTaskSpec],
-    ) -> anyhow::Result<()> {
-        for task in tasks {
-            let registration =
-                harbor_registration(spec, spec_path, execution_id, &self.config, task)?;
-            let started_at = now_rfc3339();
-            crate::run_store::ledger::register_attempt(&self.db_path, &registration)?;
-            self.attempts.push(RegisteredHarborTask {
-                task: (**task).clone(),
-                task_dir: resolve_spec_path(spec_path, &task.task_dir),
-                started_at,
-                registration,
-            });
-        }
-        Ok(())
-    }
-
-    fn prepare(&self, spec: &EvalSpec, spec_path: &Path) -> anyhow::Result<PreparedHarborRun> {
-        preflight_spec(spec, RunnerKind::HarborTask)?;
-        for attempt in &self.attempts {
-            if !attempt.task_dir.exists() {
-                anyhow::bail!(
-                    "harbor task {:?} declares task_dir {} which does not exist",
-                    attempt.task.task_id,
-                    attempt.task_dir.display()
-                );
-            }
-            require_harbor_mount_under_home("task_dir", &attempt.task_dir)?;
-        }
-        validate_harbor_agent_selection(&self.config)?;
-        let identity = harbor_identity(&self.config)?;
-        let spec_dir = self
-            .config
-            .agent_import_path
-            .as_ref()
-            .map(|_| resolve_harbor_spec_dir(spec_path))
-            .transpose()?;
-        let harbor_version = check_harbor_available()?;
-        Ok(PreparedHarborRun {
-            identity,
-            spec_dir,
-            harbor_version,
-        })
-    }
-
-    fn with_execution<T>(
-        &self,
-        attempt_index: usize,
-        operation: impl FnOnce(&RegisteredHarborTask) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
-        let attempt = self
-            .attempts
-            .get(attempt_index)
-            .context("Harbor attempt index is out of bounds")?;
-        with_attempt_execution_lease(&self.db_path, &attempt.registration, || operation(attempt))
-    }
-
-    fn run_one(
-        &self,
-        attempt_index: usize,
-        prepared: &PreparedHarborRun,
-    ) -> anyhow::Result<HarborTaskResult> {
-        self.with_execution(attempt_index, |attempt| {
-            run_one_harbor_task(
-                &self.config,
-                &attempt.task,
-                &attempt.task_dir,
-                &self.jobs_root,
-                prepared.spec_dir.as_deref(),
-            )
-        })
-    }
-
-    fn finalize_result(
-        &self,
-        attempt: &RegisteredHarborTask,
-        result: &HarborTaskResult,
-        harbor_version: Option<&str>,
-    ) -> anyhow::Result<()> {
-        let outcome = harbor_terminal_outcome(
-            &self.config,
-            result,
-            harbor_version,
-            &self.out,
-            &attempt.started_at,
-        )
-        .with_context(|| {
-            format!(
-                "building terminal outcome for Harbor task {}",
-                attempt.registration.identity.attempt_id
-            )
-        })?;
-        crate::run_store::ledger::finalize_attempt(
-            &self.db_path,
-            &attempt.registration,
-            &outcome,
-            &self.out,
-        )
-        .with_context(|| {
-            format!(
-                "finalizing Harbor task attempt {}",
-                attempt.registration.identity.attempt_id
-            )
-        })?;
-        Ok(())
-    }
-
-    fn finalize_one(
-        &self,
-        attempt_index: usize,
-        result: &HarborTaskResult,
-        harbor_version: Option<&str>,
-    ) -> anyhow::Result<()> {
-        let attempt = self
-            .attempts
-            .get(attempt_index)
-            .context("Harbor attempt index is out of bounds")?;
-        self.finalize_result(attempt, result, harbor_version)
-    }
-
-    fn finalize_remaining(
-        &self,
-        start: usize,
-        failure_code: &str,
-        message: &str,
-    ) -> anyhow::Result<()> {
-        let staging_error = std::fs::create_dir_all(&self.jobs_root).err();
-        let mut first_error = None;
-        for attempt in self.attempts.iter().skip(start) {
-            let result = if let Some(error) = staging_error.as_ref() {
-                let policy = harbor_reliability_policy(failure_code)
-                    .or_else(|| harbor_reliability_policy("harbor_execution_failed"))
-                    .expect("Harbor failure policy must be supported");
-                let result = HarborTaskResult {
-                    task_id: attempt.task.task_id.clone(),
-                    task_dir: attempt.task_dir.display().to_string(),
-                    agent: self.config.agent.clone(),
-                    harbor_task_ref: attempt.task.task_dir.clone(),
-                    passed: None,
-                    reward: None,
-                    reward_breakdown: serde_json::Value::Null,
-                    reliability_failure: Some(serde_json::json!({
-                        "code": policy.code,
-                        "retryable": policy.retryable,
-                        "detail": {"message": message},
-                    })),
-                    latency_ms: 0,
-                    verifier_summary: None,
-                    artifacts: Vec::new(),
-                    evidence_json: serde_json::json!({
-                        "schema_version": HARBOR_TRIAL_RECEIPT_SCHEMA,
-                        "task_name": attempt.task.task_id,
-                        "exception_info": {
-                            "exception_type": "HarborReliabilityFailure",
-                            "exception_message": message,
-                            "reliability_code": policy.code,
-                        },
-                    }),
-                };
-                let mut outcome = harbor_terminal_outcome(
-                    &self.config,
-                    &result,
-                    None,
-                    &self.out,
-                    &attempt.started_at,
-                )?;
-                outcome
-                    .missing_artifacts
-                    .push(crate::run_store::ledger::MissingArtifact {
-                        kind: "harbor_reliability_evidence".to_string(),
-                        path: format!(
-                            "harbor-jobs/{}/run/_census-reliability/result.json",
-                            attempt.task.task_id
-                        ),
-                        reason: format!("could not write requested output root: {error}"),
-                    });
-                crate::run_store::ledger::finalize_attempt(
-                    &self.db_path,
-                    &attempt.registration,
-                    &outcome,
-                    &self.out,
-                )
-                .map(|_| ())
-            } else {
-                harbor_reliability_result(
-                    &self.config,
-                    &attempt.task,
-                    &attempt.task_dir,
-                    &self.jobs_root,
-                    failure_code,
-                    message,
-                    0,
-                )
-                .and_then(|result| self.finalize_result(attempt, &result, None))
-            };
-            if let Err(error) = result {
-                first_error.get_or_insert(error);
-            }
-        }
-        first_error.map_or(Ok(()), Err)
-    }
-
-    fn fail_with_cleanup<T>(
-        &self,
-        start: usize,
-        failure_code: &str,
-        error: anyhow::Error,
-    ) -> anyhow::Result<T> {
-        match self.finalize_remaining(start, failure_code, &error.to_string()) {
-            Ok(()) => Err(error),
-            Err(cleanup_error) => Err(error.context(format!(
-                "finalizing remaining Harbor attempts failed: {cleanup_error}"
-            ))),
-        }
-    }
-}
-
-fn harbor_model_provider(model: Option<&str>) -> Option<String> {
-    model.and_then(|value| {
-        value
-            .split_once('/')
-            .map(|(provider, _)| provider.to_string())
-    })
-}
-
-fn harbor_registration(
-    spec: &EvalSpec,
-    spec_path: &Path,
-    execution_id: &str,
-    config: &HarborRunConfig,
-    task: &HarborTaskSpec,
-) -> anyhow::Result<crate::run_store::ledger::AttemptRegistration> {
-    use crate::run_store::ledger::{AttemptIdentity, NormalizedDefinition, RequestedTreatment};
-
-    let (source_revision, source_repo) = crate::run_store::git_provenance(spec_path.to_str());
-
-    let benchmark_id = spec_id(spec, spec_path);
-    let definition = serde_json::to_value(spec)?;
-    let requested = serde_json::json!({
-        "runner_kind": "harbor_task",
-        "agent": config.agent,
-        "agent_import_path": config.agent_import_path,
-        "model_name": config.model,
-        "composition": config.agent_kwargs.get("composition"),
-        "reasoning_effort": config.agent_kwargs.get("reasoning_effort").or_else(|| config.agent_kwargs.get("thinking")),
-        "network_authority": if config.agent_allowed_hosts.is_empty() { "task_manifest" } else { "agent_allowlist" },
-        "agent_allowed_hosts": config.agent_allowed_hosts,
-        "resource_envelope": config.resource_envelope,
-        "harbor_version": REQUIRED_HARBOR_VERSION,
-        "job_timeout_ms": config.job_timeout_ms,
-    });
-    let attempt_id = format!("harbor:{execution_id}:{benchmark_id}:{}", task.task_id);
-    Ok(crate::run_store::ledger::AttemptRegistration {
-        identity: AttemptIdentity {
-            attempt_id: attempt_id.clone(),
-            idempotency_key: attempt_id,
-            source: "native_harbor".to_string(),
-            benchmark_id,
-            task_id: Some(task.task_id.clone()),
-        },
-        definition: NormalizedDefinition {
-            eval_id: spec_id(spec, spec_path),
-            schema_version: Some(spec.schema_version.clone()),
-            definition,
-            source_repo,
-            source_revision,
-        },
-        treatment: RequestedTreatment {
-            model_provider: harbor_model_provider(config.model.as_deref()),
-            model_name: config.model.clone(),
-            reasoning_effort: config
-                .agent_kwargs
-                .get("reasoning_effort")
-                .or_else(|| config.agent_kwargs.get("thinking"))
-                .cloned(),
-            harness_name: Some(config.agent.clone()),
-            harness_version: Some(REQUIRED_HARBOR_VERSION.to_string()),
-            composition: config.agent_kwargs.get("composition").cloned(),
-            requested,
-        },
-        request_envelope: None,
-    })
-}
-
-fn harbor_artifact_paths(
-    out: &Path,
-    result: &HarborTaskResult,
-) -> anyhow::Result<Vec<crate::run_store::ledger::ArtifactPath>> {
-    let root = std::fs::canonicalize(out)
-        .with_context(|| format!("resolving Harbor run output root {}", out.display()))?;
-    let mut seen = BTreeSet::new();
-    result
-        .artifacts
-        .iter()
-        .map(|raw| {
-            let path = Path::new(raw);
-            let resolved = std::fs::canonicalize(path).with_context(|| {
-                format!("resolving declared Harbor artifact {}", path.display())
-            })?;
-            let relative = resolved.strip_prefix(&root).map_err(|_| {
-                anyhow::anyhow!(
-                    "declared Harbor artifact {} is outside run output root {}",
-                    path.display(),
-                    root.display()
-                )
-            })?;
-            if relative.as_os_str().is_empty() {
-                anyhow::bail!(
-                    "declared Harbor artifact {} resolves to the run output root",
-                    path.display()
-                );
-            }
-            let metadata = std::fs::metadata(&resolved)
-                .with_context(|| format!("reading declared Harbor artifact {}", path.display()))?;
-            if !metadata.is_file() {
-                anyhow::bail!(
-                    "declared Harbor artifact {} is not a readable file",
-                    path.display()
-                );
-            }
-            std::fs::File::open(&resolved)
-                .with_context(|| format!("opening declared Harbor artifact {}", path.display()))?;
-            if !seen.insert(relative.to_path_buf()) {
-                return Ok(None);
-            }
-            let media_type = match relative.extension().and_then(|ext| ext.to_str()) {
-                Some("json") => "application/json",
-                Some("txt" | "log") => "text/plain",
-                _ => "application/octet-stream",
-            };
-            Ok(Some(crate::run_store::ledger::ArtifactPath {
-                kind: "harbor_trial_evidence".to_string(),
-                path: relative.to_path_buf(),
-                expected_sha256: None,
-                media_type: Some(media_type.to_string()),
-                required: true,
-            }))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()
-        .map(|paths| paths.into_iter().flatten().collect())
-}
-
-fn harbor_terminal_outcome(
-    config: &HarborRunConfig,
-    result: &HarborTaskResult,
-    harbor_version: Option<&str>,
-    out: &Path,
-    started_at: &str,
-) -> anyhow::Result<crate::run_store::ledger::TerminalOutcome> {
-    use crate::run_store::ledger::{ScoreFields, TerminalOutcome, UsageFields};
-
-    let finished_at = now_rfc3339();
-    let observed_harness_version = harbor_version.map(str::to_string);
-    let mut outcome = TerminalOutcome {
-        status: "completed".to_string(),
-        outcome: if result.passed == Some(true) {
-            "pass".to_string()
-        } else {
-            "fail".to_string()
-        },
-        quality_eligible: result.passed.is_some(),
-        observed_model_provider: None,
-        observed_model_name: None,
-        observed_reasoning_effort: config
-            .agent_kwargs
-            .get("reasoning_effort")
-            .or_else(|| config.agent_kwargs.get("thinking"))
-            .cloned(),
-        observed_harness_name: Some(config.agent.clone()),
-        observed_harness_version,
-        observed_composition: config.agent_kwargs.get("composition").cloned(),
-        score: ScoreFields {
-            metric: result.passed.map(|_| "harbor_reward".to_string()),
-            successes: result.passed.map(u64::from),
-            sample_size: result.passed.map(|_| 1),
-            point: result.reward,
-            ..ScoreFields::default()
-        },
-        usage: UsageFields {
-            latency_ms: Some(result.latency_ms),
-            ..UsageFields::default()
-        },
-        started_at: Some(started_at.to_string()),
-        finished_at: Some(finished_at),
-        artifacts: harbor_artifact_paths(out, result)?,
-        ..TerminalOutcome::default()
-    };
-    if let Some(failure) = result.reliability_failure.as_ref() {
-        let code = failure
-            .get("code")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("harbor_execution_failed");
-        let policy = harbor_reliability_policy(code)
-            .or_else(|| harbor_reliability_policy("harbor_execution_failed"))
-            .expect("Harbor default reliability policy must be supported");
-        let retryable = failure
-            .get("retryable")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(policy.retryable);
-        outcome.status =
-            if crucible_core::harbor_reliability_is_runtime(policy.class, policy.code, retryable) {
-                "failed".to_string()
-            } else {
-                "invalid".to_string()
-            };
-        outcome.outcome = "unknown".to_string();
-        outcome.quality_eligible = false;
-        outcome.failure_class = Some(policy.class.to_string());
-        outcome.failure_code = Some(policy.code.to_string());
-        outcome.retryable = Some(retryable);
-        outcome.score = ScoreFields::default();
-    }
-    Ok(outcome)
-}
-
 pub(super) fn run_harbor_task_with_selection(
     spec: &EvalSpec,
     runner: &RunnerSpec,
@@ -518,34 +115,69 @@ pub(super) fn run_harbor_task_with_selection(
     let jobs_root = out.join("harbor-jobs");
     require_harbor_mount_under_home("job output directory", out)?;
 
-    let mut lifecycle =
-        HarborAttemptLifecycle::new(db_path, out.to_path_buf(), config.clone(), jobs_root);
-    let prepared = lifecycle
-        .register_all(spec, spec_path, &execution_id, &selected_tasks)
-        .and_then(|_| lifecycle.prepare(spec, spec_path));
-    let prepared = match prepared {
+    let mut ledger = NativeHarborLedger::new(
+        db_path,
+        out.to_path_buf(),
+        config.clone(),
+        jobs_root.clone(),
+    );
+    let prepared = match prepare_harbor_run(spec, spec_path, config, &selected_tasks) {
         Ok(prepared) => prepared,
         Err(error) => {
-            return lifecycle.fail_with_cleanup(0, "harbor_command_invalid", error);
+            let error = match ledger.register_all(spec, spec_path, &execution_id, &selected_tasks) {
+                Ok(()) => error,
+                Err(registration_error) => error.context(format!(
+                    "registering Harbor preflight failures failed: {registration_error}"
+                )),
+            };
+            return fail_harbor_run(
+                &ledger,
+                0,
+                "harbor_command_invalid",
+                error,
+                config,
+                &jobs_root,
+            );
         }
     };
 
-    let mut task_results = Vec::with_capacity(lifecycle.attempts.len());
-    for attempt_index in 0..lifecycle.attempts.len() {
-        let result = match lifecycle.run_one(attempt_index, &prepared) {
+    let mut task_results = Vec::with_capacity(selected_count);
+    for task in selected_tasks {
+        let attempt_index = ledger
+            .register_one(spec, spec_path, &execution_id, task)
+            .with_context(|| format!("registering Harbor task {}", task.task_id))?;
+        let result = match ledger.with_execution(attempt_index, |attempt| {
+            run_one_harbor_task(
+                config,
+                &attempt.task,
+                &attempt.task_dir,
+                &jobs_root,
+                prepared.spec_dir.as_deref(),
+            )
+        }) {
             Ok(result) => result,
             Err(error) => {
-                return lifecycle.fail_with_cleanup(
+                return fail_harbor_run(
+                    &ledger,
                     attempt_index,
                     "harbor_execution_failed",
                     error,
+                    config,
+                    &jobs_root,
                 );
             }
         };
         if let Err(error) =
-            lifecycle.finalize_one(attempt_index, &result, Some(&prepared.harbor_version))
+            ledger.finalize_one(attempt_index, &result, Some(&prepared.harbor_version))
         {
-            return lifecycle.fail_with_cleanup(attempt_index, "harbor_finalize_failed", error);
+            return fail_harbor_run(
+                &ledger,
+                attempt_index,
+                "harbor_finalize_failed",
+                error,
+                config,
+                &jobs_root,
+            );
         }
         task_results.push(result);
     }
@@ -559,16 +191,16 @@ pub(super) fn run_harbor_task_with_selection(
             spec_id: spec_id(spec, spec_path),
             spec: spec_path.display().to_string(),
             runner: runner.kind,
-            agent: lifecycle.config.agent.clone(),
-            agent_import_path: lifecycle.config.agent_import_path.clone(),
-            model: lifecycle.config.model.clone(),
+            agent: config.agent.clone(),
+            agent_import_path: config.agent_import_path.clone(),
+            model: config.model.clone(),
             harbor_version: &prepared.harbor_version,
             composition: prepared.identity.composition.as_deref(),
             reasoning_effort: prepared.identity.reasoning_effort.as_deref(),
             network_authority: &prepared.identity.network_authority,
             agent_kwargs_digest: &prepared.identity.agent_kwargs_digest,
             agent_allowed_hosts_digest: &prepared.identity.agent_allowed_hosts_digest,
-            resource_envelope: lifecycle.config.resource_envelope,
+            resource_envelope: config.resource_envelope,
             score: &score,
             totals: PromptTotals {
                 tasks: scored,
@@ -583,12 +215,12 @@ pub(super) fn run_harbor_task_with_selection(
     let aggregate_note = if reliability_failures > 0 {
         format!(
             "Ran {} Harbor task(s) under agent {:?}: {} verifier-scored and {} reliability failures; aggregate capability is unresolved.",
-            selected_count, lifecycle.config.agent, scored, reliability_failures
+            selected_count, config.agent, scored, reliability_failures
         )
     } else {
         format!(
             "Ran {} Harbor task(s) under agent {:?}: {} verifier-scored and no reliability failures.",
-            selected_count, lifecycle.config.agent, scored
+            selected_count, config.agent, scored
         )
     };
     Ok(EvalReport {
@@ -607,7 +239,7 @@ pub(super) fn run_harbor_task_with_selection(
 /// Refuse before spawning any subprocess when `harbor` or Docker aren't on
 /// this machine, with an actionable message instead of a raw spawn failure or
 /// a confusing mid-run Docker error.
-const REQUIRED_HARBOR_VERSION: &str = "0.13.1";
+pub(super) const REQUIRED_HARBOR_VERSION: &str = "0.13.1";
 pub(super) const HARBOR_SAFE_ENV_KEYS: &[&str] = &[
     "PATH",
     "DOCKER_HOST",
@@ -1288,22 +920,22 @@ struct HarborRunEvidence<'a> {
 }
 
 #[derive(Debug, Serialize)]
-struct HarborTaskResult {
-    task_id: String,
-    task_dir: String,
-    agent: String,
-    harbor_task_ref: String,
-    passed: Option<bool>,
-    reward: Option<f64>,
-    reward_breakdown: serde_json::Value,
+pub(super) struct HarborTaskResult {
+    pub(super) task_id: String,
+    pub(super) task_dir: String,
+    pub(super) agent: String,
+    pub(super) harbor_task_ref: String,
+    pub(super) passed: Option<bool>,
+    pub(super) reward: Option<f64>,
+    pub(super) reward_breakdown: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
-    reliability_failure: Option<serde_json::Value>,
-    latency_ms: u64,
+    pub(super) reliability_failure: Option<serde_json::Value>,
+    pub(super) latency_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    verifier_summary: Option<String>,
+    pub(super) verifier_summary: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    artifacts: Vec<String>,
-    evidence_json: serde_json::Value,
+    pub(super) artifacts: Vec<String>,
+    pub(super) evidence_json: serde_json::Value,
 }
 #[cfg(test)]
 mod tests {
@@ -1368,180 +1000,7 @@ mod tests {
     }
 
     #[test]
-    fn registration_is_committed_before_provider_launch() {
-        let root = scratch("ordering");
-        let db = root.join("ledger.sqlite");
-        let spec = harbor_spec();
-        let config = harbor_config();
-        let task = HarborTaskSpec {
-            task_id: "task".to_string(),
-            task_dir: "task".to_string(),
-        };
-        let registration = harbor_registration(
-            &spec,
-            Path::new("spec.json"),
-            "execution-order",
-            &config,
-            &task,
-        )
-        .expect("Harbor registration");
-        assert_eq!(
-            registration.definition.definition,
-            serde_json::to_value(&spec).unwrap()
-        );
-        crate::run_store::ledger::register_attempt(&db, &registration)
-            .expect("registration commit");
-
-        let launch = || {
-            let detail =
-                crate::run_store::ledger::show_attempt(&db, &registration.identity.attempt_id)
-                    .expect("query before launch");
-            assert_eq!(detail.attempt.status, "registered");
-        };
-        launch();
-    }
-
-    #[test]
-    fn live_harbor_task_excludes_its_claim_while_queued_registration_reconciles() {
-        let root = scratch("live-and-queued");
-        let out = root.join("out");
-        std::fs::create_dir_all(&out).expect("output directory");
-        let db = root.join("ledger.sqlite");
-        let spec = harbor_spec();
-        let tasks = [
-            HarborTaskSpec {
-                task_id: "active".to_string(),
-                task_dir: "active".to_string(),
-            },
-            HarborTaskSpec {
-                task_id: "queued".to_string(),
-                task_dir: "queued".to_string(),
-            },
-        ];
-        let selected = tasks.iter().collect::<Vec<_>>();
-        let mut lifecycle = HarborAttemptLifecycle::new(
-            db.clone(),
-            out.clone(),
-            harbor_config(),
-            out.join("harbor-jobs"),
-        );
-        lifecycle
-            .register_all(&spec, Path::new("spec.json"), "live-and-queued", &selected)
-            .expect("pre-register Harbor tasks");
-        let active_id = lifecycle.attempts[0]
-            .registration
-            .identity
-            .attempt_id
-            .clone();
-        let queued_id = lifecycle.attempts[1]
-            .registration
-            .identity
-            .attempt_id
-            .clone();
-
-        lifecycle
-            .with_execution(0, |_| {
-                let conn = rusqlite::Connection::open(&db).expect("open Harbor ledger");
-                let executing: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM eval_attempt_events
-                         WHERE attempt_id = ?1 AND status = 'executing'",
-                        rusqlite::params![&active_id],
-                        |row| row.get(0),
-                    )
-                    .expect("executing claim before task work");
-                assert_eq!(executing, 1);
-                conn.execute("UPDATE eval_attempts SET updated_at_unix_ms = 0", [])
-                    .expect("simulate stale cutoff during live task");
-                drop(conn);
-                assert_eq!(
-                    crate::run_store::ledger::reconcile_stale_attempts(&db, i64::MAX)
-                        .expect("reconcile live cutoff"),
-                    1
-                );
-                Ok(())
-            })
-            .expect("live Harbor task lease");
-
-        let active =
-            crate::run_store::ledger::show_attempt(&db, &active_id).expect("active Harbor attempt");
-        let queued =
-            crate::run_store::ledger::show_attempt(&db, &queued_id).expect("queued Harbor attempt");
-        assert_eq!(active.attempt.status, "registered");
-        assert_eq!(queued.attempt.status, "lost");
-        assert_eq!(
-            queued.attempt.failure_code.as_deref(),
-            Some("stale_attempt")
-        );
-    }
-
-    #[test]
-    fn registration_captures_git_provenance_for_spec_path() {
-        let spec_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("src")
-            .join("spec_run")
-            .join("harbor_runner.rs");
-        let registration = harbor_registration(
-            &harbor_spec(),
-            &spec_path,
-            "provenance",
-            &harbor_config(),
-            &HarborTaskSpec {
-                task_id: "task".to_string(),
-                task_dir: "task".to_string(),
-            },
-        )
-        .expect("Harbor registration");
-        assert_eq!(
-            registration.treatment.model_provider.as_deref(),
-            Some("provider")
-        );
-        assert_eq!(
-            registration.treatment.model_name.as_deref(),
-            Some("provider/model")
-        );
-        let source_repo = registration
-            .definition
-            .source_repo
-            .expect("git-backed spec repository");
-        assert!(!source_repo.is_empty());
-        let source_revision = registration
-            .definition
-            .source_revision
-            .expect("git-backed spec revision");
-        assert_eq!(source_revision.len(), 40);
-        assert!(source_revision.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn harbor_declared_missing_artifact_is_rejected() {
-        let root = scratch("missing-artifact");
-        let mut result = task(Some(true), false);
-        result.artifacts = vec![root.join("missing.txt").display().to_string()];
-
-        let error =
-            harbor_artifact_paths(&root, &result).expect_err("missing declared artifact must fail");
-        assert!(error
-            .to_string()
-            .contains("resolving declared Harbor artifact"));
-    }
-
-    #[test]
-    fn harbor_declared_escaping_artifact_is_rejected() {
-        let root = scratch("escaping-artifact");
-        let outside = root.with_file_name("crucible-harbor-ledger-escaping-artifact-file");
-        std::fs::write(&outside, "outside").expect("outside artifact");
-        let mut result = task(Some(true), false);
-        result.artifacts = vec![outside.display().to_string()];
-
-        let error = harbor_artifact_paths(&root, &result)
-            .expect_err("escaping declared artifact must fail");
-        assert!(error.to_string().contains("outside run output root"));
-        let _ = std::fs::remove_file(outside);
-    }
-
-    #[test]
-    fn preflight_failure_cleans_up_all_registered_attempts() {
+    fn preflight_failure_finalizes_every_selected_task_without_provider_work() {
         let root = scratch("preflight-cleanup");
         let out = root.join("out");
         std::fs::create_dir_all(&out).expect("output directory");
@@ -1559,30 +1018,42 @@ mod tests {
             },
         ];
         let selected = tasks.iter().collect::<Vec<_>>();
-        let mut lifecycle =
-            HarborAttemptLifecycle::new(db.clone(), out.clone(), config, out.join("harbor-jobs"));
-        lifecycle
+        let jobs_root = out.join("harbor-jobs");
+        let mut ledger =
+            NativeHarborLedger::new(db.clone(), out.clone(), config.clone(), jobs_root.clone());
+        let preparation_error =
+            prepare_harbor_run(&spec, Path::new("spec.json"), &config, &selected)
+                .expect_err("preflight must fail before provider work");
+        ledger
             .register_all(
                 &spec,
                 Path::new("spec.json"),
                 "preflight-cleanup",
                 &selected,
             )
-            .expect("all Harbor attempts register");
-        let preparation_error = lifecycle
-            .prepare(&spec, Path::new("spec.json"))
-            .err()
-            .expect("preflight must fail for the minimal spec");
-        lifecycle
-            .fail_with_cleanup::<()>(0, "harbor_command_invalid", preparation_error)
-            .expect_err("preflight failure must return the original error");
+            .expect("all Harbor preflight failures register");
+        fail_harbor_run::<()>(
+            &ledger,
+            0,
+            "harbor_command_invalid",
+            preparation_error,
+            &config,
+            &jobs_root,
+        )
+        .expect_err("preflight failure must return the original error");
 
-        for attempt in &lifecycle.attempts {
-            let detail = crate::run_store::ledger::show_attempt(
-                &db,
-                &attempt.registration.identity.attempt_id,
-            )
-            .expect("cleaned-up attempt");
+        let attempts = crate::run_store::ledger::list_attempts(
+            &db,
+            &crate::run_store::ledger::AttemptListFilter {
+                source: Some("native_harbor".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("preflight terminal attempts");
+        assert_eq!(attempts.attempts.len(), 2);
+        for attempt in attempts.attempts {
+            let detail = crate::run_store::ledger::show_attempt(&db, &attempt.attempt_id)
+                .expect("preflight terminal attempt");
             assert_eq!(detail.attempt.status, "invalid");
             assert_eq!(detail.attempt.outcome, "unknown");
             assert_eq!(
@@ -1605,20 +1076,20 @@ mod tests {
             task_id: "task".to_string(),
             task_dir: "task".to_string(),
         };
-        let mut lifecycle = HarborAttemptLifecycle::new(
+        let mut ledger = NativeHarborLedger::new(
             db.clone(),
             out.clone(),
             config.clone(),
             out.join("harbor-jobs"),
         );
-        lifecycle
-            .register_all(&spec, Path::new("spec.json"), "execution-failure", &[&task])
+        let attempt_index = ledger
+            .register_one(&spec, Path::new("spec.json"), "execution-failure", &task)
             .expect("Harbor registration");
-        let registration = lifecycle.attempts[0].registration.clone();
-        let started_at = lifecycle.attempts[0].started_at.clone();
+        let registration = ledger.attempts()[attempt_index].registration.clone();
+        let started_at = ledger.attempts()[attempt_index].started_at.clone();
         std::thread::sleep(Duration::from_millis(1));
-        let result = lifecycle
-            .with_execution(0, |_| {
+        let result = ledger
+            .with_execution(attempt_index, |_| {
                 harbor_reliability_result(
                     &config,
                     &task,
@@ -1630,8 +1101,8 @@ mod tests {
                 )
             })
             .expect("claimed reliability result");
-        lifecycle
-            .finalize_one(0, &result, None)
+        ledger
+            .finalize_one(attempt_index, &result, None)
             .expect("terminal commit");
 
         let detail = crate::run_store::ledger::show_attempt(&db, &registration.identity.attempt_id)

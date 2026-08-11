@@ -78,3 +78,6 @@ pub(crate) fn reconcile_stale_attempts(db_path: &Path, cutoff_unix_ms: i64) -> R
     tx.commit().context("commit stale-attempt reconciliation")?;
     Ok(changed_rows)
 }
+
+#[cfg(test)]
+mod tests;

@@ -101,7 +101,7 @@ pub struct UsageFields {
 pub struct ArtifactPath {
     pub kind: String,
     pub path: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "sha256", skip_serializing_if = "Option::is_none")]
     pub expected_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_type: Option<String>,
@@ -222,66 +222,15 @@ pub struct ManifestTreatment {
 }
 
 /// Manifest attempt shape. The definition/treatment strings are local names or
-/// already-computed digests; all terminal fields remain runner-neutral.
+/// already-computed digests; identity and terminal fields remain flat.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManifestAttempt {
-    pub attempt_id: String,
-    pub idempotency_key: String,
+    #[serde(flatten)]
+    pub identity: AttemptIdentity,
     pub definition: String,
     pub treatment: String,
-    pub source: String,
-    pub benchmark_id: String,
-    #[serde(default)]
-    pub task_id: Option<String>,
-    pub status: String,
-    pub outcome: String,
-    pub quality_eligible: bool,
-    #[serde(default)]
-    pub failure_class: Option<String>,
-    #[serde(default)]
-    pub failure_code: Option<String>,
-    #[serde(default)]
-    pub retryable: Option<bool>,
-    #[serde(default)]
-    pub observed_model_provider: Option<String>,
-    #[serde(default)]
-    pub observed_model_name: Option<String>,
-    #[serde(default)]
-    pub observed_reasoning_effort: Option<String>,
-    #[serde(default)]
-    pub observed_harness_name: Option<String>,
-    #[serde(default)]
-    pub observed_harness_version: Option<String>,
-    #[serde(default)]
-    pub observed_composition: Option<String>,
-    #[serde(default)]
-    pub judge_calibration_status: Option<String>,
-    #[serde(default)]
-    pub score: ScoreFields,
-    #[serde(default)]
-    pub usage: UsageFields,
-    #[serde(default)]
-    pub decision: Option<String>,
-    #[serde(default)]
-    pub started_at: Option<String>,
-    #[serde(default)]
-    pub finished_at: Option<String>,
-    #[serde(default)]
-    pub artifacts: Vec<ManifestArtifact>,
-    #[serde(default)]
-    pub missing_artifacts: Vec<MissingArtifact>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ManifestArtifact {
-    pub kind: String,
-    pub path: PathBuf,
-    #[serde(default)]
-    pub sha256: Option<String>,
-    #[serde(default)]
-    pub media_type: Option<String>,
-    #[serde(default = "default_required")]
-    pub required: bool,
+    #[serde(flatten)]
+    pub outcome: TerminalOutcome,
 }
 
 /// Portable query filters for `ledger list`.
@@ -560,6 +509,25 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<()> {
     .context("initializing durable eval-ledger schema")?;
     Ok(())
 }
+fn redact_credential_references(value: Value) -> Value {
+    match value {
+        Value::Array(references) => Value::Array(
+            references
+                .into_iter()
+                .map(|reference| match reference {
+                    Value::String(reference)
+                        if crucible_core::runner_exchange::is_credential_reference(&reference) =>
+                    {
+                        Value::String(reference)
+                    }
+                    _ => Value::String("[REDACTED]".to_string()),
+                })
+                .collect(),
+        ),
+        _ => Value::String("[REDACTED]".to_string()),
+    }
+}
+
 fn normalized_value(value: Value, redact_sensitive: bool) -> Value {
     match value {
         Value::Array(values) => Value::Array(
@@ -571,7 +539,9 @@ fn normalized_value(value: Value, redact_sensitive: bool) -> Value {
         Value::Object(values) => {
             let mut sorted = BTreeMap::new();
             for (key, value) in values {
-                let value = if redact_sensitive && sensitive_key(&key) {
+                let value = if redact_sensitive && key == "credential_refs" {
+                    redact_credential_references(value)
+                } else if redact_sensitive && sensitive_key(&key) {
                     Value::String("[REDACTED]".to_string())
                 } else {
                     normalized_value(value, redact_sensitive)
@@ -861,3 +831,6 @@ pub(super) fn treatment_material(treatment: &RequestedTreatment) -> Result<(Stri
         .context("treatment identity is missing its requested payload")?;
     Ok((digest, stored))
 }
+
+#[cfg(test)]
+mod tests;

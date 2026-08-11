@@ -532,3 +532,6 @@ pub(super) fn ensure_no_symlink_path(path: &Path, root: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

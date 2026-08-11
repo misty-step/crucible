@@ -122,18 +122,20 @@ mod cli;
 mod driver;
 mod evidence;
 mod harbor;
+mod harbor_ledger;
+#[cfg(test)]
+mod limits_tests;
 mod receipt;
 mod sandbox;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-pub(crate) use cli::finalize_and_project;
 pub(crate) use cli::{execute_stdio, ledger_outcome, ledger_registration};
 pub(crate) use harbor::{
     canonical_agent_allowed_hosts_digest, canonical_agent_kwargs_digest, canonical_task_set_digest,
-    ingest_harbor_files, validate_sorted_unique_harbor_hosts, HarborIngestOptions,
+    validate_sorted_unique_harbor_hosts, HarborIngestOptions,
 };
+pub(crate) use harbor_ledger::ingest_harbor_files;
 pub(crate) use receipt::CanonicalTaskReceipt;
 use receipt::{
     is_lower_snake_token, normalized_failure_fields, validate_content_ref, GraderReceipt,
@@ -141,7 +143,7 @@ use receipt::{
 };
 
 #[cfg(test)]
-use capture::{base64_encode, write_transcript};
+use capture::base64_encode;
 use capture::{
     diagnostic, elapsed_ms, read_stdin_bounded, receive_capture, spawn_capture,
     transcript_reference, wait_bounded, write_transcript_bounded, WaitStopReason,
@@ -156,5 +158,3 @@ use sandbox::{
     build_command, ensure_no_symlink_path, prepare_isolated_environment, sandbox_available,
     snapshot_executable, InvocationArtifacts,
 };
-#[cfg(test)]
-use sandbox::{cleanup_invocation_artifacts, sandbox_profile};

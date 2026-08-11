@@ -824,7 +824,8 @@ pub fn is_hex_len(value: &str, len: usize) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn is_credential_reference(value: &str) -> bool {
+/// Return whether a value is a value-free broker reference accepted by Runner Exchange.
+pub fn is_credential_reference(value: &str) -> bool {
     value.strip_prefix("ref:").is_some_and(|path| {
         !path.is_empty()
             && path.len() <= 200

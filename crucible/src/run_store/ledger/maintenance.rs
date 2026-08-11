@@ -1,17 +1,14 @@
 use serde::{Deserialize, Serialize};
 
-mod backup_restore;
+mod backup;
+mod restore;
+#[cfg(target_os = "linux")]
+mod restore_validation;
 mod stale;
 mod verification;
 
-#[cfg(test)]
-pub(crate) use backup_restore::backup_stage_path;
-pub(crate) use backup_restore::{backup, restore};
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) use backup_restore::{
-    create_restore_target_parent_with_sync, install_restore_targets_selected_with_hooks,
-    load_backup, restore_stage_paths, restore_with_install_hook,
-};
+pub(crate) use backup::backup;
+pub(crate) use restore::restore;
 pub(crate) use stale::reconcile_stale_attempts;
 pub(crate) use verification::verify;
 

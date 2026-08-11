@@ -527,3 +527,6 @@ pub(super) fn transcript_reference(root: &Path, path: &Path) -> EvidenceReferenc
         media_type: "application/json".to_string(),
     }
 }
+
+#[cfg(test)]
+mod tests;

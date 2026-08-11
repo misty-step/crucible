@@ -38,6 +38,8 @@ use ledger::{
 mod census;
 pub(crate) mod ledger;
 #[cfg(test)]
+mod runner_exchange_projection_tests;
+#[cfg(test)]
 use census::CENSUS_COMPARISON_SCHEMA;
 #[cfg(test)]
 use census::{
@@ -1392,8 +1394,8 @@ fn insert_runner_exchange_record(
     Ok(tx.last_insert_rowid())
 }
 
-/// Persist the compatibility projection inside an existing ledger transaction.
-pub(crate) fn persist_runner_exchange_projection_tx(
+/// Persist the compatibility projection inside the owning storage transaction.
+fn persist_runner_exchange_projection_tx(
     tx: &Transaction<'_>,
     registration: &AttemptRegistration,
 ) -> Result<i64> {
@@ -1442,6 +1444,18 @@ pub(crate) fn persist_runner_exchange_projection_tx(
         (composition_requested, effort_requested),
         None,
     )
+}
+
+/// Finalize canonical Runner Exchange data and project its legacy row atomically.
+pub(crate) fn finalize_and_project_runner_exchange(
+    db_path: &Path,
+    registration: &AttemptRegistration,
+    outcome: &TerminalOutcome,
+    source_root: &Path,
+) -> Result<ledger::FinalizedAttempt> {
+    ledger::finalize_attempt_with(db_path, registration, outcome, source_root, |tx| {
+        persist_runner_exchange_projection_tx(tx, registration).map(|_| ())
+    })
 }
 
 /// Persist one completed Harbor trial as one normal run row, its deterministic
@@ -1805,6 +1819,33 @@ pub(crate) struct PreparedHarborTrial {
     stage_manifest_digest: String,
 }
 
+/// Typed Harbor inputs for the legacy projection of one canonical attempt.
+pub(crate) struct HarborTrialProjection<'a> {
+    request: &'a RunnerExchangeRequest,
+    result: &'a RunnerExchangeResult,
+    receipt: &'a CanonicalTaskReceipt,
+    trial: &'a Value,
+    prevalidated: Option<&'a PreparedHarborTrial>,
+}
+
+impl<'a> HarborTrialProjection<'a> {
+    pub(crate) fn new(
+        request: &'a RunnerExchangeRequest,
+        result: &'a RunnerExchangeResult,
+        receipt: &'a CanonicalTaskReceipt,
+        trial: &'a Value,
+        prevalidated: Option<&'a PreparedHarborTrial>,
+    ) -> Self {
+        Self {
+            request,
+            result,
+            receipt,
+            trial,
+            prevalidated,
+        }
+    }
+}
+
 pub(crate) fn prevalidate_harbor_trial(
     root: &Path,
     receipt: &CanonicalTaskReceipt,
@@ -2032,8 +2073,8 @@ fn ensure_census_run_record(
     Ok(true)
 }
 
-/// Persist one Harbor projection inside the canonical terminal transaction.
-pub(crate) fn persist_harbor_trial_tx(
+/// Persist one Harbor projection inside the owning storage transaction.
+fn persist_harbor_trial_tx(
     tx: &Transaction<'_>,
     staged_artifacts: &[crate::run_store::ledger::ArtifactReference],
     request: &RunnerExchangeRequest,
@@ -2485,6 +2526,36 @@ pub(crate) fn persist_harbor_trial_tx(
         &prevalidated.stage_manifest_digest,
         exchange_record_id,
         &projected,
+    ))
+}
+
+/// Finalize canonical Harbor data and project its compatibility rows atomically.
+pub(crate) fn finalize_and_project_harbor(
+    db_path: &Path,
+    registration: &AttemptRegistration,
+    outcome: &TerminalOutcome,
+    source_root: &Path,
+    projection: HarborTrialProjection<'_>,
+) -> Result<(ledger::FinalizedAttempt, PersistedHarborTrial)> {
+    let mut persisted = None;
+    let finalized =
+        ledger::finalize_attempt_with(db_path, registration, outcome, source_root, |tx| {
+            let artifacts =
+                ledger::query_artifact_references(tx, &registration.identity.attempt_id)?;
+            persisted = Some(persist_harbor_trial_tx(
+                tx,
+                &artifacts,
+                projection.request,
+                projection.result,
+                projection.receipt,
+                projection.trial,
+                projection.prevalidated,
+            )?);
+            Ok(())
+        })?;
+    Ok((
+        finalized,
+        persisted.context("Harbor projection produced no receipt")?,
     ))
 }
 fn candidate_kind_label(kind: CandidateKind) -> &'static str {

@@ -870,8 +870,8 @@ pub(crate) fn finalize_attempt(
     finalize_attempt_with(db_path, registration, outcome, source_root, |_| Ok(()))
 }
 
-/// Finalize an attempt and run one same-transaction callback before commit.
-pub(crate) fn finalize_attempt_with<F>(
+/// Storage-only hook for projecting compatibility rows before the terminal commit.
+pub(in crate::run_store) fn finalize_attempt_with<F>(
     db_path: &Path,
     registration: &AttemptRegistration,
     outcome: &TerminalOutcome,
@@ -973,3 +973,6 @@ pub(crate) fn import_terminal_attempt(
         ImportDisposition::Imported
     })
 }
+
+#[cfg(test)]
+mod tests;

@@ -624,3 +624,6 @@ pub(super) fn verify_open_cas(
         || scan_open_cas_objects_no_follow(directory, display_path).map(|(_, objects)| objects),
     )
 }
+
+#[cfg(test)]
+mod tests;

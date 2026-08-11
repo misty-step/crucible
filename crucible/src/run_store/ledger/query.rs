@@ -326,3 +326,6 @@ pub(crate) fn resolve_artifact_uri(
         u64::try_from(size).context("artifact size is negative")?,
     )
 }
+
+#[cfg(test)]
+mod tests;

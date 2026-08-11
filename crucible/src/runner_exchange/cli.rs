@@ -312,16 +312,7 @@ pub(crate) fn finalize_and_project(
 ) -> Result<()> {
     let registration = ledger_registration(request)?;
     let outcome = ledger_outcome(result)?;
-    crate::run_store::ledger::finalize_attempt_with(
-        db_path,
-        &registration,
-        &outcome,
-        root,
-        |tx| {
-            crate::run_store::persist_runner_exchange_projection_tx(tx, &registration)?;
-            Ok(())
-        },
-    )?;
+    crate::run_store::finalize_and_project_runner_exchange(db_path, &registration, &outcome, root)?;
     Ok(())
 }
 
@@ -425,3 +416,6 @@ fn fallback_failure(
         },
     )
 }
+
+#[cfg(test)]
+mod tests;

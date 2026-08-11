@@ -37,7 +37,10 @@ use crate::runner_exchange::{
     validate_sorted_unique_harbor_hosts,
 };
 use crate::wilson_score;
+mod attempt_lease;
+mod harbor_ledger;
 mod harbor_runner;
+mod ordinary_ledger;
 #[cfg(test)]
 use harbor_runner::run_harbor_task;
 use harbor_runner::run_harbor_task_with_selection;
@@ -46,6 +49,11 @@ use harbor_runner::{
     build_harbor_command, prepare_harbor_job_dir, read_harbor_trial_result,
     require_harbor_mount_under_home, truncate_for_summary, HARBOR_SAFE_ENV_KEYS,
 };
+pub(crate) use ordinary_ledger::run_and_persist_loaded_spec;
+#[cfg(test)]
+pub(crate) use ordinary_ledger::{finalize_ordinary_failure, register_ordinary_attempt};
+#[cfg(test)]
+use ordinary_ledger::{ordinary_failure_outcome, ordinary_registration, OrdinaryFailureTransition};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct RunOptions {
@@ -83,7 +91,7 @@ impl RunOptions {
 #[derive(Debug)]
 struct OrdinaryEvalResult {
     eval: EvalReport,
-    terminal_outcome: crate::run_store::ledger::TerminalOutcome,
+    outcome: OrdinarySourceOutcome,
 }
 
 impl Deref for OrdinaryEvalResult {
@@ -103,66 +111,13 @@ enum RunnerExecution {
 #[derive(Debug)]
 struct OrdinaryExecutionResult {
     report: RunReport,
-    terminal_outcome: crate::run_store::ledger::TerminalOutcome,
+    outcome: OrdinarySourceOutcome,
 }
 
 #[derive(Debug)]
 enum LoadedSpecExecution {
     Ordinary(Box<OrdinaryExecutionResult>),
     Harbor(RunReport),
-}
-
-enum OrdinaryFailureTransition {
-    Execution {
-        attempt_id: String,
-        message: String,
-    },
-    Persistence {
-        report_path: String,
-        message: String,
-    },
-}
-
-fn ordinary_failure_outcome(
-    transition: OrdinaryFailureTransition,
-) -> crate::run_store::ledger::TerminalOutcome {
-    let (failure_class, failure_code, kind, path, reason) = match transition {
-        OrdinaryFailureTransition::Execution {
-            attempt_id,
-            message,
-        } => (
-            "execution",
-            "runner_execution_failed",
-            "ordinary_execution_error",
-            attempt_id,
-            message,
-        ),
-        OrdinaryFailureTransition::Persistence {
-            report_path,
-            message,
-        } => (
-            "infrastructure",
-            "run_persistence_failed",
-            "run_persistence_failed",
-            report_path,
-            message,
-        ),
-    };
-    crate::run_store::ledger::TerminalOutcome {
-        status: "failed".to_string(),
-        outcome: "unknown".to_string(),
-        quality_eligible: false,
-        failure_class: Some(failure_class.to_string()),
-        failure_code: Some(failure_code.to_string()),
-        retryable: Some(true),
-        finished_at: Some(now_rfc3339()),
-        missing_artifacts: vec![crate::run_store::ledger::MissingArtifact {
-            kind: kind.to_string(),
-            path,
-            reason,
-        }],
-        ..crate::run_store::ledger::TerminalOutcome::default()
-    }
 }
 
 fn model_provider_label(provider: ModelProvider) -> &'static str {
@@ -181,382 +136,44 @@ fn consistent_response_model<'a>(models: impl Iterator<Item = Option<&'a str>>) 
 
 fn usage_from_model_calls(
     calls: impl Iterator<Item = (Option<u64>, Option<u64>, Option<f64>, u64)>,
-) -> crate::run_store::ledger::UsageFields {
-    let mut input_tokens = None;
-    let mut output_tokens = None;
-    let mut cost_usd = None;
-    let mut latency_ms = 0u64;
+) -> OrdinaryUsage {
+    let mut usage = OrdinaryUsage::default();
     for (input, output, cost, latency) in calls {
         if let Some(input) = input {
-            input_tokens = Some(input_tokens.unwrap_or(0u64).saturating_add(input));
+            usage.input_tokens = Some(usage.input_tokens.unwrap_or(0u64).saturating_add(input));
         }
         if let Some(output) = output {
-            output_tokens = Some(output_tokens.unwrap_or(0u64).saturating_add(output));
+            usage.output_tokens = Some(usage.output_tokens.unwrap_or(0u64).saturating_add(output));
         }
         if let Some(cost) = cost {
-            cost_usd = Some(cost_usd.unwrap_or(0.0) + cost);
+            usage.cost_usd = Some(usage.cost_usd.unwrap_or(0.0) + cost);
         }
-        latency_ms = latency_ms.saturating_add(latency);
+        usage.latency_ms = usage.latency_ms.saturating_add(latency);
     }
-    crate::run_store::ledger::UsageFields {
-        input_tokens,
-        output_tokens,
-        cost_usd,
-        latency_ms: Some(latency_ms),
-        ..crate::run_store::ledger::UsageFields::default()
-    }
+    usage
 }
 
-#[derive(Default)]
-struct OrdinaryTerminalMetadata {
+#[derive(Debug, Default)]
+struct OrdinaryUsage {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cost_usd: Option<f64>,
+    latency_ms: u64,
+}
+
+#[derive(Debug, Default)]
+struct OrdinarySourceOutcome {
     reliability: Option<(String, String, bool)>,
     allowed_for_quality: bool,
     observed_model_provider: Option<String>,
     observed_model_name: Option<String>,
     observed_harness_name: Option<String>,
     judge_calibration_status: Option<String>,
-    usage: crate::run_store::ledger::UsageFields,
+    usage: OrdinaryUsage,
 }
 
-fn ordinary_eval_result(
-    spec: &EvalSpec,
-    eval: EvalReport,
-    metadata: OrdinaryTerminalMetadata,
-) -> OrdinaryEvalResult {
-    let terminal_outcome =
-        crate::run_store::ordinary_terminal_outcome(crate::run_store::OrdinaryTerminalInput {
-            eval: &eval,
-            reliability: metadata.reliability,
-            allowed_for_quality: metadata.allowed_for_quality,
-            observed_model_provider: metadata.observed_model_provider,
-            observed_model_name: metadata.observed_model_name,
-            observed_reasoning_effort: None,
-            observed_harness_name: metadata.observed_harness_name,
-            observed_harness_version: None,
-            observed_composition: None,
-            judge_calibration_status: metadata.judge_calibration_status,
-            usage: metadata.usage,
-            decision: Some(spec.decision.clone()),
-        });
-    OrdinaryEvalResult {
-        eval,
-        terminal_outcome,
-    }
-}
-static ORDINARY_EXECUTION_COUNTER: AtomicUsize = AtomicUsize::new(0);
-const LIVE_ATTEMPT_LEASE_MS: u64 = 60 * 60 * 1_000;
-const LIVE_ATTEMPT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
-
-fn with_attempt_execution_lease<T>(
-    db_path: &Path,
-    registration: &crate::run_store::ledger::AttemptRegistration,
-    operation: impl FnOnce() -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
-    let claimed = crate::run_store::ledger::claim_registered_attempt(
-        db_path,
-        registration,
-        LIVE_ATTEMPT_LEASE_MS,
-    )?;
-    if !claimed.execution_claimed {
-        anyhow::bail!(
-            "attempt {} is already claimed or terminal ({})",
-            registration.identity.attempt_id,
-            claimed.status
-        )
-    }
-
-    let (stop_sender, stop_receiver) = mpsc::sync_channel(1);
-    let heartbeat_db = db_path.to_path_buf();
-    let heartbeat_registration = registration.clone();
-    let heartbeat = thread::Builder::new()
-        .name("crucible-attempt-heartbeat".to_string())
-        .spawn(move || -> anyhow::Result<()> {
-            loop {
-                match stop_receiver.recv_timeout(LIVE_ATTEMPT_HEARTBEAT_INTERVAL) {
-                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if !crate::run_store::ledger::renew_attempt_execution(
-                            &heartbeat_db,
-                            &heartbeat_registration,
-                            LIVE_ATTEMPT_LEASE_MS,
-                        )? {
-                            anyhow::bail!(
-                                "attempt {} execution lease expired before work completed",
-                                heartbeat_registration.identity.attempt_id
-                            )
-                        }
-                    }
-                }
-            }
-        })
-        .context("spawning attempt execution heartbeat")?;
-
-    let operation_result = operation();
-    let _ = stop_sender.send(());
-    let heartbeat_result = match heartbeat.join() {
-        Ok(result) => result,
-        Err(_) => Err(anyhow::anyhow!("attempt execution heartbeat panicked")),
-    };
-    match (operation_result, heartbeat_result) {
-        (Ok(value), Ok(())) => Ok(value),
-        (Err(error), Ok(())) => Err(error),
-        (Ok(_), Err(error)) => Err(error),
-        (Err(error), Err(heartbeat_error)) => {
-            Err(error.context(format!("attempt heartbeat failed: {heartbeat_error}")))
-        }
-    }
-}
-
-/// Register one ordinary key-recall, prompt-benchmark, or agentic-judge attempt
-/// before the runner performs any provider or corpus work. Harbor owns its
-/// per-task registrations separately.
-pub(crate) fn register_ordinary_attempt(
-    db_path: &Path,
-    spec: &EvalSpec,
-    spec_path: &Path,
-    options: &RunOptions,
-) -> anyhow::Result<Option<crate::run_store::ledger::AttemptRegistration>> {
-    let Some(runner) = spec.runner.as_ref() else {
-        return Ok(None);
-    };
-    if !matches!(
-        runner.kind,
-        RunnerKind::KeyRecall | RunnerKind::PromptBenchmark | RunnerKind::AgenticJudge
-    ) {
-        return Ok(None);
-    }
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or(0);
-    let counter = ORDINARY_EXECUTION_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let attempt_id = format!(
-        "ordinary:{}-{}-{}:{}",
-        std::process::id(),
-        millis,
-        counter,
-        spec_id(spec, spec_path)
-    );
-    let registration = ordinary_registration(spec, spec_path, options, attempt_id)?;
-    crate::run_store::ledger::register_attempt(db_path, &registration)?;
-    Ok(Some(registration))
-}
-
-/// Record a handled ordinary execution error while preserving the registered
-/// attempt for stale reconciliation when the process itself dies.
-pub(crate) fn finalize_ordinary_failure(
-    db_path: &Path,
-    out: &Path,
-    registration: &crate::run_store::ledger::AttemptRegistration,
-    error: &anyhow::Error,
-) -> anyhow::Result<()> {
-    let outcome = ordinary_failure_outcome(OrdinaryFailureTransition::Execution {
-        attempt_id: registration.identity.attempt_id.clone(),
-        message: truncate_for_error(&error.to_string()),
-    });
-    crate::run_store::ledger::finalize_attempt(db_path, registration, &outcome, out)?;
-    Ok(())
-}
-
-/// Persist a registered ordinary report and close the registration on any
-/// handled persistence error, preserving both errors when finalization fails.
-pub(crate) fn persist_registered_report(
-    db_path: &Path,
-    report: &RunReport,
-    registration: &crate::run_store::ledger::AttemptRegistration,
-    terminal_outcome: &crate::run_store::ledger::TerminalOutcome,
-) -> anyhow::Result<crate::run_store::PersistedReport> {
-    let persistence_error = match crate::run_store::persist_report_with_registration(
-        db_path,
-        report,
-        registration,
-        terminal_outcome,
-    ) {
-        Ok(stored) => return Ok(stored),
-        Err(error) => error,
-    };
-    let outcome = ordinary_failure_outcome(OrdinaryFailureTransition::Persistence {
-        report_path: Path::new(&report.output_dir)
-            .join("run-report.json")
-            .display()
-            .to_string(),
-        message: truncate_for_error(&persistence_error.to_string()),
-    });
-    match crate::run_store::ledger::finalize_attempt(
-        db_path,
-        registration,
-        &outcome,
-        Path::new(&report.output_dir),
-    ) {
-        Ok(_) => Err(persistence_error),
-        Err(finalization_error) => Err(persistence_error.context(format!(
-            "terminal finalization failed: {finalization_error}"
-        ))),
-    }
-}
-
-/// Register, execute, finalize handled failures, and persist one ordinary run.
-/// Harbor keeps its per-task registrations inside the Harbor runner.
-pub(crate) fn run_and_persist_loaded_spec(
-    db_path: &Path,
-    spec: &EvalSpec,
-    spec_path: &Path,
-    out: Option<&Path>,
-    options: &RunOptions,
-    harbor_task_ids: &[String],
-) -> anyhow::Result<(RunReport, crate::run_store::PersistedReport)> {
-    let registration = register_ordinary_attempt(db_path, spec, spec_path, options)?;
-    let output_dir = out
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| default_output_dir_for_spec(spec, spec_path));
-    let report_result = if let Some(registration) = registration.as_ref() {
-        with_attempt_execution_lease(db_path, registration, || {
-            run_loaded_spec_with_harbor_tasks(
-                spec,
-                spec_path,
-                Some(&output_dir),
-                options,
-                harbor_task_ids,
-            )
-        })
-    } else {
-        run_loaded_spec_with_harbor_tasks(
-            spec,
-            spec_path,
-            Some(&output_dir),
-            options,
-            harbor_task_ids,
-        )
-    };
-    let execution = match report_result {
-        Ok(execution) => execution,
-        Err(error) => {
-            if let Some(registration) = registration.as_ref() {
-                finalize_ordinary_failure(db_path, &output_dir, registration, &error)?;
-            }
-            return Err(error);
-        }
-    };
-    match execution {
-        LoadedSpecExecution::Ordinary(result) => {
-            let result = *result;
-            let registration = registration
-                .as_ref()
-                .context("ordinary execution completed without its registration")?;
-            let stored = persist_registered_report(
-                db_path,
-                &result.report,
-                registration,
-                &result.terminal_outcome,
-            )?;
-            Ok((result.report, stored))
-        }
-        LoadedSpecExecution::Harbor(report) => {
-            let stored = crate::run_store::persist_report(db_path, &report)?;
-            Ok((report, stored))
-        }
-    }
-}
-
-fn ordinary_registration(
-    spec: &EvalSpec,
-    spec_path: &Path,
-    options: &RunOptions,
-    attempt_id: String,
-) -> anyhow::Result<crate::run_store::ledger::AttemptRegistration> {
-    use crate::run_store::ledger::{AttemptIdentity, NormalizedDefinition, RequestedTreatment};
-
-    let runner = spec
-        .runner
-        .as_ref()
-        .context("ordinary registration requires a runner")?;
-    let benchmark_id = spec_id(spec, spec_path);
-    let mut definition = serde_json::to_value(spec)?;
-    if let Some(corpus) = definition
-        .pointer_mut("/runner/corpus")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        corpus.remove("config");
-    }
-    let (provider, model, harness_name, requested) = match (&runner.kind, &runner.corpus) {
-        (RunnerKind::PromptBenchmark, CorpusSpec::PromptBenchmark { config, .. }) => {
-            let config = prompt_config_with_overrides(config, options);
-            let provider = serde_json::to_value(config.provider)?
-                .as_str()
-                .map(str::to_string);
-            let requested = serde_json::json!({
-                "runner_kind": "prompt_benchmark",
-                "model_provider": provider.clone(),
-                "model_name": config.model.clone(),
-                "system_prompt_hash": stable_hash_bytes([config.system_prompt.as_bytes()]),
-                "temperature": config.temperature,
-                "max_output_units": config.max_output_units,
-                "harness_name": config.harness.clone(),
-                "tool_allowlist": config.tool_allowlist.clone(),
-                "prompt_variant": options.prompt_variant.clone(),
-            });
-            (provider, Some(config.model), config.harness, requested)
-        }
-        (RunnerKind::AgenticJudge, CorpusSpec::AgenticJudge { config, .. }) => {
-            let provider = serde_json::to_value(config.provider)?
-                .as_str()
-                .map(str::to_string);
-            let requested = serde_json::json!({
-                "runner_kind": "agentic_judge",
-                "model_provider": provider.clone(),
-                "model_name": config.model.clone(),
-                "judge_prompt_hash": stable_hash_bytes([config.judge_prompt.as_bytes()]),
-                "temperature": config.temperature,
-                "harness_name": config.harness.clone(),
-                "tool_allowlist": config.tool_allowlist.clone(),
-                "generator_model": config.generator_model.clone(),
-                "format_sensitivity_check": config.format_sensitivity_check,
-            });
-            (
-                provider,
-                Some(config.model.clone()),
-                config.harness.clone(),
-                requested,
-            )
-        }
-        (RunnerKind::KeyRecall, _) => (
-            None,
-            None,
-            None,
-            serde_json::json!({"runner_kind": "key_recall"}),
-        ),
-        _ => anyhow::bail!(
-            "ordinary registration does not support runner {:?}",
-            runner.kind
-        ),
-    };
-    let (source_revision, source_repo) = crate::run_store::git_provenance(spec_path.to_str());
-    Ok(crate::run_store::ledger::AttemptRegistration {
-        identity: AttemptIdentity {
-            attempt_id: attempt_id.clone(),
-            idempotency_key: attempt_id,
-            source: "crucible.spec_run".to_string(),
-            benchmark_id: benchmark_id.clone(),
-            task_id: None,
-        },
-        definition: NormalizedDefinition {
-            eval_id: benchmark_id,
-            schema_version: Some(spec.schema_version.clone()),
-            definition,
-            source_repo,
-            source_revision,
-        },
-        treatment: RequestedTreatment {
-            model_provider: provider,
-            model_name: model,
-            reasoning_effort: None,
-            harness_name,
-            harness_version: None,
-            composition: None,
-            requested,
-        },
-        request_envelope: None,
-    })
+fn ordinary_eval_result(eval: EvalReport, outcome: OrdinarySourceOutcome) -> OrdinaryEvalResult {
+    OrdinaryEvalResult { eval, outcome }
 }
 
 fn run_loaded_spec_with_harbor_tasks(
@@ -580,10 +197,10 @@ fn run_loaded_spec_with_harbor_tasks(
     })?;
     let execution =
         run_runner_with_harbor_tasks(spec, runner, spec_path, &out, options, harbor_task_ids)?;
-    let (eval, terminal_outcome) = match execution {
+    let (eval, outcome) = match execution {
         RunnerExecution::Ordinary(result) => {
             let result = *result;
-            (result.eval, Some(result.terminal_outcome))
+            (result.eval, Some(result.outcome))
         }
         RunnerExecution::Harbor(eval) => (*eval, None),
     };
@@ -593,12 +210,9 @@ fn run_loaded_spec_with_harbor_tasks(
         evals: vec![eval],
     };
     write_json(&out.join("run-report.json"), &report)?;
-    Ok(match terminal_outcome {
-        Some(terminal_outcome) => {
-            LoadedSpecExecution::Ordinary(Box::new(OrdinaryExecutionResult {
-                report,
-                terminal_outcome,
-            }))
+    Ok(match outcome {
+        Some(outcome) => {
+            LoadedSpecExecution::Ordinary(Box::new(OrdinaryExecutionResult { report, outcome }))
         }
         None => LoadedSpecExecution::Harbor(report),
     })
@@ -1000,9 +614,8 @@ fn run_key_recall_daedalus(
         notes,
     };
     Ok(ordinary_eval_result(
-        spec,
         eval,
-        OrdinaryTerminalMetadata {
+        OrdinarySourceOutcome {
             reliability: reliability_failure.as_ref().map(|failure| {
                 (
                     failure.class.clone(),
@@ -1011,7 +624,7 @@ fn run_key_recall_daedalus(
                 )
             }),
             allowed_for_quality: true,
-            ..OrdinaryTerminalMetadata::default()
+            ..OrdinarySourceOutcome::default()
         },
     ))
 }
@@ -1151,11 +764,10 @@ fn run_key_recall_cerberus_receipts(
         ],
     };
     Ok(ordinary_eval_result(
-        spec,
         eval,
-        OrdinaryTerminalMetadata {
+        OrdinarySourceOutcome {
             allowed_for_quality: true,
-            ..OrdinaryTerminalMetadata::default()
+            ..OrdinarySourceOutcome::default()
         },
     ))
 }
@@ -1462,9 +1074,8 @@ fn run_prompt_benchmark_with_client(
         ],
     };
     Ok(ordinary_eval_result(
-        spec,
         eval,
-        OrdinaryTerminalMetadata {
+        OrdinarySourceOutcome {
             allowed_for_quality: true,
             observed_model_provider: Some(model_provider_label(config.provider).to_string()),
             observed_model_name: consistent_response_model(
@@ -1481,7 +1092,7 @@ fn run_prompt_benchmark_with_client(
                     task.latency_ms,
                 )
             })),
-            ..OrdinaryTerminalMetadata::default()
+            ..OrdinarySourceOutcome::default()
         },
     ))
 }
@@ -2143,9 +1754,8 @@ fn run_agentic_judge_with_client(
         None => (false, "missing"),
     };
     Ok(ordinary_eval_result(
-        spec,
         eval,
-        OrdinaryTerminalMetadata {
+        OrdinarySourceOutcome {
             allowed_for_quality,
             observed_model_provider: Some(model_provider_label(config.provider).to_string()),
             observed_model_name: consistent_response_model(
@@ -2163,7 +1773,7 @@ fn run_agentic_judge_with_client(
                     task.latency_ms,
                 )
             })),
-            ..OrdinaryTerminalMetadata::default()
+            ..OrdinarySourceOutcome::default()
         },
     ))
 }
