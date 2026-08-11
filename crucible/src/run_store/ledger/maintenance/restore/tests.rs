@@ -5,28 +5,9 @@ use crate::run_store::ledger::maintenance::backup::backup;
 use crate::run_store::ledger::maintenance::restore_validation::load_backup;
 use crate::run_store::ledger::maintenance::verification::verify;
 use crate::run_store::ledger::tests::{completed, registration, scratch};
-#[cfg(target_os = "linux")]
 use rusqlite::Connection;
 use std::fs;
 
-#[cfg(not(target_os = "linux"))]
-#[test]
-fn restore_refuses_unsupported_platform_before_mutation() {
-    let root = scratch("restore-unsupported-platform");
-    let db = root.join("ledger.sqlite");
-    let artifacts = root.join("artifacts");
-
-    let error = restore(&root.join("backup"), &db, &artifacts).unwrap_err();
-
-    assert_eq!(
-        error.to_string(),
-        "ledger restore is supported only on Linux"
-    );
-    assert!(!db.exists());
-    assert!(!artifacts.exists());
-}
-
-#[cfg(target_os = "linux")]
 #[test]
 fn restore_refuses_checkout_database_before_target_mutation() {
     let db = Path::new("docs/restored.sqlite");
@@ -44,7 +25,6 @@ fn restore_refuses_checkout_database_before_target_mutation() {
     assert!(!artifacts.exists());
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn restore_rejects_overlapping_targets_before_staging() {
     let root = scratch("restore-overlap");
@@ -64,7 +44,6 @@ fn restore_rejects_overlapping_targets_before_staging() {
     assert!(!nested.exists());
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn restore_artifact_target_race_preserves_concurrent_winner() {
     let root = scratch("restore-artifact-target-race");
@@ -102,7 +81,6 @@ fn restore_artifact_target_race_preserves_concurrent_winner() {
     assert!(!artifacts_stage.exists());
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn restore_rollback_preserves_concurrent_artifact_replacement() {
     let root = scratch("restore-rollback-replacement");
@@ -144,7 +122,6 @@ fn restore_rollback_preserves_concurrent_artifact_replacement() {
         b"restored artifact"
     );
 }
-#[cfg(target_os = "linux")]
 fn restore_fixture(name: &str) -> (PathBuf, PathBuf, BackupManifest) {
     let root = scratch(name);
     let db = root.join("source.sqlite");
@@ -158,7 +135,6 @@ fn restore_fixture(name: &str) -> (PathBuf, PathBuf, BackupManifest) {
     (root, backup_dir, manifest)
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug)]
 enum SidecarEntry {
     File,
@@ -166,7 +142,6 @@ enum SidecarEntry {
     Symlink,
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn restore_rejects_sqlite_sidecar_entries_without_mutation() {
     for (suffix, kind) in [
@@ -249,7 +224,6 @@ fn restore_rejects_sqlite_sidecar_entries_without_mutation() {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn restore_rejects_parent_traversal_and_preserves_aliased_victim() {
     let (root, backup_dir, _) = restore_fixture("restore-parent-traversal-victim");
@@ -271,7 +245,6 @@ fn restore_rejects_parent_traversal_and_preserves_aliased_victim() {
     assert!(!artifacts.exists());
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn restore_rejects_symlinked_target_ancestry() {
     let (root, backup_dir, _) = restore_fixture("restore-symlink-ancestry");
@@ -290,7 +263,6 @@ fn restore_rejects_symlinked_target_ancestry() {
     assert!(!artifacts.exists());
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn restore_retries_owned_stage_directory_collision_without_removing_it() {
     let (root, backup_dir, _) = restore_fixture("restore-stage-collision-owned");
@@ -328,7 +300,6 @@ fn restore_retries_owned_stage_directory_collision_without_removing_it() {
     assert!(db_target.is_file());
     assert!(artifacts_target.is_dir());
 }
-#[cfg(target_os = "linux")]
 #[test]
 fn restore_refuses_stage_symlink_and_preserves_its_victim() {
     let (root, backup_dir, _) = restore_fixture("restore-stage-symlink-victim");
@@ -374,7 +345,6 @@ fn restore_refuses_stage_symlink_and_preserves_its_victim() {
     assert!(!artifacts_target.exists());
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn restore_rejects_staged_database_manifest_mismatch() {
     let (root, backup_dir, _) = restore_fixture("restore-staged-manifest-mismatch");
@@ -401,7 +371,6 @@ fn restore_rejects_staged_database_manifest_mismatch() {
     assert!(!artifacts_target.exists());
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn restore_install_race_preserves_concurrent_database_winner() {
     let (root, backup_dir, _) = restore_fixture("restore-outer-install-race");
@@ -428,7 +397,6 @@ fn restore_install_race_preserves_concurrent_database_winner() {
     assert!(artifacts_target.is_dir());
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn restore_rejects_journal_created_after_install_before_final_validation() {
     let (root, backup_dir, _) = restore_fixture("restore-final-sidecar-race");
@@ -481,7 +449,6 @@ fn restore_rejects_journal_created_after_install_before_final_validation() {
     assert!(journal.is_file());
     assert!(artifacts_target.is_dir());
 }
-#[cfg(target_os = "linux")]
 #[test]
 fn restore_staging_roots_follow_their_destination_parents() {
     let root = scratch("restore-stage-parents");
@@ -495,7 +462,6 @@ fn restore_staging_roots_follow_their_destination_parents() {
     assert_ne!(db_stage.parent(), artifacts_stage.parent());
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn restore_retry_after_crash_between_atomic_artifacts_and_database_finishes() {
     let (root, backup_dir, _) = restore_fixture("restore-partial-crash-resume");
@@ -526,7 +492,6 @@ fn restore_retry_after_crash_between_atomic_artifacts_and_database_finishes() {
     assert!(verify(&db_target, Some(&artifacts_target)).unwrap().ok);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn restore_parent_replacement_never_redirects_installation() {
     let (root, backup_dir, _) = restore_fixture("restore-parent-replacement");
@@ -563,7 +528,6 @@ fn restore_parent_replacement_never_redirects_installation() {
     assert!(displaced.join("artifacts").is_dir());
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn restore_target_parent_ancestry_syncs_each_created_entry() {
     let root = scratch("restore-parent-sync");
@@ -583,7 +547,6 @@ fn restore_target_parent_ancestry_syncs_each_created_entry() {
     assert!(target.parent().unwrap().is_dir());
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn restore_retry_installs_missing_database_after_partial_artifacts() {
     let (root, backup_dir, manifest) = restore_fixture("restore-partial-artifacts");
@@ -611,7 +574,6 @@ fn restore_retry_installs_missing_database_after_partial_artifacts() {
     assert!(restored.join("ledger.sqlite").is_file());
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn restore_retry_installs_missing_artifacts_after_partial_database() {
     let (root, backup_dir, _manifest) = restore_fixture("restore-partial-database");
@@ -632,7 +594,6 @@ fn restore_retry_installs_missing_artifacts_after_partial_database() {
     assert!(restored.join("artifacts").is_dir());
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn restore_retry_rejects_unrelated_existing_database() {
     let (root, backup_dir, _manifest) = restore_fixture("restore-mismatch");

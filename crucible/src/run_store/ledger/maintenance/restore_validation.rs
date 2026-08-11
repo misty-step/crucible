@@ -18,7 +18,6 @@ use super::verification::{database_integrity, referenced_hashes};
 use super::{BackupManifest, RestoreReport};
 
 // Restore validation implementation.
-#[cfg(target_os = "linux")]
 pub(crate) fn load_backup(backup: &Path) -> Result<(BackupManifest, PathBuf)> {
     let manifest_path = backup.join("manifest.json");
     let bytes =
@@ -33,7 +32,6 @@ pub(crate) fn load_backup(backup: &Path) -> Result<(BackupManifest, PathBuf)> {
     }
     Ok((manifest, backup.join("ledger.sqlite")))
 }
-#[cfg(target_os = "linux")]
 pub(super) fn manifest_artifact_hashes(manifest: &BackupManifest) -> Result<BTreeSet<String>> {
     manifest
         .artifacts
@@ -42,7 +40,6 @@ pub(super) fn manifest_artifact_hashes(manifest: &BackupManifest) -> Result<BTre
         .collect()
 }
 
-#[cfg(target_os = "linux")]
 fn hash_open_database(file: &File) -> Result<(String, u64)> {
     let mut reader = file;
     let mut hasher = Sha256::new();
@@ -61,7 +58,6 @@ fn hash_open_database(file: &File) -> Result<(String, u64)> {
     Ok((format!("{:x}", hasher.finalize()), size))
 }
 
-#[cfg(target_os = "linux")]
 fn validate_database_bytes(
     db_path: &Path,
     db_file: Option<&File>,
@@ -78,7 +74,6 @@ fn validate_database_bytes(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn validate_database_contents(conn: &Connection, manifest: &BackupManifest) -> Result<()> {
     if database_integrity(conn)? != "ok" {
         bail!("database failed integrity verification")
@@ -103,7 +98,6 @@ fn validate_database_contents(conn: &Connection, manifest: &BackupManifest) -> R
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn validate_database_against_manifest(
     db_path: &Path,
     db_file: Option<&File>,
@@ -114,7 +108,6 @@ pub(super) fn validate_database_against_manifest(
     validate_database_contents(&conn, manifest)
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn validate_open_database_against_manifest(
     db_path: &Path,
     db_file: &File,
@@ -125,7 +118,6 @@ pub(super) fn validate_open_database_against_manifest(
     validate_database_contents(conn, manifest)
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn validate_artifacts_against_manifest(
     artifacts_root: &Path,
     manifest: &BackupManifest,
@@ -142,7 +134,6 @@ pub(super) fn validate_artifacts_against_manifest(
     validate_artifact_contents_against_manifest(artifacts_root, manifest)
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn validate_open_artifacts_against_manifest(
     directory: &File,
     display_path: &Path,
@@ -162,7 +153,6 @@ pub(super) fn validate_open_artifacts_against_manifest(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn validate_artifact_contents_against_manifest(
     artifacts_root: &Path,
     manifest: &BackupManifest,
@@ -183,7 +173,6 @@ pub(super) fn validate_artifact_contents_against_manifest(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn restore_report(
     backup: &Path,
     db_path: &Path,
