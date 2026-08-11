@@ -4,12 +4,13 @@ mod backup_restore;
 mod stale;
 mod verification;
 
-pub(crate) use backup_restore::{backup, restore};
 #[cfg(test)]
+pub(crate) use backup_restore::backup_stage_path;
+pub(crate) use backup_restore::{backup, restore};
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) use backup_restore::{
-    backup_stage_path, install_restore_targets_selected,
-    install_restore_targets_selected_with_hook, load_backup, restore_stage_paths,
-    restore_with_hooks,
+    create_restore_target_parent_with_sync, install_restore_targets_selected_with_hooks,
+    load_backup, restore_stage_paths, restore_with_install_hook,
 };
 pub(crate) use stale::reconcile_stale_attempts;
 pub(crate) use verification::verify;

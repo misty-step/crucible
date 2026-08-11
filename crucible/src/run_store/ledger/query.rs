@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection};
 use serde_json::Value;
 
-use super::artifacts::{cas_path, verify_object};
+use super::artifacts::resolve_object;
 use super::model::{
     bool_i64, normalize_digest, parse_json, ArtifactReference, AttemptDetail, AttemptEvent,
     AttemptList, AttemptListFilter, AttemptSummary,
@@ -320,11 +320,9 @@ pub(crate) fn resolve_artifact_uri(
     if stored_uri != uri {
         bail!("artifact URI {uri:?} does not match its indexed digest")
     }
-    let path = cas_path(artifacts_root, &digest)?;
-    verify_object(
-        &path,
+    resolve_object(
+        artifacts_root,
         &digest,
         u64::try_from(size).context("artifact size is negative")?,
-    )?;
-    Ok(path)
+    )
 }

@@ -14,7 +14,7 @@ use super::attempts::{import_terminal_attempt, ImportDisposition};
 use super::model::{
     definition_material, normalize_digest, treatment_material, validate_terminal, ArtifactPath,
     AttemptIdentity, AttemptImportManifest, AttemptRegistration, ImportReport, ManifestAttempt,
-    ManifestDefinition, NormalizedDefinition, RequestedTreatment, TerminalOutcome,
+    NormalizedDefinition, RequestedTreatment, TerminalOutcome,
 };
 use super::IMPORT_SCHEMA;
 use crate::run_store::{now_unix_ms, open_initialized, validate_db_write_path};
@@ -56,6 +56,7 @@ fn manifest_outcome(attempt: &ManifestAttempt, artifacts: Vec<ArtifactPath>) -> 
         decision: attempt.decision.clone(),
         started_at: attempt.started_at.clone(),
         finished_at: attempt.finished_at.clone(),
+        result_envelope: None,
         artifacts,
         missing_artifacts: attempt.missing_artifacts.clone(),
     }
@@ -106,15 +107,7 @@ fn prepared_registration(
         },
         definition,
         treatment,
-    }
-}
-fn normalized_definition(item: &ManifestDefinition) -> NormalizedDefinition {
-    NormalizedDefinition {
-        eval_id: item.eval_id.clone(),
-        schema_version: item.schema_version.clone(),
-        definition: item.definition.clone(),
-        source_repo: item.source_repo.clone(),
-        source_revision: item.source_revision.clone(),
+        request_envelope: None,
     }
 }
 
@@ -134,13 +127,12 @@ pub(crate) fn import_manifest(
     }
     let mut definitions_by_eval = HashMap::new();
     let mut definitions_by_digest = HashMap::new();
-    for item in &manifest.definitions {
-        let definition = normalized_definition(item);
-        let (digest, _) = definition_material(&definition)?;
+    for definition in &manifest.definitions {
+        let (digest, _) = definition_material(definition)?;
         if let Some(previous) =
             definitions_by_eval.insert(definition.eval_id.clone(), definition.clone())
         {
-            if previous != definition {
+            if &previous != definition {
                 bail!(
                     "definition eval_id {} has conflicting content",
                     definition.eval_id
@@ -148,7 +140,7 @@ pub(crate) fn import_manifest(
             }
         }
         if let Some(previous) = definitions_by_digest.insert(digest.clone(), definition.clone()) {
-            if previous != definition {
+            if &previous != definition {
                 bail!("definition digest {digest} has ambiguous content")
             }
         }

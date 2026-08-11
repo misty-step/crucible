@@ -461,15 +461,30 @@ impl RunnerExchangeResult {
         &self,
         request: &RunnerExchangeRequest,
     ) -> Result<(), Vec<ExchangeValidationError>> {
-        let mut errors = match request.validate() {
-            Ok(()) => Vec::new(),
-            Err(request_errors) => request_errors
+        let request_errors = request.validate().err().unwrap_or_default();
+        let invalid_request_refusal = self.status == ExchangeStatus::Refused
+            && self
+                .error
+                .as_ref()
+                .is_some_and(|error| error.code == "invalid_request");
+        let mut errors = if invalid_request_refusal {
+            if request_errors.is_empty() {
+                vec![ExchangeValidationError::new(
+                    "spurious_invalid_request",
+                    "error.code",
+                    "invalid_request requires a request validation failure",
+                )]
+            } else {
+                Vec::new()
+            }
+        } else {
+            request_errors
                 .into_iter()
                 .map(|error| ExchangeValidationError {
                     field: format!("request.{}", error.field),
                     ..error
                 })
-                .collect(),
+                .collect()
         };
         validate_schema(
             &mut errors,

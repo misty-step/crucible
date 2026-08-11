@@ -1085,6 +1085,7 @@ fn direct_harbor_registration(
         },
         definition,
         treatment,
+        request_envelope: None,
     })
 }
 

@@ -778,17 +778,10 @@ fn runner_exchange_runtime_and_invalid_failures_have_distinct_statuses() {
 fn persist_runner_exchange_projection_for_test(
     db: &Path,
     registration: &crate::run_store::ledger::AttemptRegistration,
-    request: &RunnerExchangeRequest,
-    result: &RunnerExchangeResult,
 ) -> anyhow::Result<i64> {
     let mut conn = rusqlite::Connection::open(db)?;
     let tx = conn.transaction()?;
-    let record_id = crate::run_store::persist_runner_exchange_projection_tx(
-        &tx,
-        registration,
-        request,
-        result,
-    )?;
+    let record_id = crate::run_store::persist_runner_exchange_projection_tx(&tx, registration)?;
     tx.commit()?;
     Ok(record_id)
 }
@@ -813,14 +806,12 @@ fn runner_exchange_projection_requires_canonical_finalize_and_retries_idempotent
         },
     );
     assert!(
-        persist_runner_exchange_projection_for_test(&db, &registration, &request, &result).is_err(),
+        persist_runner_exchange_projection_for_test(&db, &registration).is_err(),
         "the compatibility projection cannot precede canonical finalization"
     );
     super::finalize_and_project(&db, &root, &request, &result).unwrap();
-    let first =
-        persist_runner_exchange_projection_for_test(&db, &registration, &request, &result).unwrap();
-    let second =
-        persist_runner_exchange_projection_for_test(&db, &registration, &request, &result).unwrap();
+    let first = persist_runner_exchange_projection_for_test(&db, &registration).unwrap();
+    let second = persist_runner_exchange_projection_for_test(&db, &registration).unwrap();
     assert_eq!(first, second);
     let conn = rusqlite::Connection::open(&db).unwrap();
     let (count, request_json, result_json): (i64, String, String) = conn
@@ -889,9 +880,8 @@ fn runner_exchange_projection_requires_canonical_finalize_and_retries_idempotent
         },
     );
     assert!(
-        persist_runner_exchange_projection_for_test(&db, &registration, &request, &conflict)
-            .is_err(),
-        "a changed terminal envelope must not overwrite the projection"
+        super::finalize_and_project(&db, &root, &request, &conflict).is_err(),
+        "a changed terminal envelope must not overwrite canonical data or its projection"
     );
 }
 
@@ -950,9 +940,21 @@ fn runner_exchange_projection_redacts_nested_sensitive_values() {
     super::finalize_and_project(&db, &root, &request, &result).unwrap();
 
     let conn = rusqlite::Connection::open(&db).unwrap();
-    let (request_json, result_json, record_json, treatment_json): (String, String, String, String) =
-        conn.query_row(
-            "SELECT r.request_json, r.result_json, a.record_json, t.requested_json
+    let (
+        request_json,
+        result_json,
+        record_json,
+        treatment_json,
+        registered_event_json,
+        terminal_event_json,
+    ): (String, String, String, String, String, String) = conn
+        .query_row(
+            "SELECT r.request_json, r.result_json, a.record_json, t.requested_json,
+                    (SELECT detail_json FROM eval_attempt_events
+                     WHERE attempt_id = a.attempt_id AND sequence = 0),
+                    (SELECT detail_json FROM eval_attempt_events
+                     WHERE attempt_id = a.attempt_id AND status != 'registered'
+                     ORDER BY sequence DESC LIMIT 1)
              FROM runner_exchange_records r
              JOIN eval_attempts a ON a.attempt_id = ?1
              JOIN eval_treatments t ON t.treatment_digest = a.treatment_digest
@@ -962,10 +964,26 @@ fn runner_exchange_projection_redacts_nested_sensitive_values() {
                 request.provenance.invocation_id,
                 request.exchange_id,
             ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
         )
         .unwrap();
-    for raw in [&request_json, &result_json, &record_json, &treatment_json] {
+    for raw in [
+        &request_json,
+        &result_json,
+        &record_json,
+        &treatment_json,
+        &registered_event_json,
+        &terminal_event_json,
+    ] {
         assert!(!raw.contains(marker), "durable JSON leaked the raw marker");
     }
     let stored_request: Value = serde_json::from_str(&request_json).unwrap();
@@ -994,6 +1012,16 @@ fn runner_exchange_projection_redacts_nested_sensitive_values() {
     );
     assert_eq!(stored_result["extra_fields"]["credential"], "[REDACTED]");
     assert_eq!(stored_result["extra_fields"]["safe"], "result-extra-value");
+    let canonical_record: Value = serde_json::from_str(&record_json).unwrap();
+    let registered_event: Value = serde_json::from_str(&registered_event_json).unwrap();
+    let terminal_event: Value = serde_json::from_str(&terminal_event_json).unwrap();
+    assert_eq!(canonical_record["request_envelope"], stored_request);
+    assert_eq!(
+        canonical_record["terminal"]["result_envelope"],
+        stored_result
+    );
+    assert_eq!(registered_event["request_envelope"], stored_request);
+    assert_eq!(terminal_event["result_envelope"], stored_result);
     let stored_treatment: Value = serde_json::from_str(&treatment_json).unwrap();
     assert_eq!(
         stored_treatment["extra"]["extra_fields"]["TOKEN"],
@@ -1032,12 +1060,7 @@ fn runner_exchange_projection_failure_rolls_back_before_failure_retry() {
                 &outcome,
                 &root,
                 |tx| {
-                    crate::run_store::persist_runner_exchange_projection_tx(
-                        tx,
-                        &registration,
-                        request,
-                        result,
-                    )?;
+                    crate::run_store::persist_runner_exchange_projection_tx(tx, &registration)?;
                     if injected {
                         injected = false;
                         Err(anyhow::anyhow!("injected projection callback failure"))

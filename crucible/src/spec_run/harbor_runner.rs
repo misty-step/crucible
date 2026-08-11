@@ -127,6 +127,34 @@ impl HarborAttemptLifecycle {
         })
     }
 
+    fn with_execution<T>(
+        &self,
+        attempt_index: usize,
+        operation: impl FnOnce(&RegisteredHarborTask) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let attempt = self
+            .attempts
+            .get(attempt_index)
+            .context("Harbor attempt index is out of bounds")?;
+        with_attempt_execution_lease(&self.db_path, &attempt.registration, || operation(attempt))
+    }
+
+    fn run_one(
+        &self,
+        attempt_index: usize,
+        prepared: &PreparedHarborRun,
+    ) -> anyhow::Result<HarborTaskResult> {
+        self.with_execution(attempt_index, |attempt| {
+            run_one_harbor_task(
+                &self.config,
+                &attempt.task,
+                &attempt.task_dir,
+                &self.jobs_root,
+                prepared.spec_dir.as_deref(),
+            )
+        })
+    }
+
     fn finalize_result(
         &self,
         attempt: &RegisteredHarborTask,
@@ -334,6 +362,7 @@ fn harbor_registration(
             composition: config.agent_kwargs.get("composition").cloned(),
             requested,
         },
+        request_envelope: None,
     })
 }
 
@@ -502,14 +531,8 @@ pub(super) fn run_harbor_task_with_selection(
     };
 
     let mut task_results = Vec::with_capacity(lifecycle.attempts.len());
-    for (attempt_index, attempt) in lifecycle.attempts.iter().enumerate() {
-        let result = match run_one_harbor_task(
-            &lifecycle.config,
-            &attempt.task,
-            &attempt.task_dir,
-            &lifecycle.jobs_root,
-            prepared.spec_dir.as_deref(),
-        ) {
+    for attempt_index in 0..lifecycle.attempts.len() {
+        let result = match lifecycle.run_one(attempt_index, &prepared) {
             Ok(result) => result,
             Err(error) => {
                 return lifecycle.fail_with_cleanup(
@@ -1379,6 +1402,80 @@ mod tests {
     }
 
     #[test]
+    fn live_harbor_task_excludes_its_claim_while_queued_registration_reconciles() {
+        let root = scratch("live-and-queued");
+        let out = root.join("out");
+        std::fs::create_dir_all(&out).expect("output directory");
+        let db = root.join("ledger.sqlite");
+        let spec = harbor_spec();
+        let tasks = [
+            HarborTaskSpec {
+                task_id: "active".to_string(),
+                task_dir: "active".to_string(),
+            },
+            HarborTaskSpec {
+                task_id: "queued".to_string(),
+                task_dir: "queued".to_string(),
+            },
+        ];
+        let selected = tasks.iter().collect::<Vec<_>>();
+        let mut lifecycle = HarborAttemptLifecycle::new(
+            db.clone(),
+            out.clone(),
+            harbor_config(),
+            out.join("harbor-jobs"),
+        );
+        lifecycle
+            .register_all(&spec, Path::new("spec.json"), "live-and-queued", &selected)
+            .expect("pre-register Harbor tasks");
+        let active_id = lifecycle.attempts[0]
+            .registration
+            .identity
+            .attempt_id
+            .clone();
+        let queued_id = lifecycle.attempts[1]
+            .registration
+            .identity
+            .attempt_id
+            .clone();
+
+        lifecycle
+            .with_execution(0, |_| {
+                let conn = rusqlite::Connection::open(&db).expect("open Harbor ledger");
+                let executing: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM eval_attempt_events
+                         WHERE attempt_id = ?1 AND status = 'executing'",
+                        rusqlite::params![&active_id],
+                        |row| row.get(0),
+                    )
+                    .expect("executing claim before task work");
+                assert_eq!(executing, 1);
+                conn.execute("UPDATE eval_attempts SET updated_at_unix_ms = 0", [])
+                    .expect("simulate stale cutoff during live task");
+                drop(conn);
+                assert_eq!(
+                    crate::run_store::ledger::reconcile_stale_attempts(&db, i64::MAX)
+                        .expect("reconcile live cutoff"),
+                    1
+                );
+                Ok(())
+            })
+            .expect("live Harbor task lease");
+
+        let active =
+            crate::run_store::ledger::show_attempt(&db, &active_id).expect("active Harbor attempt");
+        let queued =
+            crate::run_store::ledger::show_attempt(&db, &queued_id).expect("queued Harbor attempt");
+        assert_eq!(active.attempt.status, "registered");
+        assert_eq!(queued.attempt.status, "lost");
+        assert_eq!(
+            queued.attempt.failure_code.as_deref(),
+            Some("stale_attempt")
+        );
+    }
+
+    #[test]
     fn registration_captures_git_provenance_for_spec_path() {
         let spec_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("src")
@@ -1520,16 +1617,19 @@ mod tests {
         let registration = lifecycle.attempts[0].registration.clone();
         let started_at = lifecycle.attempts[0].started_at.clone();
         std::thread::sleep(Duration::from_millis(1));
-        let result = harbor_reliability_result(
-            &config,
-            &task,
-            Path::new("task"),
-            &out.join("harbor-jobs"),
-            "harbor_spawn_failed",
-            "fake Harbor was unavailable",
-            0,
-        )
-        .expect("reliability result");
+        let result = lifecycle
+            .with_execution(0, |_| {
+                harbor_reliability_result(
+                    &config,
+                    &task,
+                    Path::new("task"),
+                    &out.join("harbor-jobs"),
+                    "harbor_spawn_failed",
+                    "fake Harbor was unavailable",
+                    0,
+                )
+            })
+            .expect("claimed reliability result");
         lifecycle
             .finalize_one(0, &result, None)
             .expect("terminal commit");

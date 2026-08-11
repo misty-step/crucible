@@ -550,6 +550,24 @@ pub(crate) struct ReliabilityFailure {
     pub detail: String,
 }
 
+/// Typed inputs from an ordinary runner's completed execution. Report metadata
+/// may still populate compatibility projections, but it never classifies the
+/// canonical terminal row once this input exists.
+pub(crate) struct OrdinaryTerminalInput<'a> {
+    pub eval: &'a EvalReport,
+    pub reliability: Option<(String, String, bool)>,
+    pub allowed_for_quality: bool,
+    pub observed_model_provider: Option<String>,
+    pub observed_model_name: Option<String>,
+    pub observed_reasoning_effort: Option<String>,
+    pub observed_harness_name: Option<String>,
+    pub observed_harness_version: Option<String>,
+    pub observed_composition: Option<String>,
+    pub judge_calibration_status: Option<String>,
+    pub usage: UsageFields,
+    pub decision: Option<String>,
+}
+
 #[derive(Debug)]
 struct EvidenceMetadata {
     runner_kind: Option<String>,
@@ -569,7 +587,7 @@ struct EvidenceMetadata {
     /// the same shape [`StoredRun::tool_allowlist`] parses back out of.
     tool_allowlist: Option<String>,
     /// One structured Daedalus execution or scorer failure. Individual trial
-    /// rows retain every error detail; this aggregate drives terminal status.
+    /// rows retain every detail; legacy report import also normalizes this field.
     reliability_failure: Option<ReliabilityFailure>,
     prompt_tasks: Vec<PromptTaskInsert>,
     /// Per-task Harbor outcomes, present when the evidence is
@@ -723,24 +741,29 @@ struct HarborTaskInsert {
     evidence_json: String,
 }
 
-/// Persist a run report and all recognized evidence into the SQLite ledger.
+/// Import a legacy run report and normalize its terminal fields from report
+/// evidence. Registered ordinary execution must use
+/// [`persist_report_with_registration`] with its typed terminal outcome.
 pub fn persist_report(db_path: &Path, report: &RunReport) -> Result<PersistedReport> {
-    persist_report_with_registrations(db_path, report, None)
+    persist_report_with_registrations(db_path, report, None, None)
 }
 
-/// Persist a report while reusing a registration committed before execution.
+/// Persist a report while reusing its pre-execution registration and canonical
+/// typed terminal outcome.
 pub(crate) fn persist_report_with_registration(
     db_path: &Path,
     report: &RunReport,
     registration: &AttemptRegistration,
+    terminal_outcome: &TerminalOutcome,
 ) -> Result<PersistedReport> {
-    persist_report_with_registrations(db_path, report, Some(registration))
+    persist_report_with_registrations(db_path, report, Some(registration), Some(terminal_outcome))
 }
 
 fn persist_report_with_registrations(
     db_path: &Path,
     report: &RunReport,
     registration: Option<&AttemptRegistration>,
+    terminal_outcome: Option<&TerminalOutcome>,
 ) -> Result<PersistedReport> {
     validate_db_write_path(db_path)?;
     if registration.is_some() && report.evals.len() != 1 {
@@ -748,6 +771,9 @@ fn persist_report_with_registrations(
             "registered report cardinality must be exactly one eval (got {})",
             report.evals.len()
         );
+    }
+    if registration.is_some() != terminal_outcome.is_some() {
+        bail!("registered report persistence requires one typed terminal outcome");
     }
     let mut conn = open_initialized(db_path)?;
     let report_json = serde_json::to_string(report).context("serializing run report")?;
@@ -871,8 +897,11 @@ fn persist_report_with_registrations(
                         git_sha.as_deref(),
                     ),
                     treatment: normalized_treatment(&metadata, &runner_kind, &config_id),
+                    request_envelope: None,
                 });
-            let terminal_outcome = normalized_terminal_outcome(eval, &metadata);
+            let canonical_terminal = terminal_outcome
+                .cloned()
+                .unwrap_or_else(|| normalized_terminal_outcome(eval, &metadata));
             tx.execute(
                 "INSERT INTO run_records (
                 run_id, invocation_id, ordinal, benchmark_id, title, runner_kind,
@@ -1022,7 +1051,7 @@ fn persist_report_with_registrations(
                 ledger::import_terminal_attempt(
                     &tx,
                     &registration,
-                    &terminal_outcome,
+                    &canonical_terminal,
                     &staged_artifacts[index],
                     now_ms,
                 )
@@ -1117,48 +1146,173 @@ fn canonical_redacted_json<T: Serialize>(value: &T, label: &str) -> Result<Strin
     let (value, _) = ledger::canonical_json(&value, label)?;
     serde_json::to_string(&value).with_context(|| format!("serializing redacted {label}"))
 }
+fn canonical_runner_exchange(
+    conn: &Connection,
+    registration: &AttemptRegistration,
+) -> Result<Option<(RunnerExchangeRequest, RunnerExchangeResult)>> {
+    let stored: Option<(String, String)> = conn
+        .query_row(
+            "SELECT status, record_json FROM eval_attempts WHERE attempt_id = ?1",
+            params![registration.identity.attempt_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .context("loading canonical Runner Exchange attempt")?;
+    let Some((status, record_json)) = stored else {
+        return Ok(None);
+    };
+    if !ledger::is_terminal_status(&status) {
+        return Ok(None);
+    }
+    let record: Value =
+        serde_json::from_str(&record_json).context("parsing canonical Runner Exchange record")?;
+    if record.pointer("/terminal/status").and_then(Value::as_str) != Some(status.as_str()) {
+        bail!("canonical Runner Exchange status conflicts with its terminal record")
+    }
+    let expected_request = registration
+        .request_envelope
+        .as_ref()
+        .context("Runner Exchange registration has no request envelope")?;
+    let stored_request = record
+        .get("request_envelope")
+        .context("canonical Runner Exchange attempt has no request envelope")?;
+    if stored_request != expected_request {
+        bail!(
+            "Runner Exchange retry conflicts with canonical request for attempt {}",
+            registration.identity.attempt_id
+        )
+    }
+    let stored_request: RunnerExchangeRequest = serde_json::from_value(stored_request.clone())
+        .context("deserializing canonical Runner Exchange request")?;
+    let result: RunnerExchangeResult = serde_json::from_value(
+        record
+            .pointer("/terminal/result_envelope")
+            .cloned()
+            .context("canonical Runner Exchange attempt has no result envelope")?,
+    )
+    .context("deserializing canonical Runner Exchange result")?;
+    if let Err(errors) = result.validate_against(&stored_request) {
+        bail!("canonical Runner Exchange result is malformed: {errors:?}")
+    }
+    Ok(Some((stored_request, result)))
+}
 
-/// Claim a Runner Exchange execution, or return its stored terminal result.
+/// Claim a Runner Exchange execution, import a legacy terminal row, or replay a stored result.
 pub(crate) fn begin_runner_exchange(
     db_path: &Path,
     request: &RunnerExchangeRequest,
 ) -> Result<(ledger::RegisteredAttempt, Option<RunnerExchangeResult>)> {
     let registration = crate::runner_exchange::ledger_registration(request)?;
+    {
+        let mut conn = open_initialized(db_path)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("begin legacy Runner Exchange replay")?;
+        let canonical_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM eval_attempts WHERE attempt_id = ?1)",
+            params![registration.identity.attempt_id],
+            |row| row.get(0),
+        )?;
+        let stored: Option<(String, String, String, String, String, String)> = if canonical_exists {
+            None
+        } else {
+            tx.query_row(
+                "SELECT MIN(request_json), MAX(request_json),
+                        MIN(result_json), MAX(result_json), MIN(status), MAX(status)
+                 FROM runner_exchange_records
+                 WHERE invocation_id = ?1 AND exchange_id = ?2
+                 HAVING COUNT(*) > 0",
+                params![request.provenance.invocation_id, request.exchange_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .context("looking up legacy Runner Exchange result")?
+        };
+        if let Some((
+            stored_request,
+            max_request,
+            stored_result,
+            max_result,
+            stored_status,
+            max_status,
+        )) = stored
+        {
+            if stored_request != max_request
+                || stored_result != max_result
+                || stored_status != max_status
+            {
+                bail!(
+                    "conflicting legacy Runner Exchange rows for invocation {} exchange {}",
+                    request.provenance.invocation_id,
+                    request.exchange_id
+                )
+            }
+            let stored_request: RunnerExchangeRequest = serde_json::from_str(&stored_request)
+                .context("deserializing legacy stored Runner Exchange request")?;
+            let expected_request = serde_json::to_string(
+                registration
+                    .request_envelope
+                    .as_ref()
+                    .context("Runner Exchange registration has no request envelope")?,
+            )
+            .context("serializing Runner Exchange request envelope")?;
+            if canonical_redacted_json(&stored_request, "legacy Runner Exchange request")?
+                != expected_request
+            {
+                bail!(
+                    "Runner Exchange retry conflicts with legacy stored request for invocation {} exchange {}",
+                    request.provenance.invocation_id,
+                    request.exchange_id
+                )
+            }
+            let result: RunnerExchangeResult = serde_json::from_str(&stored_result)
+                .context("deserializing legacy stored Runner Exchange result")?;
+            if let Err(errors) = result.validate_against(request) {
+                bail!("legacy stored Runner Exchange result is malformed: {errors:?}")
+            }
+            if stored_status != exchange_status_label(result.status) {
+                bail!(
+                    "legacy stored Runner Exchange status conflicts with its result for invocation {} exchange {}",
+                    request.provenance.invocation_id,
+                    request.exchange_id
+                )
+            }
+            let mut outcome = crate::runner_exchange::ledger_outcome(&result)?;
+            outcome.missing_artifacts = outcome
+                .artifacts
+                .drain(..)
+                .map(|artifact| ledger::MissingArtifact {
+                    kind: artifact.kind,
+                    path: artifact.path.to_string_lossy().into_owned(),
+                    reason: "legacy Runner Exchange row has no canonical CAS reference".into(),
+                })
+                .collect();
+            ledger::import_terminal_attempt(&tx, &registration, &outcome, &[], now_unix_ms()?)?;
+        }
+        tx.commit()
+            .context("commit legacy Runner Exchange replay")?;
+    }
     let registered = ledger::register_and_claim_attempt(db_path, &registration)?;
-    if !ledger::is_terminal_status(&registered.status) {
-        return Ok((registered, None));
-    }
-
-    let expected_request = canonical_redacted_json(request, "runner exchange request")?;
-    let conn = open_initialized(db_path)?;
-    let stored: Option<(String, String)> = conn
-        .query_row(
-            "SELECT request_json, result_json
-             FROM runner_exchange_records
-             WHERE invocation_id = ?1 AND exchange_id = ?2
-             ORDER BY record_id
-             LIMIT 1",
-            params![request.provenance.invocation_id, request.exchange_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+    let result = if ledger::is_terminal_status(&registered.status) {
+        let conn = open_initialized(db_path)?;
+        Some(
+            canonical_runner_exchange(&conn, &registration)?
+                .context("terminal Runner Exchange attempt has no canonical result")?
+                .1,
         )
-        .optional()
-        .context("looking up stored Runner Exchange result")?;
-    let (stored_request, stored_result) = stored.with_context(|| {
-        format!(
-            "terminal Runner Exchange attempt has no stored result for invocation {} exchange {}",
-            request.provenance.invocation_id, request.exchange_id
-        )
-    })?;
-    if stored_request != expected_request {
-        bail!(
-            "Runner Exchange retry conflicts with stored request for invocation {} exchange {}",
-            request.provenance.invocation_id,
-            request.exchange_id
-        )
-    }
-    let result = serde_json::from_str(&stored_result)
-        .context("deserializing stored Runner Exchange result")?;
-    Ok((registered, Some(result)))
+    } else {
+        None
+    };
+    Ok((registered, result))
 }
 
 fn insert_runner_exchange_record(
@@ -1242,11 +1396,11 @@ fn insert_runner_exchange_record(
 pub(crate) fn persist_runner_exchange_projection_tx(
     tx: &Transaction<'_>,
     registration: &AttemptRegistration,
-    request: &RunnerExchangeRequest,
-    result: &RunnerExchangeResult,
 ) -> Result<i64> {
-    let request_json = canonical_redacted_json(request, "runner exchange request")?;
-    let result_json = canonical_redacted_json(result, "runner exchange result")?;
+    let (request, result) = canonical_runner_exchange(tx, registration)?
+        .context("Runner Exchange canonical attempt must be finalized before projection")?;
+    let request_json = canonical_redacted_json(&request, "runner exchange request")?;
+    let result_json = canonical_redacted_json(&result, "runner exchange result")?;
     let composition_requested = request
         .adapter_payload
         .as_object()
@@ -1257,19 +1411,6 @@ pub(crate) fn persist_runner_exchange_projection_tx(
         })
         .and_then(Value::as_str);
     let effort_requested = request.candidate.reasoning_effort.as_deref();
-    let canonical_status: Option<String> = tx
-        .query_row(
-            "SELECT status FROM eval_attempts WHERE attempt_id = ?1",
-            params![registration.identity.attempt_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .context("checking canonical Runner Exchange finalization")?;
-    match canonical_status.as_deref() {
-        Some(status) if ledger::is_terminal_status(status) => {}
-        Some(status) => bail!("Runner Exchange canonical attempt is not terminal: {status}"),
-        None => bail!("Runner Exchange canonical attempt must be finalized before projection"),
-    }
     let existing: Option<(i64, String, String)> = tx
         .query_row(
             "SELECT record_id, request_json, result_json
@@ -1294,8 +1435,8 @@ pub(crate) fn persist_runner_exchange_projection_tx(
     }
     insert_runner_exchange_record(
         tx,
-        request,
-        result,
+        &request,
+        &result,
         (&request_json, &result_json),
         now_unix_ms()?,
         (composition_requested, effort_requested),
@@ -4660,11 +4801,26 @@ fn sum_optional_f64(values: impl Iterator<Item = Option<f64>>) -> Option<f64> {
     total
 }
 
-fn normalized_terminal_outcome(eval: &EvalReport, metadata: &EvidenceMetadata) -> TerminalOutcome {
-    let reliability = normalized_reliability_failure(metadata);
+/// Classify one ordinary execution exactly once from typed runner state.
+/// Optional report metadata is not an input to status, failure, or eligibility.
+pub(crate) fn ordinary_terminal_outcome(input: OrdinaryTerminalInput<'_>) -> TerminalOutcome {
+    let OrdinaryTerminalInput {
+        eval,
+        reliability,
+        allowed_for_quality,
+        observed_model_provider,
+        observed_model_name,
+        observed_reasoning_effort,
+        observed_harness_name,
+        observed_harness_version,
+        observed_composition,
+        judge_calibration_status,
+        usage,
+        decision,
+    } = input;
     let has_reliability = reliability.is_some();
     let has_score = eval.score.n > 0 && eval.score.point.is_some();
-    let quality_eligible = has_score && !has_reliability && metadata.trusted;
+    let quality_eligible = has_score && !has_reliability && allowed_for_quality;
     let (failure_class, failure_code, retryable) = reliability
         .clone()
         .map(|(class, code, retryable)| (Some(class), Some(code), Some(retryable)))
@@ -4676,6 +4832,54 @@ fn normalized_terminal_outcome(eval: &EvalReport, metadata: &EvidenceMetadata) -
     } else {
         "fail"
     };
+    let status = reliability
+        .as_ref()
+        .map(|(class, code, retryable)| {
+            if crucible_core::harbor_reliability_is_runtime(class, code, *retryable) {
+                "failed"
+            } else {
+                "invalid"
+            }
+        })
+        .unwrap_or("completed");
+    TerminalOutcome {
+        status: status.to_string(),
+        outcome: outcome.to_string(),
+        quality_eligible,
+        failure_class,
+        failure_code,
+        retryable,
+        observed_model_provider,
+        observed_model_name,
+        observed_reasoning_effort,
+        observed_harness_name,
+        observed_harness_version,
+        observed_composition,
+        judge_calibration_status,
+        score: if has_reliability || !has_score {
+            ScoreFields::default()
+        } else {
+            ScoreFields {
+                metric: Some(eval.score.metric.to_string()),
+                successes: Some(eval.score.successes),
+                sample_size: Some(eval.score.n),
+                point: eval.score.point,
+                lower: Some(eval.score.lower),
+                upper: Some(eval.score.upper),
+                confidence: Some(eval.score.confidence),
+                interval_method: Some(eval.score.method.to_string()),
+            }
+        },
+        usage,
+        decision,
+        ..TerminalOutcome::default()
+    }
+}
+
+/// Normalize an explicit legacy report import into the same typed classifier
+/// ordinary execution uses directly.
+fn normalized_terminal_outcome(eval: &EvalReport, metadata: &EvidenceMetadata) -> TerminalOutcome {
+    let reliability = normalized_reliability_failure(metadata);
     let observed_model_name = match metadata.runner_kind.as_deref() {
         Some("prompt_benchmark") | Some("agentic_judge") => provenance_model_version(metadata),
         _ => metadata.model.clone(),
@@ -4698,33 +4902,12 @@ fn normalized_terminal_outcome(eval: &EvalReport, metadata: &EvidenceMetadata) -
                 .and_then(Value::as_str)
                 .map(str::to_string)
         });
-    let input_units = sum_optional_u64(metadata.prompt_tasks.iter().map(|task| task.input_units));
-    let output_units = sum_optional_u64(metadata.prompt_tasks.iter().map(|task| task.output_units));
-    let cost_usd = sum_optional_f64(metadata.prompt_tasks.iter().map(|task| task.cost_usd));
-    let latency_ms = sum_optional_u64(
-        metadata
-            .prompt_tasks
-            .iter()
-            .map(|task| task.latency_ms)
-            .chain(metadata.harbor_tasks.iter().map(|task| task.latency_ms)),
-    );
-    let status = reliability
-        .as_ref()
-        .map(|(class, code, retryable)| {
-            if crucible_core::harbor_reliability_is_runtime(class, code, *retryable) {
-                "failed"
-            } else {
-                "invalid"
-            }
-        })
-        .unwrap_or("completed");
-    TerminalOutcome {
-        status: status.to_string(),
-        outcome: outcome.to_string(),
-        quality_eligible,
-        failure_class,
-        failure_code,
-        retryable,
+    let input_total = sum_optional_u64(metadata.prompt_tasks.iter().map(|task| task.input_units));
+    let output_total = sum_optional_u64(metadata.prompt_tasks.iter().map(|task| task.output_units));
+    ordinary_terminal_outcome(OrdinaryTerminalInput {
+        eval,
+        reliability,
+        allowed_for_quality: metadata.trusted,
         observed_model_provider: metadata.provider.clone(),
         observed_model_name,
         observed_reasoning_effort: metadata.harbor_reasoning_effort.clone(),
@@ -4732,30 +4915,21 @@ fn normalized_terminal_outcome(eval: &EvalReport, metadata: &EvidenceMetadata) -
         observed_harness_version: metadata.harbor_version.clone(),
         observed_composition: metadata.harbor_composition.clone(),
         judge_calibration_status,
-        score: if has_reliability || !has_score {
-            ScoreFields::default()
-        } else {
-            ScoreFields {
-                metric: Some(eval.score.metric.to_string()),
-                successes: Some(eval.score.successes),
-                sample_size: Some(eval.score.n),
-                point: eval.score.point,
-                lower: Some(eval.score.lower),
-                upper: Some(eval.score.upper),
-                confidence: Some(eval.score.confidence),
-                interval_method: Some(eval.score.method.to_string()),
-            }
-        },
         usage: UsageFields {
-            input_tokens: input_units,
-            output_tokens: output_units,
-            cost_usd,
-            latency_ms,
+            input_tokens: input_total,
+            output_tokens: output_total,
+            cost_usd: sum_optional_f64(metadata.prompt_tasks.iter().map(|task| task.cost_usd)),
+            latency_ms: sum_optional_u64(
+                metadata
+                    .prompt_tasks
+                    .iter()
+                    .map(|task| task.latency_ms)
+                    .chain(metadata.harbor_tasks.iter().map(|task| task.latency_ms)),
+            ),
             ..UsageFields::default()
         },
         decision,
-        ..TerminalOutcome::default()
-    }
+    })
 }
 
 fn extract_metadata(eval: &EvalReport) -> Result<EvidenceMetadata> {
@@ -8801,15 +8975,19 @@ mod tests {
             crate::spec_run::register_ordinary_attempt(&db, &spec, &spec_path, &options)
                 .expect("register ordinary attempt")
                 .expect("prompt registration");
-        let first = persist_report_with_registration(&db, &report, &registration)
-            .expect("persist report using registration");
-        let second = persist_report_with_registration(&db, &report, &registration)
-            .expect("replay registered report");
+        let terminal_outcome = typed_completed_outcome(&report.evals[0], true);
+        let first =
+            persist_report_with_registration(&db, &report, &registration, &terminal_outcome)
+                .expect("persist report using registration");
+        let second =
+            persist_report_with_registration(&db, &report, &registration, &terminal_outcome)
+                .expect("replay registered report");
         assert_eq!(first.invocation_id, second.invocation_id);
         let mut multi_eval = report.clone();
         multi_eval.evals.push(report.evals[0].clone());
-        let error = persist_report_with_registration(&db, &multi_eval, &registration)
-            .expect_err("registered reports must be singleton");
+        let error =
+            persist_report_with_registration(&db, &multi_eval, &registration, &terminal_outcome)
+                .expect_err("registered reports must be singleton");
         assert!(error.to_string().contains("exactly one eval"));
         let attempts = ledger::list_attempts(&db, &ledger::AttemptListFilter::default())
             .expect("list normalized attempts");
@@ -8819,6 +8997,124 @@ mod tests {
             registration.identity.attempt_id
         );
         assert_eq!(attempts.attempts[0].status, "completed");
+    }
+
+    #[test]
+    fn registered_terminal_truth_ignores_changed_optional_report_metadata() {
+        let baseline_root = temp_dir("typed-terminal-baseline");
+        let changed_root = temp_dir("typed-terminal-changed");
+        let db = baseline_root.join("runs.sqlite");
+        let baseline = agentic_judge_report_with_calibration(
+            &baseline_root,
+            "test/judge-model",
+            "typed-terminal-licence",
+            true,
+        );
+        let changed = agentic_judge_report_with_calibration(
+            &changed_root,
+            "test/judge-model",
+            "typed-terminal-licence",
+            true,
+        );
+        let changed_evidence_path = Path::new(&changed.evals[0].artifacts[1]);
+        let mut changed_evidence: Value = serde_json::from_str(
+            &std::fs::read_to_string(changed_evidence_path).expect("read changed judge evidence"),
+        )
+        .expect("parse changed judge evidence");
+        changed_evidence["calibration"]["unlocked"] = Value::Bool(false);
+        changed_evidence["calibration"]["agreement"] = serde_json::json!(0.0);
+        std::fs::write(
+            changed_evidence_path,
+            serde_json::to_string_pretty(&changed_evidence).expect("serialize changed evidence"),
+        )
+        .expect("change optional calibration metadata after execution");
+
+        let registration = |attempt_id: &str| AttemptRegistration {
+            identity: AttemptIdentity {
+                attempt_id: attempt_id.to_string(),
+                idempotency_key: attempt_id.to_string(),
+                source: "crucible.spec_run".to_string(),
+                benchmark_id: "agentic-judge-smoke".to_string(),
+                task_id: None,
+            },
+            definition: NormalizedDefinition {
+                eval_id: "agentic-judge-smoke".to_string(),
+                schema_version: Some("crucible.eval_spec.v1".to_string()),
+                definition: serde_json::json!({"task": "agentic-judge-smoke"}),
+                source_repo: None,
+                source_revision: None,
+            },
+            treatment: RequestedTreatment {
+                model_provider: Some("open_router".to_string()),
+                model_name: Some("test/judge-model".to_string()),
+                reasoning_effort: None,
+                harness_name: None,
+                harness_version: None,
+                composition: None,
+                requested: serde_json::json!({
+                    "runner_kind": "agentic_judge",
+                    "model_name": "test/judge-model",
+                }),
+            },
+            request_envelope: None,
+        };
+        let baseline_registration = registration("typed-terminal-baseline");
+        let changed_registration = registration("typed-terminal-changed");
+        ledger::register_attempt(&db, &baseline_registration).expect("register baseline attempt");
+        ledger::register_attempt(&db, &changed_registration).expect("register changed attempt");
+
+        let mut terminal_outcome = typed_completed_outcome(&baseline.evals[0], true);
+        terminal_outcome.judge_calibration_status = Some("unlocked".to_string());
+        persist_report_with_registration(&db, &baseline, &baseline_registration, &terminal_outcome)
+            .expect("persist baseline typed outcome");
+        persist_report_with_registration(&db, &changed, &changed_registration, &terminal_outcome)
+            .expect("persist changed report with the same typed outcome");
+
+        let baseline_detail = ledger::show_attempt(&db, &baseline_registration.identity.attempt_id)
+            .expect("show baseline attempt");
+        let changed_detail = ledger::show_attempt(&db, &changed_registration.identity.attempt_id)
+            .expect("show changed attempt");
+        assert_eq!(
+            baseline_detail.attempt.status,
+            changed_detail.attempt.status
+        );
+        assert_eq!(
+            baseline_detail.attempt.outcome,
+            changed_detail.attempt.outcome
+        );
+        assert_eq!(
+            baseline_detail.attempt.quality_eligible,
+            changed_detail.attempt.quality_eligible
+        );
+        assert_eq!(
+            baseline_detail.attempt.failure_class,
+            changed_detail.attempt.failure_class
+        );
+        assert_eq!(
+            baseline_detail.attempt.failure_code,
+            changed_detail.attempt.failure_code
+        );
+        assert_eq!(
+            baseline_detail.attempt.retryable,
+            changed_detail.attempt.retryable
+        );
+        assert_eq!(
+            baseline_detail.attempt.treatment_digest,
+            changed_detail.attempt.treatment_digest
+        );
+        assert_eq!(
+            baseline_detail.requested_treatment,
+            changed_detail.requested_treatment
+        );
+        assert_eq!(
+            changed_detail.attempt.judge_calibration_status.as_deref(),
+            Some("unlocked")
+        );
+        assert_eq!(changed_detail.attempt.status, "completed");
+        assert_eq!(changed_detail.attempt.outcome, "pass");
+        assert!(changed_detail.attempt.quality_eligible);
+        assert_eq!(changed_detail.attempt.failure_class, None);
+        assert_eq!(changed_detail.attempt.failure_code, None);
     }
 
     #[test]
@@ -10542,6 +10838,41 @@ mod tests {
         }
     }
 
+    fn typed_completed_outcome(eval: &EvalReport, allowed_for_quality: bool) -> TerminalOutcome {
+        ordinary_terminal_outcome(OrdinaryTerminalInput {
+            eval,
+            reliability: None,
+            allowed_for_quality,
+            observed_model_provider: None,
+            observed_model_name: None,
+            observed_reasoning_effort: None,
+            observed_harness_name: None,
+            observed_harness_version: None,
+            observed_composition: None,
+            judge_calibration_status: None,
+            usage: UsageFields::default(),
+            decision: None,
+        })
+    }
+
+    fn typed_reliability_outcome(class: &str, code: &str) -> TerminalOutcome {
+        let eval = scored_eval_report();
+        ordinary_terminal_outcome(OrdinaryTerminalInput {
+            eval: &eval,
+            reliability: Some((class.to_string(), code.to_string(), false)),
+            allowed_for_quality: true,
+            observed_model_provider: None,
+            observed_model_name: None,
+            observed_reasoning_effort: None,
+            observed_harness_name: None,
+            observed_harness_version: None,
+            observed_composition: None,
+            judge_calibration_status: None,
+            usage: UsageFields::default(),
+            decision: None,
+        })
+    }
+
     #[test]
     fn merge_spec_metadata_preserves_daedalus_failure_detail() {
         let mut metadata = EvidenceMetadata::default();
@@ -10573,22 +10904,8 @@ mod tests {
     }
 
     #[test]
-    fn normalized_terminal_outcome_classifies_daedalus_execution_failure() {
-        let metadata = EvidenceMetadata {
-            runner_kind: Some("key_recall".to_string()),
-            reliability_failure: Some(ReliabilityFailure {
-                task_id: "task".to_string(),
-                run_id: "run".to_string(),
-                trial: Some(0),
-                class: "execution".to_string(),
-                stage: "run".to_string(),
-                code: "daedalus_execution_failed".to_string(),
-                retryable: false,
-                detail: "runner failed".to_string(),
-            }),
-            ..EvidenceMetadata::default()
-        };
-        let outcome = normalized_terminal_outcome(&scored_eval_report(), &metadata);
+    fn typed_terminal_transition_classifies_daedalus_execution_failure() {
+        let outcome = typed_reliability_outcome("execution", "daedalus_execution_failed");
         assert_eq!(outcome.status, "failed");
         assert_eq!(outcome.outcome, "unknown");
         assert!(!outcome.quality_eligible);
@@ -10603,22 +10920,8 @@ mod tests {
     }
 
     #[test]
-    fn normalized_terminal_outcome_classifies_daedalus_scorer_failure_as_invalid() {
-        let metadata = EvidenceMetadata {
-            runner_kind: Some("key_recall".to_string()),
-            reliability_failure: Some(ReliabilityFailure {
-                task_id: "task".to_string(),
-                run_id: "run".to_string(),
-                trial: Some(0),
-                class: "input".to_string(),
-                stage: "score".to_string(),
-                code: "daedalus_scorer_failed".to_string(),
-                retryable: false,
-                detail: "key failed".to_string(),
-            }),
-            ..EvidenceMetadata::default()
-        };
-        let outcome = normalized_terminal_outcome(&scored_eval_report(), &metadata);
+    fn typed_terminal_transition_classifies_daedalus_input_failure() {
+        let outcome = typed_reliability_outcome("input", "daedalus_scorer_failed");
         assert_eq!(outcome.status, "invalid");
         assert_eq!(outcome.outcome, "unknown");
         assert!(!outcome.quality_eligible);

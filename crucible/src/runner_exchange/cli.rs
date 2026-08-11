@@ -3,27 +3,26 @@ use crate::run_store::ledger::is_terminal_status;
 use std::sync::atomic::{AtomicU64, Ordering};
 static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Execute one stdin request with durable registration and execution claim before provider work.
-///
-/// `begin` commits the normalized registration, claims provider execution, or returns the exact
-/// stored result for a terminal retry. `finish` commits every result after execution.
-pub fn execute_stdio_with<B, F>(
+/// Execute one stdin request with one durable Runner Exchange lifecycle.
+pub fn execute_stdio(
     root: &Path,
     executable_override: Option<&Path>,
-    mut begin: B,
-    mut finish: F,
-) -> Result<()>
-where
-    B: FnMut(
-        &RunnerExchangeRequest,
-    ) -> Result<(
-        crate::run_store::ledger::RegisteredAttempt,
-        Option<RunnerExchangeResult>,
-    )>,
-    F: FnMut(&RunnerExchangeRequest, &RunnerExchangeResult) -> Result<()>,
-{
-    let request_wire = match read_stdin_bounded(MAX_REQUEST_BYTES) {
-        Ok(bytes) => bytes,
+    db_path: &Path,
+) -> Result<()> {
+    let (request, prepared_result) = match read_stdin_bounded(MAX_REQUEST_BYTES) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(request) => (request, None),
+            Err(error) => {
+                let request = fallback_request(Some(&bytes));
+                let result = fallback_failure(
+                    &request,
+                    "malformed_request",
+                    "stdin is not a runner exchange request JSON object".to_string(),
+                    json!({"parse_error": error.to_string()}),
+                );
+                (request, Some(result))
+            }
+        },
         Err(error) => {
             let request = fallback_request(None);
             let result = fallback_failure(
@@ -32,81 +31,10 @@ where
                 format!("reading request from stdin failed: {error}"),
                 json!({}),
             );
-            let (registered, stored_result) = begin(&request)?;
-            return emit_after_registration(
-                &request,
-                registered,
-                stored_result,
-                result,
-                &mut finish,
-            );
+            (request, Some(result))
         }
     };
-    let request: RunnerExchangeRequest = match serde_json::from_slice(&request_wire) {
-        Ok(request) => request,
-        Err(error) => {
-            let request = fallback_request(Some(&request_wire));
-            let result = fallback_failure(
-                &request,
-                "malformed_request",
-                "stdin is not a runner exchange request JSON object".to_string(),
-                json!({"parse_error": error.to_string()}),
-            );
-            let (registered, stored_result) = begin(&request)?;
-            return emit_after_registration(
-                &request,
-                registered,
-                stored_result,
-                result,
-                &mut finish,
-            );
-        }
-    };
-    let (registered, stored_result) = begin(&request)?;
-    if is_terminal_status(&registered.status) {
-        return emit_result(
-            stored_result.context("terminal Runner Exchange retry has no stored result")?,
-        );
-    }
-    if !registered.execution_claimed {
-        let result = refusal_result(
-            &request,
-            "already_executing",
-            "runner exchange attempt is already executing".to_string(),
-            json!({"status": registered.status}),
-            None,
-        );
-        return emit_result(result);
-    }
-
-    let result = match request.validate() {
-        Ok(()) => match execute_request(root, executable_override, &request) {
-            Ok(result) => result,
-            Err(error) => {
-                refusal_result(&request, "driver_error", error.to_string(), json!({}), None)
-            }
-        },
-        Err(errors) => refusal_result(
-            &request,
-            "invalid_request",
-            "request does not conform to the exchange contract",
-            json!({"validation": errors}),
-            None,
-        ),
-    };
-    finish_and_emit(&request, result, &mut finish)
-}
-
-fn emit_after_registration<F>(
-    request: &RunnerExchangeRequest,
-    registered: crate::run_store::ledger::RegisteredAttempt,
-    stored_result: Option<RunnerExchangeResult>,
-    result: RunnerExchangeResult,
-    finish: &mut F,
-) -> Result<()>
-where
-    F: FnMut(&RunnerExchangeRequest, &RunnerExchangeResult) -> Result<()>,
-{
+    let (registered, stored_result) = crate::run_store::begin_runner_exchange(db_path, &request)?;
     if is_terminal_status(&registered.status) {
         return emit_result(
             stored_result.context("terminal Runner Exchange retry has no stored result")?,
@@ -114,26 +42,44 @@ where
     }
     if !registered.execution_claimed {
         return emit_result(refusal_result(
-            request,
+            &request,
             "already_executing",
             "runner exchange attempt is already executing".to_string(),
             json!({"status": registered.status}),
             None,
         ));
     }
-    finish_and_emit(request, result, finish)
+    let result = match prepared_result {
+        Some(result) => result,
+        None => match request.validate() {
+            Ok(()) => match execute_request(root, executable_override, &request) {
+                Ok(result) => result,
+                Err(error) => {
+                    refusal_result(&request, "driver_error", error.to_string(), json!({}), None)
+                }
+            },
+            Err(errors) => refusal_result(
+                &request,
+                "invalid_request",
+                "request does not conform to the exchange contract",
+                json!({"validation": errors}),
+                None,
+            ),
+        },
+    };
+    finish_and_emit(&request, result, db_path, root)
 }
 
-fn finish_and_emit<F>(
+fn finish_and_emit(
     request: &RunnerExchangeRequest,
     result: RunnerExchangeResult,
-    finish: &mut F,
-) -> Result<()>
-where
-    F: FnMut(&RunnerExchangeRequest, &RunnerExchangeResult) -> Result<()>,
-{
+    db_path: &Path,
+    root: &Path,
+) -> Result<()> {
     let mut stdout = std::io::stdout();
-    finish_and_emit_to(&mut stdout, request, result, finish)
+    finish_and_emit_to(&mut stdout, request, result, &mut |request, result| {
+        finalize_and_project(db_path, root, request, result)
+    })
 }
 
 pub(super) fn finish_and_emit_to<W, F>(
@@ -200,6 +146,11 @@ pub(crate) fn ledger_registration(
     } else {
         request.task_id.clone()
     };
+    let request_envelope = crate::run_store::ledger::canonical_json(
+        &serde_json::to_value(request).context("serializing Runner Exchange request")?,
+        "Runner Exchange request envelope",
+    )?
+    .0;
     Ok(AttemptRegistration {
         identity: AttemptIdentity {
             attempt_id: format!("runner_exchange:{identity_hex}"),
@@ -245,6 +196,7 @@ pub(crate) fn ledger_registration(
             composition,
             requested,
         },
+        request_envelope: Some(request_envelope),
     })
 }
 
@@ -294,6 +246,11 @@ pub(crate) fn ledger_outcome(
         .or_else(|| result.extra.get("composition_resolved"))
         .and_then(Value::as_str)
         .map(str::to_string);
+    let result_envelope = crate::run_store::ledger::canonical_json(
+        &serde_json::to_value(result).context("serializing Runner Exchange result")?,
+        "Runner Exchange result envelope",
+    )?
+    .0;
     Ok(TerminalOutcome {
         status: status.to_string(),
         outcome: outcome.to_string(),
@@ -331,6 +288,7 @@ pub(crate) fn ledger_outcome(
         decision: None,
         started_at: Some(result.provenance.started_at.clone()),
         finished_at: Some(result.provenance.finished_at.clone()),
+        result_envelope: Some(result_envelope),
         artifacts: result
             .evidence
             .iter()
@@ -345,7 +303,7 @@ pub(crate) fn ledger_outcome(
         missing_artifacts: Vec::new(),
     })
 }
-/// Finalize the normalized attempt and compatibility envelope atomically.
+/// Finalize canonical request/result data and project compatibility atomically.
 pub(crate) fn finalize_and_project(
     db_path: &Path,
     root: &Path,
@@ -360,12 +318,7 @@ pub(crate) fn finalize_and_project(
         &outcome,
         root,
         |tx| {
-            crate::run_store::persist_runner_exchange_projection_tx(
-                tx,
-                &registration,
-                request,
-                result,
-            )?;
+            crate::run_store::persist_runner_exchange_projection_tx(tx, &registration)?;
             Ok(())
         },
     )?;

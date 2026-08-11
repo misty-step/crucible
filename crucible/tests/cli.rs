@@ -3530,19 +3530,43 @@ fn spawn_exchange_cli(root: &Path, db: &Path) -> Child {
         .expect("spawn runner exchange CLI")
 }
 
+fn run_exchange_cli_output(
+    root: &Path,
+    db: &Path,
+    request: &serde_json::Value,
+) -> std::process::Output {
+    let mut child = spawn_exchange_cli(root, db);
+    let mut stdin = child.stdin.take().expect("runner exchange stdin");
+    writeln!(stdin, "{request}").expect("write runner exchange request");
+    drop(stdin);
+    child.wait_with_output().expect("wait runner exchange CLI")
+}
+
 fn run_exchange_cli(
     root: &Path,
     db: &Path,
     request: &serde_json::Value,
 ) -> (std::process::Output, serde_json::Value) {
-    let mut child = spawn_exchange_cli(root, db);
-    let mut stdin = child.stdin.take().expect("runner exchange stdin");
-    writeln!(stdin, "{request}").expect("write runner exchange request");
-    drop(stdin);
-    let output = child.wait_with_output().expect("wait runner exchange CLI");
-    let result =
-        serde_json::from_slice(&output.stdout).expect("runner exchange emits one JSON result");
+    let output = run_exchange_cli_output(root, db, request);
+    let result = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "runner exchange emits one JSON result: {error}; stdout={}; stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
     (output, result)
+}
+
+fn remove_canonical_exchange_attempt(db: &Path) {
+    Connection::open(db)
+        .expect("open upgraded Runner Exchange ledger")
+        .execute_batch(
+            "DELETE FROM eval_attempt_events;
+             DELETE FROM eval_attempt_artifacts;
+             DELETE FROM eval_attempts;",
+        )
+        .expect("remove post-upgrade canonical attempt");
 }
 
 fn runner_exchange_success_fixture(tag: &str) -> (PathBuf, PathBuf, serde_json::Value) {
@@ -3712,7 +3736,7 @@ fn runner_exchange_cli_smokes_success_refusal_and_malformed_authority() {
 }
 
 #[test]
-fn runner_exchange_cli_transport_loss_retry_replays_stored_success_without_provider_work() {
+fn runner_exchange_cli_replays_canonical_success_without_compatibility_or_provider_work() {
     let (root, db, request) =
         runner_exchange_success_fixture("runner-exchange-transport-loss-replay");
     let workspace = root.join("workspace");
@@ -3739,8 +3763,8 @@ fn runner_exchange_cli_transport_loss_retry_replays_stored_success_without_provi
         "the first execution reaches provider work once"
     );
 
-    let stored_json: String = Connection::open(&db)
-        .expect("open runner exchange ledger")
+    let conn = Connection::open(&db).expect("open runner exchange ledger");
+    let stored_json: String = conn
         .query_row(
             "SELECT result_json FROM runner_exchange_records
              WHERE invocation_id = ?1 AND exchange_id = ?2",
@@ -3754,6 +3778,15 @@ fn runner_exchange_cli_transport_loss_retry_replays_stored_success_without_provi
     let stored: serde_json::Value =
         serde_json::from_str(&stored_json).expect("parse committed runner exchange result");
     assert_eq!(stored["status"], "success");
+    conn.execute(
+        "DELETE FROM runner_exchange_records
+         WHERE invocation_id = ?1 AND exchange_id = ?2",
+        [
+            request["provenance"]["invocation_id"].as_str().unwrap(),
+            request["exchange_id"].as_str().unwrap(),
+        ],
+    )
+    .expect("delete only the compatibility projection");
 
     let (retry_output, retry) = run_exchange_cli(&root, &db, &request);
     assert!(
@@ -3767,6 +3800,123 @@ fn runner_exchange_cli_transport_loss_retry_replays_stored_success_without_provi
         "x",
         "terminal retry performs zero provider calls"
     );
+    let compatibility_rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM runner_exchange_records", [], |row| {
+            row.get(0)
+        })
+        .expect("count compatibility projections after canonical replay");
+    assert_eq!(
+        compatibility_rows, 0,
+        "canonical replay neither reads nor recreates the compatibility row"
+    );
+}
+
+#[test]
+fn runner_exchange_cli_upgraded_legacy_terminal_replays_before_provider_work() {
+    let (root, db, request) =
+        runner_exchange_success_fixture("runner-exchange-upgraded-legacy-replay");
+    let workspace = root.join("workspace");
+    let (first_output, _) = run_exchange_cli(&root, &db, &request);
+    assert!(first_output.status.success());
+    let stored_json: String = Connection::open(&db)
+        .expect("open pre-upgrade Runner Exchange ledger")
+        .query_row(
+            "SELECT result_json FROM runner_exchange_records",
+            [],
+            |row| row.get(0),
+        )
+        .expect("load legacy terminal result");
+    let stored: serde_json::Value =
+        serde_json::from_str(&stored_json).expect("parse legacy terminal result");
+    remove_canonical_exchange_attempt(&db);
+
+    let (replay_output, replay) = run_exchange_cli(&root, &db, &request);
+    assert!(
+        replay_output.status.success(),
+        "upgraded replay succeeds: {}",
+        String::from_utf8_lossy(&replay_output.stderr)
+    );
+    assert_eq!(replay, stored, "upgrade returns the exact legacy result");
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("provider-count.txt")).unwrap(),
+        "x",
+        "legacy replay performs no provider work"
+    );
+    let conn = Connection::open(&db).expect("open upgraded Runner Exchange ledger");
+    let canonical: (String, String, i64, String) = conn
+        .query_row(
+            "SELECT status, outcome, quality_eligible,
+                    (SELECT group_concat(status, ',') FROM (
+                         SELECT status FROM eval_attempt_events ORDER BY sequence
+                    ))
+             FROM eval_attempts",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .expect("load imported canonical attempt");
+    assert_eq!(
+        canonical,
+        (
+            "completed".into(),
+            "unknown".into(),
+            0,
+            "registered,completed".into()
+        ),
+        "legacy replay imports one terminal canonical lifecycle without an execution claim"
+    );
+}
+
+#[test]
+fn runner_exchange_cli_legacy_conflicts_and_malformed_rows_fail_closed() {
+    let (conflict_root, conflict_db, request) =
+        runner_exchange_success_fixture("runner-exchange-legacy-conflict");
+    let (first_output, _) = run_exchange_cli(&conflict_root, &conflict_db, &request);
+    assert!(first_output.status.success());
+    remove_canonical_exchange_attempt(&conflict_db);
+    let mut conflicting_request = request.clone();
+    conflicting_request["task_id"] = json!("conflicting-task");
+    let conflict_output =
+        run_exchange_cli_output(&conflict_root, &conflict_db, &conflicting_request);
+    assert!(!conflict_output.status.success());
+    assert!(conflict_output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&conflict_output.stderr)
+        .contains("conflicts with legacy stored request"));
+    assert_eq!(
+        std::fs::read_to_string(conflict_root.join("workspace/provider-count.txt")).unwrap(),
+        "x",
+        "a legacy request conflict performs no provider work"
+    );
+
+    let (malformed_root, malformed_db, malformed_request) =
+        runner_exchange_success_fixture("runner-exchange-malformed-legacy-result");
+    let (first_output, _) = run_exchange_cli(&malformed_root, &malformed_db, &malformed_request);
+    assert!(first_output.status.success());
+    remove_canonical_exchange_attempt(&malformed_db);
+    Connection::open(&malformed_db)
+        .expect("open malformed legacy ledger")
+        .execute(
+            "UPDATE runner_exchange_records SET result_json = 'not-json'",
+            [],
+        )
+        .expect("corrupt legacy result fixture");
+    let malformed_output =
+        run_exchange_cli_output(&malformed_root, &malformed_db, &malformed_request);
+    assert!(!malformed_output.status.success());
+    assert!(malformed_output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&malformed_output.stderr)
+        .contains("deserializing legacy stored Runner Exchange result"));
+    assert_eq!(
+        std::fs::read_to_string(malformed_root.join("workspace/provider-count.txt")).unwrap(),
+        "x",
+        "a malformed legacy result performs no provider work"
+    );
+    for db in [&conflict_db, &malformed_db] {
+        let canonical_count: i64 = Connection::open(db)
+            .expect("open rejected legacy ledger")
+            .query_row("SELECT COUNT(*) FROM eval_attempts", [], |row| row.get(0))
+            .expect("count rejected canonical attempts");
+        assert_eq!(canonical_count, 0, "rejected legacy rows remain unimported");
+    }
 }
 
 #[test]

@@ -280,6 +280,31 @@ fn anonymous_network_authority_cannot_carry_hosts_or_credentials() {
 }
 
 #[test]
+fn invalid_request_refusal_validates_only_for_a_malformed_request() {
+    let mut invalid_request = harbor_request();
+    invalid_request.authority.allowed_hosts = vec!["not-allowed-under-deny".into()];
+    let mut refusal = harbor_result();
+    refusal.status = ExchangeStatus::Refused;
+    refusal.output = None;
+    refusal.error = Some(ExchangeError {
+        code: "invalid_request".into(),
+        message: "request does not conform to the exchange contract".into(),
+        retryable: false,
+        detail: serde_json::json!({}),
+    });
+
+    refusal
+        .validate_against(&invalid_request)
+        .expect("a malformed request can carry its refusal receipt");
+    let errors = refusal
+        .validate_against(&harbor_request())
+        .expect_err("a valid request cannot claim invalid_request");
+    assert!(errors
+        .iter()
+        .any(|error| error.code == "spurious_invalid_request"));
+}
+
+#[test]
 fn success_honors_cost_and_response_model_trust_requirements() {
     let request = harbor_request();
     let mut result = harbor_result();

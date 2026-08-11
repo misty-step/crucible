@@ -7,13 +7,14 @@ use super::super::attempts::terminal_update_tx;
 use super::super::model::{AttemptRegistration, TerminalOutcome};
 use crate::run_store::{now_unix_ms, open_initialized, validate_db_write_path};
 
-/// Mark stale, unclaimed registrations as lost without deleting evidence.
+/// Mark stale registrations and expired execution leases as lost.
 pub(crate) fn reconcile_stale_attempts(db_path: &Path, cutoff_unix_ms: i64) -> Result<usize> {
     validate_db_write_path(db_path)?;
     let mut conn = open_initialized(db_path)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .context("begin stale-attempt reconciliation")?;
+    let now = now_unix_ms()?;
     let mut statement = tx.prepare(
         "SELECT json_object(
              'identity', json_object(
@@ -36,14 +37,27 @@ pub(crate) fn reconcile_stale_attempts(db_path: &Path, cutoff_unix_ms: i64) -> R
          JOIN eval_definitions AS d ON d.definition_digest = a.definition_digest
          JOIN eval_treatments AS t ON t.treatment_digest = a.treatment_digest
          WHERE a.status = 'registered' AND a.updated_at_unix_ms <= ?1
-           AND NOT EXISTS (
-               SELECT 1 FROM eval_attempt_events AS e
-               WHERE e.attempt_id = a.attempt_id AND e.status = 'executing'
+           AND (
+               NOT EXISTS (
+                   SELECT 1 FROM eval_attempt_events AS e
+                   WHERE e.attempt_id = a.attempt_id AND e.status = 'executing'
+               )
+               OR EXISTS (
+                   SELECT 1 FROM eval_attempt_events AS e
+                   WHERE e.attempt_id = a.attempt_id AND e.status = 'executing'
+                     AND COALESCE(
+                         CAST(json_extract(
+                             e.detail_json,
+                             '$.lease_expires_at_unix_ms'
+                         ) AS INTEGER),
+                         e.created_at_unix_ms
+                     ) <= ?2
+               )
            )
          ORDER BY a.attempt_id",
     )?;
     let registrations = statement
-        .query_map(params![cutoff_unix_ms], |row| row.get::<_, String>(0))?
+        .query_map(params![cutoff_unix_ms, now], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(statement);
     let changed_rows = registrations.len();
@@ -56,7 +70,6 @@ pub(crate) fn reconcile_stale_attempts(db_path: &Path, cutoff_unix_ms: i64) -> R
         retryable: Some(true),
         ..TerminalOutcome::default()
     };
-    let now = now_unix_ms()?;
     for raw in registrations {
         let registration: AttemptRegistration =
             serde_json::from_str(&raw).context("parsing stale attempt registration")?;

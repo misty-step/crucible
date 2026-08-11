@@ -56,6 +56,8 @@ pub struct AttemptRegistration {
     pub identity: AttemptIdentity,
     pub definition: NormalizedDefinition,
     pub treatment: RequestedTreatment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_envelope: Option<Value>,
 }
 
 /// Normalized score fields stored on a terminal attempt.
@@ -147,6 +149,8 @@ pub struct TerminalOutcome {
     pub started_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_envelope: Option<Value>,
     #[serde(default)]
     pub artifacts: Vec<ArtifactPath>,
     #[serde(default)]
@@ -204,24 +208,11 @@ pub struct ArtifactReference {
 pub struct AttemptImportManifest {
     pub schema_version: String,
     #[serde(default)]
-    pub definitions: Vec<ManifestDefinition>,
+    pub definitions: Vec<NormalizedDefinition>,
     #[serde(default)]
     pub treatments: Vec<ManifestTreatment>,
     #[serde(default)]
     pub attempts: Vec<ManifestAttempt>,
-}
-
-/// Definition entry in the import manifest wire format.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ManifestDefinition {
-    pub eval_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub schema_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_repo: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_revision: Option<String>,
-    pub definition: Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

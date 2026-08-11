@@ -58,6 +58,12 @@ pub(crate) enum ImportDisposition {
     Imported,
     Reused,
 }
+fn insert_envelope(record: &mut Value, name: &str, envelope: &Option<Value>) {
+    if let (Value::Object(fields), Some(envelope)) = (record, envelope) {
+        fields.insert(name.to_string(), envelope.clone());
+    }
+}
+
 fn ensure_definition(
     tx: &Transaction<'_>,
     definition: &NormalizedDefinition,
@@ -183,7 +189,7 @@ fn registration_json(
     definition_digest: &str,
     treatment_digest: &str,
 ) -> Result<(String, String)> {
-    let value = serde_json::json!({
+    let mut value = serde_json::json!({
         "attempt_id": registration.identity.attempt_id,
         "idempotency_key": registration.identity.idempotency_key,
         "source": registration.identity.source,
@@ -195,6 +201,11 @@ fn registration_json(
         "outcome": "unknown",
         "quality_eligible": false,
     });
+    insert_envelope(
+        &mut value,
+        "request_envelope",
+        &registration.request_envelope,
+    );
     let (value, digest) = canonical_json(&value, "registration record")?;
     Ok((serde_json::to_string(&value)?, digest))
 }
@@ -308,17 +319,23 @@ fn insert_registration_tx(
             now
         ],
     )?;
+    let mut event_detail = serde_json::json!({
+        "definition_digest": definition_digest,
+        "treatment_digest": treatment_digest,
+        "idempotency_key": registration.identity.idempotency_key,
+    });
+    insert_envelope(
+        &mut event_detail,
+        "request_envelope",
+        &registration.request_envelope,
+    );
     tx.execute(
         "INSERT INTO eval_attempt_events(
              attempt_id, sequence, status, detail_json, created_at_unix_ms
          ) VALUES (?1,0,'registered',?2,?3)",
         params![
             registration.identity.attempt_id,
-            serde_json::to_string(&serde_json::json!({
-                "definition_digest": definition_digest,
-                "treatment_digest": treatment_digest,
-                "idempotency_key": registration.identity.idempotency_key,
-            }))?,
+            serde_json::to_string(&event_detail)?,
             now
         ],
     )?;
@@ -345,11 +362,26 @@ pub(crate) fn register_attempt(
     Ok(registered)
 }
 
+/// The generic Runner Exchange execution limit is seven days. Its canonical
+/// claim therefore carries an eight-day deadline even when the producer does
+/// not run a heartbeat.
+const DEFAULT_EXECUTION_LEASE_MS: u64 = 8 * 24 * 60 * 60 * 1_000;
+
+fn execution_lease_expiry(now: i64, lease_ms: u64) -> Result<i64> {
+    if lease_ms == 0 {
+        bail!("execution lease must be greater than zero")
+    }
+    let lease_ms = i64::try_from(lease_ms).context("execution lease exceeds i64")?;
+    now.checked_add(lease_ms)
+        .context("execution lease deadline overflow")
+}
+
 fn claim_execution_tx(
     tx: &Transaction<'_>,
     registration: &AttemptRegistration,
     registered: &mut RegisteredAttempt,
     now: i64,
+    lease_ms: u64,
 ) -> Result<()> {
     if registered.status != "registered" {
         return Ok(());
@@ -365,6 +397,7 @@ fn claim_execution_tx(
     if claimed {
         return Ok(());
     }
+    let lease_expires_at_unix_ms = execution_lease_expiry(now, lease_ms)?;
     let sequence = next_event_sequence(tx, &registration.identity.attempt_id)?;
     tx.execute(
         "INSERT INTO eval_attempt_events(
@@ -377,6 +410,7 @@ fn claim_execution_tx(
                 "idempotency_key": registration.identity.idempotency_key,
                 "definition_digest": registered.definition_digest,
                 "treatment_digest": registered.treatment_digest,
+                "lease_expires_at_unix_ms": lease_expires_at_unix_ms,
             }))?,
             now,
         ],
@@ -387,6 +421,84 @@ fn claim_execution_tx(
     )?;
     registered.execution_claimed = true;
     Ok(())
+}
+
+/// Claim a committed registration immediately before its provider work starts.
+pub(crate) fn claim_registered_attempt(
+    db_path: &Path,
+    registration: &AttemptRegistration,
+    lease_ms: u64,
+) -> Result<RegisteredAttempt> {
+    validate_db_write_path(db_path)?;
+    let mut conn = open_initialized(db_path)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .context("begin registered attempt execution claim")?;
+    if existing_attempt(&tx, &registration.identity.attempt_id)?.is_none() {
+        bail!(
+            "attempt {} must be registered before execution is claimed",
+            registration.identity.attempt_id
+        )
+    }
+    let now = now_unix_ms()?;
+    let mut registered = insert_registration_tx(&tx, registration, now)?;
+    claim_execution_tx(&tx, registration, &mut registered, now, lease_ms)?;
+    tx.commit()
+        .context("commit registered attempt execution claim")?;
+    Ok(registered)
+}
+
+/// Extend a live execution claim. An expired claim cannot be revived.
+pub(crate) fn renew_attempt_execution(
+    db_path: &Path,
+    registration: &AttemptRegistration,
+    lease_ms: u64,
+) -> Result<bool> {
+    validate_db_write_path(db_path)?;
+    let mut conn = open_initialized(db_path)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .context("begin attempt execution lease renewal")?;
+    if existing_attempt(&tx, &registration.identity.attempt_id)?.is_none() {
+        bail!(
+            "attempt {} must be registered before its execution lease is renewed",
+            registration.identity.attempt_id
+        )
+    }
+    let now = now_unix_ms()?;
+    let registered = insert_registration_tx(&tx, registration, now)?;
+    if registered.status != "registered" {
+        tx.commit().context("commit terminal attempt lease no-op")?;
+        return Ok(false);
+    }
+    let lease_expires_at_unix_ms = execution_lease_expiry(now, lease_ms)?;
+    let changed = tx.execute(
+        "UPDATE eval_attempt_events
+         SET detail_json = json_set(
+             detail_json,
+             '$.lease_expires_at_unix_ms', ?2,
+             '$.renewed_at_unix_ms', ?3
+         )
+         WHERE attempt_id = ?1 AND status = 'executing'
+           AND COALESCE(
+               CAST(json_extract(detail_json, '$.lease_expires_at_unix_ms') AS INTEGER),
+               created_at_unix_ms
+           ) > ?3",
+        params![
+            registration.identity.attempt_id,
+            lease_expires_at_unix_ms,
+            now
+        ],
+    )?;
+    if changed == 1 {
+        tx.execute(
+            "UPDATE eval_attempts SET updated_at_unix_ms = ?1 WHERE attempt_id = ?2",
+            params![now, registration.identity.attempt_id],
+        )?;
+    }
+    tx.commit()
+        .context("commit attempt execution lease renewal")?;
+    Ok(changed == 1)
 }
 
 /// Register an attempt and atomically claim provider execution for its identity.
@@ -401,7 +513,13 @@ pub(crate) fn register_and_claim_attempt(
         .context("begin attempt registration and execution claim")?;
     let now = now_unix_ms()?;
     let mut registered = insert_registration_tx(&tx, registration, now)?;
-    claim_execution_tx(&tx, registration, &mut registered, now)?;
+    claim_execution_tx(
+        &tx,
+        registration,
+        &mut registered,
+        now,
+        DEFAULT_EXECUTION_LEASE_MS,
+    )?;
     tx.commit()
         .context("commit attempt registration and execution claim")?;
     Ok(registered)
@@ -458,7 +576,7 @@ fn terminal_record_value(
             })
         })
         .collect::<Vec<_>>();
-    let value = serde_json::json!({
+    let mut value = serde_json::json!({
         "attempt_id": registration.identity.attempt_id,
         "idempotency_key": registration.identity.idempotency_key,
         "source": registration.identity.source,
@@ -469,6 +587,11 @@ fn terminal_record_value(
         "terminal": outcome,
         "artifacts": artifacts,
     });
+    insert_envelope(
+        &mut value,
+        "request_envelope",
+        &registration.request_envelope,
+    );
     let (value, digest) = canonical_json(&value, "terminal record")?;
     Ok((value, digest))
 }
@@ -704,6 +827,16 @@ pub(super) fn terminal_update_tx(
             registration.identity.attempt_id
         )
     }
+    let mut event_detail = serde_json::json!({
+        "record_digest": record_digest,
+        "outcome": outcome.outcome,
+        "quality_eligible": outcome.quality_eligible,
+    });
+    insert_envelope(
+        &mut event_detail,
+        "result_envelope",
+        &outcome.result_envelope,
+    );
     let sequence = next_event_sequence(tx, &registration.identity.attempt_id)?;
     tx.execute(
         "INSERT INTO eval_attempt_events(
@@ -713,11 +846,7 @@ pub(super) fn terminal_update_tx(
             registration.identity.attempt_id,
             sequence,
             outcome.status,
-            serde_json::to_string(&serde_json::json!({
-                "record_digest": record_digest,
-                "outcome": outcome.outcome,
-                "quality_eligible": outcome.quality_eligible,
-            }))?,
+            serde_json::to_string(&event_detail)?,
             now
         ],
     )?;

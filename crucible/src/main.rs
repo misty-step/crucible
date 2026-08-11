@@ -138,6 +138,7 @@ mod eval_run;
 mod findings_journal;
 mod harbor_import;
 mod import;
+mod ledger_cli;
 mod mcp;
 mod publish;
 mod run_fanout;
@@ -371,7 +372,7 @@ enum Command {
     /// Manage the durable normalized eval-attempt ledger.
     Ledger {
         #[command(subcommand)]
-        command: Box<LedgerCommand>,
+        command: Box<ledger_cli::LedgerCommand>,
     },
     /// Query Crucible's SQLite run ledger.
     Runs {
@@ -469,140 +470,6 @@ enum Command {
         #[arg(long, value_name = "DIR")]
         out: PathBuf,
     },
-}
-#[derive(Debug, Subcommand)]
-enum LedgerCommand {
-    /// Import a sanitized terminal-attempt manifest.
-    Import {
-        #[arg(long, value_name = "PATH")]
-        manifest: PathBuf,
-        #[arg(long, value_name = "DIR")]
-        root: PathBuf,
-        #[arg(long, value_name = "PATH")]
-        db: PathBuf,
-        #[arg(long)]
-        json: bool,
-    },
-    /// List normalized attempts with stable filters.
-    List(Box<LedgerListArgs>),
-    /// Show one normalized attempt and all linked evidence.
-    Show {
-        #[arg(long, value_name = "PATH")]
-        db: PathBuf,
-        #[arg(value_name = "ATTEMPT_ID")]
-        attempt_id: String,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Verify database integrity and referenced CAS bytes.
-    Verify {
-        #[arg(long, value_name = "PATH")]
-        db: PathBuf,
-        #[arg(long, value_name = "DIR")]
-        artifacts: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Create an immutable online SQLite backup and CAS snapshot.
-    Backup {
-        #[arg(long, value_name = "PATH")]
-        db: PathBuf,
-        #[arg(long, value_name = "DIR")]
-        artifacts: PathBuf,
-        #[arg(long, value_name = "DIR")]
-        out: PathBuf,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Restore a verified backup into absent target paths.
-    Restore {
-        #[arg(long, value_name = "DIR")]
-        backup: PathBuf,
-        #[arg(long, value_name = "PATH")]
-        db: PathBuf,
-        #[arg(long, value_name = "DIR")]
-        artifacts: PathBuf,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Resolve and verify one content-addressed artifact.
-    Artifact {
-        #[arg(long, value_name = "PATH")]
-        db: PathBuf,
-        #[arg(long, value_name = "DIR")]
-        artifacts: Option<PathBuf>,
-        #[arg(value_name = "CAS_URI")]
-        uri: String,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Mark stale non-terminal attempts as lost.
-    Reconcile {
-        #[arg(long, value_name = "PATH")]
-        db: PathBuf,
-        #[arg(long, value_name = "RFC3339")]
-        before: String,
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Debug, clap::Args)]
-struct LedgerListArgs {
-    #[arg(long, value_name = "PATH")]
-    db: PathBuf,
-    #[arg(long, value_name = "ID")]
-    eval: Option<String>,
-    #[arg(long, value_name = "ID")]
-    benchmark: Option<String>,
-    #[arg(long, value_name = "ID")]
-    task: Option<String>,
-    #[arg(long, value_name = "TEXT")]
-    model: Option<String>,
-    #[arg(long, value_name = "TEXT")]
-    observed_model: Option<String>,
-    #[arg(long, value_name = "TEXT")]
-    harness: Option<String>,
-    #[arg(long, value_name = "TEXT")]
-    observed_harness: Option<String>,
-    #[arg(long, value_name = "TEXT")]
-    composition: Option<String>,
-    #[arg(long, value_name = "TEXT")]
-    observed_composition: Option<String>,
-    #[arg(long, value_name = "TEXT")]
-    source: Option<String>,
-    #[arg(long, value_name = "STATUS")]
-    status: Option<String>,
-    #[arg(long, value_name = "OUTCOME")]
-    outcome: Option<String>,
-    #[arg(long, value_name = "CLASS")]
-    failure_class: Option<String>,
-    #[arg(long, value_name = "STATUS")]
-    judge_calibration_status: Option<String>,
-    #[arg(long, value_name = "NUMBER")]
-    min_score: Option<f64>,
-    #[arg(long, value_name = "NUMBER")]
-    max_score: Option<f64>,
-    #[arg(long, value_name = "TEXT")]
-    decision: Option<String>,
-    #[arg(long, value_name = "USD")]
-    min_cost_usd: Option<f64>,
-    #[arg(long, value_name = "USD")]
-    max_cost_usd: Option<f64>,
-    #[arg(long, value_name = "REPOSITORY")]
-    repo: Option<String>,
-    #[arg(long, value_name = "REVISION")]
-    revision: Option<String>,
-    #[arg(long, value_name = "BOOL")]
-    quality_eligible: Option<bool>,
-    #[arg(long = "from", value_name = "RFC3339")]
-    from: Option<String>,
-    #[arg(long, value_name = "RFC3339")]
-    until: Option<String>,
-    #[arg(long, value_name = "N")]
-    limit: Option<i64>,
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -890,16 +757,7 @@ fn main() -> ExitCode {
                 ..
             } => {
                 let db = db.clone().unwrap_or_else(run_store::default_db_path);
-                let begin_db = db.clone();
-                let finish_db = db.clone();
-                runner_exchange::execute_stdio_with(
-                    root,
-                    executable.as_deref(),
-                    move |request| run_store::begin_runner_exchange(&begin_db, request),
-                    move |request, result| {
-                        runner_exchange::finalize_and_project(&finish_db, root, request, result)
-                    },
-                )
+                runner_exchange::execute_stdio(root, executable.as_deref(), &db)
             }
             RunnerExchangeCommand::IngestHarbor(args) => {
                 let db = args.db.clone().unwrap_or_else(run_store::default_db_path);
@@ -1045,7 +903,7 @@ fn main() -> ExitCode {
             &db.unwrap_or_else(run_store::default_db_path),
         ),
         Command::RunnerExchange { .. } => unreachable!("runner-exchange dispatched before Canary"),
-        Command::Ledger { command } => run_ledger(*command),
+        Command::Ledger { command } => ledger_cli::run(*command),
         Command::Runs { command } => run_runs(*command),
         Command::Validate { spec, json } => run_validate(&spec, json),
         Command::Serve { db, specs, port } => serve::serve(serve::ServeOptions {
@@ -1298,233 +1156,6 @@ fn print_doctor_report(report: &doctor::DoctorReport) {
             doctor::CheckStatus::Fail => "FAIL",
         };
         println!("  {:<9} {:<18} {}", status, check.id, check.message);
-    }
-}
-
-fn run_ledger(command: LedgerCommand) -> anyhow::Result<()> {
-    match command {
-        LedgerCommand::Import {
-            manifest,
-            root,
-            db,
-            json,
-        } => {
-            let report = run_store::ledger::import_manifest(&db, &manifest, &root)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                println!(
-                    "imported {} attempt(s), reused {}",
-                    report.imported, report.reused
-                );
-                println!("database {}", report.db);
-                if !report.missing_artifacts.is_empty() {
-                    println!(
-                        "missing optional artifacts {}",
-                        report.missing_artifacts.len()
-                    );
-                }
-            }
-            Ok(())
-        }
-        LedgerCommand::List(options) => {
-            let LedgerListArgs {
-                db,
-                eval,
-                benchmark,
-                task,
-                model,
-                observed_model,
-                harness,
-                observed_harness,
-                composition,
-                observed_composition,
-                source,
-                status,
-                outcome,
-                failure_class,
-                judge_calibration_status,
-                min_score,
-                max_score,
-                decision,
-                min_cost_usd,
-                max_cost_usd,
-                repo,
-                revision,
-                quality_eligible,
-                from,
-                until,
-                limit,
-                json,
-            } = *options;
-            let filter = run_store::ledger::AttemptListFilter {
-                eval_id: eval,
-                benchmark_id: benchmark,
-                task_id: task,
-                model,
-                observed_model,
-                harness,
-                observed_harness,
-                composition,
-                observed_composition,
-                source,
-                status,
-                outcome,
-                failure_class,
-                judge_calibration_status,
-                min_score,
-                max_score,
-                decision,
-                min_cost_usd,
-                max_cost_usd,
-                source_repo: repo,
-                source_revision: revision,
-                quality_eligible,
-                from_unix_ms: from
-                    .as_deref()
-                    .map(run_store::parse_timestamp_bound)
-                    .transpose()?,
-                until_unix_ms: until
-                    .as_deref()
-                    .map(run_store::parse_timestamp_bound)
-                    .transpose()?,
-                limit,
-            };
-            let report = run_store::ledger::list_attempts(&db, &filter)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                for attempt in &report.attempts {
-                    println!(
-                        "{} {} {} {} {}",
-                        attempt.attempt_id,
-                        attempt.status,
-                        attempt.outcome,
-                        attempt.eval_id,
-                        attempt.model.as_deref().unwrap_or("-")
-                    );
-                }
-            }
-            Ok(())
-        }
-        LedgerCommand::Show {
-            db,
-            attempt_id,
-            json,
-        } => {
-            let report = run_store::ledger::show_attempt(&db, &attempt_id)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                println!(
-                    "{} {} {}",
-                    report.attempt.attempt_id, report.attempt.status, report.attempt.outcome
-                );
-                println!("definition {}", report.attempt.eval_id);
-                println!("artifacts {}", report.artifacts.len());
-            }
-            Ok(())
-        }
-        LedgerCommand::Verify {
-            db,
-            artifacts,
-            json,
-        } => {
-            let report = run_store::ledger::verify(&db, artifacts.as_deref())?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                println!(
-                    "{}",
-                    if report.ok {
-                        "ledger verified"
-                    } else {
-                        "ledger verification failed"
-                    }
-                );
-                println!("checked {} artifact(s)", report.checked_artifacts);
-                println!("orphans {}", report.orphan_objects.len());
-            }
-            if report.ok {
-                Ok(())
-            } else {
-                anyhow::bail!("ledger verification failed")
-            }
-        }
-        LedgerCommand::Backup {
-            db,
-            artifacts,
-            out,
-            json,
-        } => {
-            let report = run_store::ledger::backup(&db, &artifacts, &out)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                println!("backup {}", report.backup);
-                println!("database {}", report.database_sha256);
-                println!("artifacts {}", report.artifacts);
-            }
-            Ok(())
-        }
-        LedgerCommand::Restore {
-            backup,
-            db,
-            artifacts,
-            json,
-        } => {
-            let report = run_store::ledger::restore(&backup, &db, &artifacts)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                println!("restored {}", report.db);
-                println!("attempts {}", report.attempts);
-                println!("artifacts {}", report.artifacts);
-            }
-            Ok(())
-        }
-        LedgerCommand::Artifact {
-            db,
-            artifacts,
-            uri,
-            json,
-        } => {
-            let artifacts = artifacts.unwrap_or_else(|| run_store::ledger::artifacts_root(&db));
-            let path = run_store::ledger::resolve_artifact_uri(&db, &artifacts, &uri)?;
-            let size_bytes = std::fs::metadata(&path)?.len();
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "schema_version": "crucible.eval_ledger.v1",
-                        "uri": uri,
-                        "path": path,
-                        "size_bytes": size_bytes,
-                    }))?
-                );
-            } else {
-                println!("{}", path.display());
-            }
-            Ok(())
-        }
-        LedgerCommand::Reconcile { db, before, json } => {
-            let cutoff_unix_ms = run_store::parse_timestamp_bound(&before)?;
-            let reconciled = run_store::ledger::reconcile_stale_attempts(&db, cutoff_unix_ms)?;
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "schema_version": "crucible.eval_ledger.v1",
-                        "db": db,
-                        "cutoff_unix_ms": cutoff_unix_ms,
-                        "reconciled": reconciled,
-                    }))?
-                );
-            } else {
-                println!("reconciled {reconciled} stale attempt(s)");
-            }
-            Ok(())
-        }
     }
 }
 
@@ -2916,5 +2547,71 @@ mod tests {
             panic!("expected run command");
         };
         assert_eq!(task_ids, vec!["task-a".to_string(), "task-b".to_string()]);
+    }
+
+    #[test]
+    fn ledger_commands_accept_the_default_db_and_preserve_an_explicit_db() {
+        let commands: &[&[&str]] = &[
+            &[
+                "crucible",
+                "ledger",
+                "import",
+                "--manifest",
+                "manifest.json",
+                "--root",
+                "artifacts",
+            ],
+            &["crucible", "ledger", "list"],
+            &["crucible", "ledger", "show", "attempt-1"],
+            &["crucible", "ledger", "verify"],
+            &[
+                "crucible",
+                "ledger",
+                "backup",
+                "--artifacts",
+                "artifacts",
+                "--out",
+                "backup",
+            ],
+            &[
+                "crucible",
+                "ledger",
+                "restore",
+                "--backup",
+                "backup",
+                "--artifacts",
+                "artifacts",
+            ],
+            &["crucible", "ledger", "artifact", "cas://sha256/example"],
+            &[
+                "crucible",
+                "ledger",
+                "reconcile",
+                "--before",
+                "2026-08-11T00:00:00Z",
+            ],
+        ];
+        for command in commands {
+            let cli = Cli::try_parse_from(command.iter().copied())
+                .expect("ledger command accepts omitted --db");
+            assert!(matches!(cli.command, Command::Ledger { .. }));
+        }
+
+        let cli = Cli::try_parse_from([
+            "crucible",
+            "ledger",
+            "show",
+            "--db",
+            "explicit.sqlite",
+            "attempt-1",
+        ])
+        .expect("ledger command accepts explicit --db");
+        let Command::Ledger { command } = cli.command else {
+            panic!("expected ledger command");
+        };
+        let ledger_cli::LedgerCommand::Show { db, .. } = *command else {
+            panic!("expected ledger show command");
+        };
+        assert_eq!(db, Some(PathBuf::from("explicit.sqlite")));
     }
 }

@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
-use std::fs;
+#[cfg(target_os = "linux")]
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -7,7 +8,9 @@ use rusqlite::{params, Connection};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::super::artifacts::{artifacts_root, cas_path, verify_object};
+use super::super::artifacts::{artifacts_root, resolve_object, scan_cas_objects_no_follow};
+#[cfg(target_os = "linux")]
+use super::super::artifacts::{resolve_open_object, scan_open_cas_objects_no_follow};
 use super::super::model::{
     definition_material, digest_uri, is_terminal_status, parse_json, treatment_material,
     validate_terminal, ArtifactReference, AttemptRecordEnvelope, NormalizedDefinition,
@@ -31,35 +34,6 @@ pub(super) fn referenced_hashes(conn: &Connection) -> Result<BTreeSet<String>> {
     Ok(hashes)
 }
 
-pub(super) fn scan_cas_objects(root: &Path) -> Result<BTreeSet<String>> {
-    let mut found = BTreeSet::new();
-    let sha_root = root.join("sha256");
-    if !sha_root.exists() {
-        return Ok(found);
-    }
-    for prefix in fs::read_dir(&sha_root)? {
-        let prefix = prefix?;
-        if !prefix.file_type()?.is_dir() {
-            continue;
-        }
-        let prefix_name = prefix.file_name().to_string_lossy().into_owned();
-        if prefix_name.len() != 2 || !prefix_name.bytes().all(|b| b.is_ascii_hexdigit()) {
-            continue;
-        }
-        for object in fs::read_dir(prefix.path())? {
-            let object = object?;
-            if !object.file_type()?.is_file() {
-                continue;
-            }
-            let suffix = object.file_name().to_string_lossy().into_owned();
-            let hex = format!("{prefix_name}{suffix}").to_ascii_lowercase();
-            if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                found.insert(hex);
-            }
-        }
-    }
-    Ok(found)
-}
 fn foreign_key_violations(conn: &Connection) -> Result<Vec<String>> {
     let mut statement = conn.prepare("PRAGMA foreign_key_check")?;
     let rows = statement.query_map([], |row| {
@@ -493,6 +467,7 @@ fn logical_corruptions(conn: &Connection) -> Result<Vec<String>> {
                     actual_terminal.judge_calibration_status =
                         expected_terminal.judge_calibration_status.clone();
                     actual_terminal.missing_artifacts = expected_terminal.missing_artifacts.clone();
+                    actual_terminal.result_envelope = expected_terminal.result_envelope.clone();
                     if actual_terminal != *expected_terminal {
                         findings.push(format!(
                             "attempt {attempt_id}: terminal projection does not match record JSON"
@@ -558,11 +533,12 @@ fn logical_corruptions(conn: &Connection) -> Result<Vec<String>> {
     Ok(findings)
 }
 
-/// Verify SQLite integrity and every referenced CAS object.
-pub(crate) fn verify(db_path: &Path, artifact_root: Option<&Path>) -> Result<VerifyReport> {
-    let root = artifact_root
-        .map(PathBuf::from)
-        .unwrap_or_else(|| artifacts_root(db_path));
+fn verify_with_cas(
+    db_path: &Path,
+    root: &Path,
+    mut resolve: impl FnMut(&str, u64) -> Result<()>,
+    scan: impl FnOnce() -> Result<BTreeSet<String>>,
+) -> Result<VerifyReport> {
     let conn = Connection::open(db_path)
         .with_context(|| format!("opening ledger {}", db_path.display()))?;
     let integrity = database_integrity(&conn)?;
@@ -570,17 +546,6 @@ pub(crate) fn verify(db_path: &Path, artifact_root: Option<&Path>) -> Result<Ver
     let mut missing = Vec::new();
     let mut corrupt = Vec::new();
     for hash in &hashes {
-        let object = match cas_path(&root, hash) {
-            Ok(path) => path,
-            Err(error) => {
-                corrupt.push(format!("{hash}: {error:#}"));
-                continue;
-            }
-        };
-        if !object.exists() {
-            missing.push(hash.clone());
-            continue;
-        }
         let (expected_size, expected_uri): (i64, String) = conn.query_row(
             "SELECT size_bytes, cas_uri FROM eval_artifacts WHERE sha256 = ?1",
             params![hash],
@@ -594,11 +559,21 @@ pub(crate) fn verify(db_path: &Path, artifact_root: Option<&Path>) -> Result<Ver
             corrupt.push(format!("{hash}: artifact size is negative"));
             continue;
         }
-        if let Err(error) = verify_object(&object, hash, expected_size as u64) {
-            corrupt.push(format!("{hash}: {error}"));
+        match resolve(hash, expected_size as u64) {
+            Ok(()) => {}
+            Err(error)
+                if error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                }) =>
+            {
+                missing.push(hash.clone());
+            }
+            Err(error) => corrupt.push(format!("{hash}: {error}")),
         }
     }
-    let found = scan_cas_objects(&root)?;
+    let found = scan()?;
     let orphan_objects = found.difference(&hashes).cloned().collect::<Vec<_>>();
     let corrupt_records = logical_corruptions(&conn)?;
     let fk_violations = foreign_key_violations(&conn)?;
@@ -621,4 +596,31 @@ pub(crate) fn verify(db_path: &Path, artifact_root: Option<&Path>) -> Result<Ver
         foreign_key_violations: fk_violations,
         ok,
     })
+}
+
+/// Verify SQLite integrity and every referenced CAS object.
+pub(crate) fn verify(db_path: &Path, artifact_root: Option<&Path>) -> Result<VerifyReport> {
+    let root = artifact_root
+        .map(PathBuf::from)
+        .unwrap_or_else(|| artifacts_root(db_path));
+    verify_with_cas(
+        db_path,
+        &root,
+        |hash, size| resolve_object(&root, hash, size).map(drop),
+        || scan_cas_objects_no_follow(&root),
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn verify_open_cas(
+    db_path: &Path,
+    directory: &File,
+    display_path: &Path,
+) -> Result<VerifyReport> {
+    verify_with_cas(
+        db_path,
+        display_path,
+        |hash, size| resolve_open_object(directory, display_path, hash, size).map(drop),
+        || scan_open_cas_objects_no_follow(directory, display_path).map(|(_, objects)| objects),
+    )
 }
