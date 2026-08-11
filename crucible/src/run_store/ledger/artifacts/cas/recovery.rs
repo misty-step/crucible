@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(target_os = "linux")]
 #[derive(Debug)]
 struct Candidate {
     digest: String,
@@ -8,14 +7,12 @@ struct Candidate {
     shard_identity: FileIdentity,
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Debug)]
 struct Scan {
     sha_identity: Option<FileIdentity>,
     candidates: Vec<Candidate>,
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) fn strict_snapshot_and_remove(
     root: &File,
     root_path: &Path,
@@ -51,7 +48,6 @@ pub(crate) fn strict_snapshot_and_remove(
     Ok((removed, retained))
 }
 
-#[cfg(target_os = "linux")]
 fn validate_root_path(root: &Path) -> Result<()> {
     if root.as_os_str().is_empty() {
         bail!("CAS recovery root must not be empty")
@@ -71,7 +67,6 @@ fn validate_root_path(root: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) fn open_recovery_root(root: &Path) -> Result<Option<File>> {
     validate_root_path(root)?;
     let anchor = if root.is_absolute() {
@@ -101,7 +96,6 @@ pub(crate) fn open_recovery_root(root: &Path) -> Result<Option<File>> {
     Ok(Some(directory))
 }
 
-#[cfg(target_os = "linux")]
 fn scan_root(root: &File, root_path: &Path) -> Result<Scan> {
     let mut names = sorted_entry_names(root, root_path)?;
     let has_sha = names
@@ -177,7 +171,6 @@ fn scan_root(root: &File, root_path: &Path) -> Result<Scan> {
     })
 }
 
-#[cfg(target_os = "linux")]
 fn sorted_entry_names(directory: &File, path: &Path) -> Result<Vec<OsString>> {
     let mut names = entry_names(directory)
         .with_context(|| format!("reading CAS recovery directory {}", path.display()))?;
@@ -185,7 +178,6 @@ fn sorted_entry_names(directory: &File, path: &Path) -> Result<Vec<OsString>> {
     Ok(names)
 }
 
-#[cfg(target_os = "linux")]
 fn exact_lower_hex(name: &OsStr, length: usize, subject: &str) -> Result<String> {
     let value = name
         .to_str()
@@ -200,7 +192,6 @@ fn exact_lower_hex(name: &OsStr, length: usize, subject: &str) -> Result<String>
     Ok(value.to_string())
 }
 
-#[cfg(target_os = "linux")]
 fn validate_scan(root_path: &Path, root_identity: FileIdentity, scan: &Scan) -> Result<()> {
     let root = same_root(root_path, root_identity)?;
     match scan.sha_identity {
@@ -222,7 +213,6 @@ fn validate_scan(root_path: &Path, root_identity: FileIdentity, scan: &Scan) -> 
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn same_root(root_path: &Path, expected: FileIdentity) -> Result<File> {
     let root = open_recovery_root(root_path)?
         .with_context(|| format!("CAS recovery root {} disappeared", root_path.display()))?;
@@ -232,7 +222,6 @@ fn same_root(root_path: &Path, expected: FileIdentity) -> Result<File> {
     Ok(root)
 }
 
-#[cfg(target_os = "linux")]
 fn open_candidate(
     root_path: &Path,
     root_identity: FileIdentity,
@@ -267,7 +256,6 @@ fn open_candidate(
     Ok((shard, object))
 }
 
-#[cfg(target_os = "linux")]
 fn remove_candidate(
     root_path: &Path,
     root_identity: FileIdentity,
