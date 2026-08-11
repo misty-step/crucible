@@ -1,12 +1,14 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OpenFlags};
+use sha2::{Digest, Sha256};
 
 use super::super::artifacts::{
-    hash_file, hash_open_file, resolve_object, resolve_open_object, scan_cas_objects_no_follow,
+    hash_file, resolve_object, resolve_open_object, scan_cas_objects_no_follow,
     scan_open_cas_objects_no_follow,
 };
 use super::super::model::normalize_digest;
@@ -41,24 +43,47 @@ pub(super) fn manifest_artifact_hashes(manifest: &BackupManifest) -> Result<BTre
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn validate_database_against_manifest(
+fn hash_open_database(file: &File) -> Result<(String, u64)> {
+    let mut reader = file;
+    let mut hasher = Sha256::new();
+    let mut size = 0_u64;
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        size = size
+            .checked_add(u64::try_from(read).context("database size exceeds u64")?)
+            .context("database size overflows u64")?;
+    }
+    Ok((format!("{:x}", hasher.finalize()), size))
+}
+
+#[cfg(target_os = "linux")]
+fn validate_database_bytes(
     db_path: &Path,
     db_file: Option<&File>,
     manifest: &BackupManifest,
 ) -> Result<()> {
     let (actual_hash, actual_size) = match db_file {
-        Some(file) => hash_open_file(file.try_clone()?)?,
+        Some(file) => hash_open_database(file)?,
         None => hash_file(db_path)?,
     };
     let expected_hash = normalize_digest(&manifest.database.sha256, "backup database sha256")?;
     if actual_hash != expected_hash || actual_size != manifest.database.size_bytes {
         bail!("database bytes do not match backup manifest")
     }
-    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    if database_integrity(&conn)? != "ok" {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn validate_database_contents(conn: &Connection, manifest: &BackupManifest) -> Result<()> {
+    if database_integrity(conn)? != "ok" {
         bail!("database failed integrity verification")
     }
-    if referenced_hashes(&conn)? != manifest_artifact_hashes(manifest)? {
+    if referenced_hashes(conn)? != manifest_artifact_hashes(manifest)? {
         bail!("database artifact references do not match backup manifest")
     }
     for artifact in &manifest.artifacts {
@@ -76,6 +101,28 @@ pub(super) fn validate_database_against_manifest(
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn validate_database_against_manifest(
+    db_path: &Path,
+    db_file: Option<&File>,
+    manifest: &BackupManifest,
+) -> Result<()> {
+    validate_database_bytes(db_path, db_file, manifest)?;
+    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    validate_database_contents(&conn, manifest)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn validate_open_database_against_manifest(
+    db_path: &Path,
+    db_file: &File,
+    conn: &Connection,
+    manifest: &BackupManifest,
+) -> Result<()> {
+    validate_database_bytes(db_path, Some(db_file), manifest)?;
+    validate_database_contents(conn, manifest)
 }
 
 #[cfg(target_os = "linux")]
@@ -141,13 +188,12 @@ pub(super) fn restore_report(
     backup: &Path,
     db_path: &Path,
     artifacts_root: &Path,
-    query_db_path: &Path,
+    connection: &Connection,
     manifest: &BackupManifest,
 ) -> Result<RestoreReport> {
-    let attempts = Connection::open_with_flags(query_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
-        .query_row("SELECT count(*) FROM eval_attempts", [], |row| {
-            row.get::<_, i64>(0)
-        })?;
+    let attempts = connection.query_row("SELECT count(*) FROM eval_attempts", [], |row| {
+        row.get::<_, i64>(0)
+    })?;
     Ok(RestoreReport {
         schema_version: BACKUP_SCHEMA,
         backup: backup.display().to_string(),

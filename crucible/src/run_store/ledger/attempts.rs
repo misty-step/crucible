@@ -6,8 +6,8 @@ use rusqlite::{params, OpenFlags, OptionalExtension, Transaction, TransactionBeh
 use serde_json::Value;
 
 use super::artifacts::{
-    artifacts_root, cleanup_created_objects, ingest_artifacts, publish_staged_objects,
-    remove_staged_objects, verify_artifact_references, CreatedCasObject,
+    artifacts_root, cleanup_created_objects, ingest_artifacts, media_types_compatible,
+    publish_staged_objects, remove_staged_objects, verify_artifact_references, CreatedCasObject,
 };
 use super::model::{
     bool_i64, canonical_json, definition_material, digest_uri, i64_from_u64, is_terminal_status,
@@ -45,6 +45,7 @@ type AttemptRegistrationRow = (
     Option<String>,
 );
 type TerminalAttemptRow = (
+    String,
     String,
     String,
     String,
@@ -349,6 +350,18 @@ fn insert_registration_tx(
     })
 }
 
+fn register_attempt_on_connection(
+    conn: &mut rusqlite::Connection,
+    registration: &AttemptRegistration,
+) -> Result<RegisteredAttempt> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .context("begin attempt registration")?;
+    let registered = insert_registration_tx(&tx, registration, now_unix_ms()?)?;
+    tx.commit().context("commit attempt registration")?;
+    Ok(registered)
+}
+
 /// Register and commit an attempt before any provider work starts.
 pub(crate) fn register_attempt(
     db_path: &Path,
@@ -356,10 +369,7 @@ pub(crate) fn register_attempt(
 ) -> Result<RegisteredAttempt> {
     validate_db_write_path(db_path)?;
     let mut conn = open_initialized(db_path)?;
-    let tx = conn.transaction().context("begin attempt registration")?;
-    let registered = insert_registration_tx(&tx, registration, now_unix_ms()?)?;
-    tx.commit().context("commit attempt registration")?;
-    Ok(registered)
+    register_attempt_on_connection(&mut conn, registration)
 }
 
 /// The generic Runner Exchange execution limit is seven days. Its canonical
@@ -531,7 +541,7 @@ fn dedupe_artifact_references(references: &[ArtifactReference]) -> Result<Vec<Ar
         let key = (reference.kind.clone(), reference.sha256.clone());
         if let Some(existing) = unique.get_mut(&key) {
             if existing.size_bytes != reference.size_bytes
-                || existing.media_type != reference.media_type
+                || !media_types_compatible(&existing.media_type, &reference.media_type)
                 || existing.cas_uri != reference.cas_uri
             {
                 bail!(
@@ -539,6 +549,11 @@ fn dedupe_artifact_references(references: &[ArtifactReference]) -> Result<Vec<Ar
                     reference.sha256,
                     reference.kind
                 )
+            }
+            if existing.media_type == "application/octet-stream"
+                && reference.media_type != "application/octet-stream"
+            {
+                existing.media_type.clone_from(&reference.media_type);
             }
             existing.required |= reference.required;
             match (&existing.source_name, &reference.source_name) {
@@ -596,6 +611,43 @@ fn terminal_record_value(
     Ok((value, digest))
 }
 
+fn terminal_record_matches(existing_raw: &str, candidate: &Value) -> bool {
+    let Ok(mut existing) = serde_json::from_str::<Value>(existing_raw) else {
+        return false;
+    };
+    let Some(existing_artifacts) = existing.get_mut("artifacts").and_then(Value::as_array_mut)
+    else {
+        return false;
+    };
+    let Some(candidate_artifacts) = candidate.get("artifacts").and_then(Value::as_array) else {
+        return false;
+    };
+    if existing_artifacts.len() != candidate_artifacts.len() {
+        return false;
+    }
+    for (existing, candidate) in existing_artifacts.iter_mut().zip(candidate_artifacts) {
+        let (Some(existing), Some(candidate)) = (existing.as_object_mut(), candidate.as_object())
+        else {
+            return false;
+        };
+        let Some(candidate_media) = candidate.get("media_type") else {
+            return false;
+        };
+        let compatible = match (
+            existing.get("media_type").and_then(Value::as_str),
+            candidate_media.as_str(),
+        ) {
+            (Some(existing), Some(candidate)) => media_types_compatible(existing, candidate),
+            _ => false,
+        };
+        if !compatible {
+            return false;
+        }
+        existing.insert("media_type".to_string(), candidate_media.clone());
+    }
+    &existing == candidate
+}
+
 fn insert_artifact_rows(
     tx: &Transaction<'_>,
     attempt_id: &str,
@@ -618,14 +670,22 @@ fn insert_artifact_rows(
             )
             .optional()?;
         if let Some((existing_size, existing_media, existing_uri)) = existing {
+            let fallback = "application/octet-stream";
             if existing_size != size
-                || existing_media != reference.media_type
                 || existing_uri != reference.cas_uri
+                || !media_types_compatible(&existing_media, &reference.media_type)
             {
                 bail!(
                     "artifact {} conflicts with immutable metadata",
                     reference.sha256
                 )
+            }
+            if existing_media == fallback && reference.media_type != fallback {
+                tx.execute(
+                    "UPDATE eval_artifacts SET media_type = ?1
+                     WHERE sha256 = ?2 AND media_type = ?3",
+                    params![reference.media_type, reference.sha256, fallback],
+                )?;
             }
         }
         tx.execute(
@@ -695,7 +755,7 @@ pub(super) fn terminal_update_tx(
     )?;
     let existing: Option<TerminalAttemptRow> = tx
         .query_row(
-            "SELECT idempotency_key, record_digest, status, outcome,
+            "SELECT idempotency_key, record_digest, record_json, status, outcome,
                     source, benchmark_id, task_id
              FROM eval_attempts WHERE attempt_id = ?1",
             params![registration.identity.attempt_id],
@@ -708,6 +768,7 @@ pub(super) fn terminal_update_tx(
                     row.get(4)?,
                     row.get(5)?,
                     row.get(6)?,
+                    row.get(7)?,
                 ))
             },
         )
@@ -715,6 +776,7 @@ pub(super) fn terminal_update_tx(
     let Some((
         key,
         existing_digest,
+        existing_record,
         existing_status,
         existing_outcome,
         existing_source,
@@ -738,10 +800,12 @@ pub(super) fn terminal_update_tx(
         )
     }
     if is_terminal_status(existing_status.as_str()) {
-        if existing_digest == record_digest {
+        if existing_digest == record_digest
+            || terminal_record_matches(&existing_record, &record_value)
+        {
             return Ok(FinalizedAttempt {
                 attempt_id: registration.identity.attempt_id.clone(),
-                record_digest,
+                record_digest: existing_digest,
                 status: existing_status,
                 outcome: existing_outcome,
                 reused: true,
@@ -762,7 +826,7 @@ pub(super) fn terminal_update_tx(
         )
     }
     insert_artifact_rows(tx, &registration.identity.attempt_id, &references, now)?;
-    let score = &outcome.score;
+    let score = outcome.score();
     let usage = &outcome.usage;
     let fields = [
         i64_from_u64(score.successes, "successes")?,
@@ -788,12 +852,12 @@ pub(super) fn terminal_update_tx(
          WHERE attempt_id=?32 AND status='registered'",
         params![
             record_digest,
-            outcome.status,
-            outcome.outcome,
-            bool_i64(outcome.quality_eligible),
-            outcome.failure_class,
-            outcome.failure_code,
-            outcome.retryable.map(bool_i64),
+            outcome.status(),
+            outcome.outcome(),
+            bool_i64(outcome.quality_eligible()),
+            outcome.failure_class(),
+            outcome.failure_code(),
+            outcome.retryable().map(bool_i64),
             outcome.observed_model_provider,
             outcome.observed_model_name,
             outcome.observed_reasoning_effort,
@@ -829,8 +893,8 @@ pub(super) fn terminal_update_tx(
     }
     let mut event_detail = serde_json::json!({
         "record_digest": record_digest,
-        "outcome": outcome.outcome,
-        "quality_eligible": outcome.quality_eligible,
+        "outcome": outcome.outcome(),
+        "quality_eligible": outcome.quality_eligible(),
     });
     insert_envelope(
         &mut event_detail,
@@ -845,7 +909,7 @@ pub(super) fn terminal_update_tx(
         params![
             registration.identity.attempt_id,
             sequence,
-            outcome.status,
+            outcome.status(),
             serde_json::to_string(&event_detail)?,
             now
         ],
@@ -853,8 +917,8 @@ pub(super) fn terminal_update_tx(
     Ok(FinalizedAttempt {
         attempt_id: registration.identity.attempt_id.clone(),
         record_digest,
-        status: outcome.status.clone(),
-        outcome: outcome.outcome.clone(),
+        status: outcome.status().to_string(),
+        outcome: outcome.outcome().to_string(),
         reused: false,
         artifacts: references.to_vec(),
         missing_artifacts: outcome.missing_artifacts.clone(),

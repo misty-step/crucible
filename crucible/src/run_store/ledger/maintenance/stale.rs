@@ -61,15 +61,11 @@ pub(crate) fn reconcile_stale_attempts(db_path: &Path, cutoff_unix_ms: i64) -> R
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(statement);
     let changed_rows = registrations.len();
-    let outcome = TerminalOutcome {
-        status: "lost".to_string(),
-        outcome: "unknown".to_string(),
-        quality_eligible: false,
-        failure_class: Some("infrastructure".to_string()),
-        failure_code: Some("stale_attempt".to_string()),
-        retryable: Some(true),
-        ..TerminalOutcome::default()
-    };
+    let outcome = TerminalOutcome::lost(
+        "infrastructure".to_string(),
+        "stale_attempt".to_string(),
+        Some(true),
+    )?;
     for raw in registrations {
         let registration: AttemptRegistration =
             serde_json::from_str(&raw).context("parsing stale attempt registration")?;

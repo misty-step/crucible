@@ -39,21 +39,19 @@ pub(super) fn ordinary_failure_outcome(
             message,
         ),
     };
-    crate::run_store::ledger::TerminalOutcome {
-        status: "failed".to_string(),
-        outcome: "unknown".to_string(),
-        quality_eligible: false,
-        failure_class: Some(failure_class.to_string()),
-        failure_code: Some(failure_code.to_string()),
-        retryable: Some(true),
-        finished_at: Some(now_rfc3339()),
-        missing_artifacts: vec![crate::run_store::ledger::MissingArtifact {
-            kind: kind.to_string(),
-            path,
-            reason,
-        }],
-        ..crate::run_store::ledger::TerminalOutcome::default()
-    }
+    let mut outcome = crate::run_store::ledger::TerminalOutcome::failed(
+        failure_class.to_string(),
+        failure_code.to_string(),
+        Some(true),
+    )
+    .expect("ordinary failure transition must be valid");
+    outcome.finished_at = Some(now_rfc3339());
+    outcome.missing_artifacts = vec![crate::run_store::ledger::MissingArtifact {
+        kind: kind.to_string(),
+        path,
+        reason,
+    }];
+    outcome
 }
 
 fn terminal_outcome(
@@ -65,6 +63,7 @@ fn terminal_outcome(
         .evals
         .first()
         .context("ordinary run report has no eval result")?;
+    let (input, output) = (source.usage.input_tokens, source.usage.output_tokens);
     Ok(crate::run_store::ordinary_terminal_outcome(
         crate::run_store::OrdinaryTerminalInput {
             eval,
@@ -78,8 +77,8 @@ fn terminal_outcome(
             observed_composition: None,
             judge_calibration_status: source.judge_calibration_status,
             usage: crate::run_store::ledger::UsageFields {
-                input_tokens: source.usage.input_tokens,
-                output_tokens: source.usage.output_tokens,
+                input_tokens: input,
+                output_tokens: output,
                 cost_usd: source.usage.cost_usd,
                 latency_ms: Some(source.usage.latency_ms),
                 ..crate::run_store::ledger::UsageFields::default()
@@ -194,6 +193,7 @@ pub(crate) fn run_and_persist_loaded_spec(
     let report_result = if let Some(registration) = registration.as_ref() {
         with_attempt_execution_lease(db_path, registration, || {
             run_loaded_spec_with_harbor_tasks(
+                db_path,
                 spec,
                 spec_path,
                 Some(&output_dir),
@@ -203,6 +203,7 @@ pub(crate) fn run_and_persist_loaded_spec(
         })
     } else {
         run_loaded_spec_with_harbor_tasks(
+            db_path,
             spec,
             spec_path,
             Some(&output_dir),

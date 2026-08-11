@@ -36,7 +36,7 @@ pub(crate) fn run(
     let mut receipts = Vec::with_capacity(prepared.len());
     let mut tracked_failures = Vec::new();
     for variant in &prepared {
-        let options = RunOptions::with_prompt_variant(&variant.id).with_ledger_db_path(db);
+        let options = RunOptions::with_prompt_variant(&variant.id);
         let (report, stored) = spec_run::run_and_persist_loaded_spec(
             db,
             &variant.transformed,

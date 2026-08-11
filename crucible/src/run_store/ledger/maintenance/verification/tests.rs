@@ -1,7 +1,7 @@
 use super::*;
 use crate::run_store::ledger::attempts::{finalize_attempt, register_attempt};
 use crate::run_store::ledger::query::{resolve_artifact_uri, show_attempt};
-use crate::run_store::ledger::tests::{completed, registration, scratch};
+use crate::run_store::ledger::tests::{completed, completed_with_score, registration, scratch};
 use std::fs;
 
 #[test]
@@ -49,16 +49,44 @@ fn verify_hashes_the_persisted_record_bytes_with_floating_point_scores() {
     let db = root.join("ledger.sqlite");
     let registration = registration(&root);
     register_attempt(&db, &registration).unwrap();
-    let mut outcome = completed(&root);
-    outcome.score.successes = Some(1);
-    outcome.score.sample_size = Some(2);
-    outcome.score.point = Some(0.5);
-    outcome.score.lower = Some(0.09452865480086614);
-    outcome.score.upper = Some(0.9054713451991339);
+    let outcome = completed_with_score(
+        &root,
+        crate::run_store::ledger::ScoreFields {
+            metric: Some("pass_rate".to_string()),
+            successes: Some(1),
+            sample_size: Some(2),
+            point: Some(0.5),
+            lower: Some(0.09452865480086614),
+            upper: Some(0.9054713451991339),
+            confidence: Some(0.95),
+            interval_method: Some("wilson".to_string()),
+        },
+    );
     finalize_attempt(&db, &registration, &outcome, &root).unwrap();
     let report = verify(&db, Some(&artifacts_root(&db))).unwrap();
     assert!(report.ok, "{:?}", report.corrupt_records);
 }
+
+#[test]
+fn verify_accepts_historical_fallback_after_media_type_promotion() {
+    let root = scratch("verify-media-promotion");
+    let db = root.join("ledger.sqlite");
+    let first_registration = registration(&root);
+    register_attempt(&db, &first_registration).unwrap();
+    let mut fallback = completed(&root);
+    fallback.artifacts[0].media_type = None;
+    finalize_attempt(&db, &first_registration, &fallback, &root).unwrap();
+
+    let mut second_registration = first_registration;
+    second_registration.identity.attempt_id = "attempt-2".to_string();
+    second_registration.identity.idempotency_key = "key-2".to_string();
+    register_attempt(&db, &second_registration).unwrap();
+    finalize_attempt(&db, &second_registration, &completed(&root), &root).unwrap();
+
+    let report = verify(&db, Some(&artifacts_root(&db))).unwrap();
+    assert!(report.ok, "{:?}", report.corrupt_records);
+}
+
 #[test]
 fn verify_rejects_definition_digest_tampering() {
     let root = scratch("verify-definition-tamper");
@@ -332,10 +360,10 @@ fn verify_rejects_attempt_projection_tampering() {
     .unwrap();
     let report = verify(&db, Some(&artifacts_root(&db))).unwrap();
     assert!(!report.ok);
-    assert!(report
-        .corrupt_records
-        .iter()
-        .any(|finding| finding.contains("terminal projection does not match record JSON")));
+    assert!(report.corrupt_records.iter().any(|finding| {
+        finding.contains("invalid stored projection")
+            || finding.contains("terminal projection does not match record JSON")
+    }));
 }
 
 #[test]

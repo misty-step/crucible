@@ -95,7 +95,8 @@ fn failed_import_cleans_created_cas_after_later_transaction_failure() {
             },
             {
                 "attempt_id":"import-a","idempotency_key":"import-key-a","definition":"eval","treatment":"default",
-                "source":"test","benchmark_id":"bench","status":"failed","outcome":"fail","quality_eligible":false,
+                "source":"test","benchmark_id":"bench","status":"completed","outcome":"fail","quality_eligible":true,
+                "score":{"successes":0,"sample_size":1,"point":0.0},
                 "artifacts":[{"kind":"evidence","path":"evidence.txt","sha256":format!("sha256:{hash}")}]
             }
         ]

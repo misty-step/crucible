@@ -44,15 +44,9 @@ pub(super) fn registration(_root: &Path) -> AttemptRegistration {
 }
 
 pub(super) fn completed(root: &Path) -> TerminalOutcome {
-    let artifact = root.join("evidence.txt");
-    fs::write(&artifact, b"durable evidence").unwrap();
-    TerminalOutcome {
-        status: "completed".to_string(),
-        outcome: "pass".to_string(),
-        quality_eligible: true,
-        observed_composition: Some("full".to_string()),
-        judge_calibration_status: Some("unlocked".to_string()),
-        score: ScoreFields {
+    completed_with_score(
+        root,
+        ScoreFields {
             metric: Some("pass_rate".to_string()),
             successes: Some(1),
             sample_size: Some(1),
@@ -62,23 +56,32 @@ pub(super) fn completed(root: &Path) -> TerminalOutcome {
             confidence: Some(0.95),
             interval_method: Some("wilson".to_string()),
         },
-        usage: UsageFields {
-            input_tokens: Some(10),
-            cache_tokens: Some(2),
-            output_tokens: Some(3),
-            cost_usd: Some(0.25),
-            latency_ms: Some(100),
-        },
-        decision: Some("ship".to_string()),
-        artifacts: vec![ArtifactPath {
-            kind: "evidence".to_string(),
-            path: PathBuf::from("evidence.txt"),
-            expected_sha256: None,
-            media_type: Some("text/plain".to_string()),
-            required: true,
-        }],
-        ..TerminalOutcome::default()
-    }
+    )
+}
+
+pub(super) fn completed_with_score(root: &Path, score: ScoreFields) -> TerminalOutcome {
+    let artifact = root.join("evidence.txt");
+    fs::write(&artifact, b"durable evidence").unwrap();
+    let mut outcome =
+        TerminalOutcome::completed_pass(score, true).expect("test outcome must be valid");
+    outcome.observed_composition = Some("full".to_string());
+    outcome.judge_calibration_status = Some("unlocked".to_string());
+    outcome.usage = UsageFields {
+        input_tokens: Some(10),
+        cache_tokens: Some(2),
+        output_tokens: Some(3),
+        cost_usd: Some(0.25),
+        latency_ms: Some(100),
+    };
+    outcome.decision = Some("ship".to_string());
+    outcome.artifacts = vec![ArtifactPath {
+        kind: "evidence".to_string(),
+        path: PathBuf::from("evidence.txt"),
+        expected_sha256: None,
+        media_type: Some("text/plain".to_string()),
+        required: true,
+    }];
+    outcome
 }
 pub(super) fn manifest_replay_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
     let root = scratch(tag);
@@ -129,28 +132,22 @@ fn registration_commits_and_terminal_retry_is_idempotent() {
 
 #[test]
 fn invalid_attempts_cannot_enter_quality_denominators() {
-    let root = scratch("invalid-quality");
-    let db = root.join("ledger.sqlite");
-    let registration = registration(&root);
-    register_attempt(&db, &registration).unwrap();
-    let invalid = TerminalOutcome {
-        status: "invalid".to_string(),
-        outcome: "unknown".to_string(),
-        quality_eligible: true,
-        failure_class: Some("infrastructure".to_string()),
-        failure_code: Some("provider_timeout".to_string()),
-        retryable: Some(true),
-        score: ScoreFields {
-            sample_size: Some(1),
-            point: Some(1.0),
-            ..ScoreFields::default()
-        },
-        ..TerminalOutcome::default()
-    };
-    let error = finalize_attempt(&db, &registration, &invalid, &root).unwrap_err();
+    let error = serde_json::from_value::<TerminalOutcome>(serde_json::json!({
+        "status": "invalid",
+        "outcome": "unknown",
+        "quality_eligible": true,
+        "failure_class": "infrastructure",
+        "failure_code": "provider_timeout",
+        "retryable": true,
+        "score": {
+            "sample_size": 1,
+            "point": 1.0
+        }
+    }))
+    .unwrap_err();
     assert!(error
         .to_string()
-        .contains("failure metadata is incompatible with quality-eligible attempts"));
+        .contains("quality-eligible attempts require a completed scored outcome"));
 }
 
 #[test]

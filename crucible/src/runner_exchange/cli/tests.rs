@@ -20,24 +20,6 @@ fn runner_exchange_definition_excludes_model_and_harness_treatment() {
 }
 
 #[test]
-fn provider_launch_observes_committed_runner_exchange_registration() {
-    let root = temp_root("ledger-registration-order");
-    let db = root.join("runner-exchange.sqlite");
-    let registration = super::ledger_registration(&request(&root, "runner.sh")).unwrap();
-    crate::run_store::ledger::register_attempt(&db, &registration).unwrap();
-
-    let conn = rusqlite::Connection::open(&db).unwrap();
-    let status: String = conn
-        .query_row(
-            "SELECT status FROM eval_attempts WHERE attempt_id = ?1",
-            [&registration.identity.attempt_id],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(status, "registered");
-}
-
-#[test]
 fn runner_exchange_runtime_and_invalid_failures_have_distinct_statuses() {
     let root = temp_root("ledger-failure-statuses");
     let request = request(&root, "runner.sh");
@@ -54,11 +36,11 @@ fn runner_exchange_runtime_and_invalid_failures_have_distinct_statuses() {
         },
     );
     let timeout_outcome = super::ledger_outcome(&timeout).unwrap();
-    assert_eq!(timeout_outcome.status, "failed");
-    assert_eq!(timeout_outcome.outcome, "unknown");
-    assert_eq!(timeout_outcome.failure_class.as_deref(), Some("timeout"));
-    assert_eq!(timeout_outcome.failure_code.as_deref(), Some("timeout"));
-    assert_eq!(timeout_outcome.retryable, Some(true));
+    assert_eq!(timeout_outcome.status(), "failed");
+    assert_eq!(timeout_outcome.outcome(), "unknown");
+    assert_eq!(timeout_outcome.failure_class(), Some("timeout"));
+    assert_eq!(timeout_outcome.failure_code(), Some("timeout"));
+    assert_eq!(timeout_outcome.retryable(), Some(true));
 
     let refused = super::refusal_result(
         &request,
@@ -68,14 +50,11 @@ fn runner_exchange_runtime_and_invalid_failures_have_distinct_statuses() {
         None,
     );
     let refused_outcome = super::ledger_outcome(&refused).unwrap();
-    assert_eq!(refused_outcome.status, "invalid");
-    assert_eq!(refused_outcome.outcome, "unknown");
-    assert_eq!(refused_outcome.failure_class.as_deref(), Some("refused"));
-    assert_eq!(
-        refused_outcome.failure_code.as_deref(),
-        Some("invalid_request")
-    );
-    assert_eq!(refused_outcome.retryable, Some(false));
+    assert_eq!(refused_outcome.status(), "invalid");
+    assert_eq!(refused_outcome.outcome(), "unknown");
+    assert_eq!(refused_outcome.failure_class(), Some("refused"));
+    assert_eq!(refused_outcome.failure_code(), Some("invalid_request"));
+    assert_eq!(refused_outcome.retryable(), Some(false));
 }
 #[test]
 fn runner_exchange_projection_redacts_nested_sensitive_values() {
@@ -289,8 +268,10 @@ fn runner_exchange_terminal_retry_reuses_exact_content_and_rejects_conflict() {
     assert!(second.reused);
     assert_eq!(first.record_digest, second.record_digest);
 
-    let mut conflict = outcome;
-    conflict.failure_code = Some("different_failure".to_string());
+    let mut conflict_value = serde_json::to_value(&outcome).unwrap();
+    conflict_value["failure_code"] = serde_json::json!("different_failure");
+    let conflict: crate::run_store::ledger::TerminalOutcome =
+        serde_json::from_value(conflict_value).unwrap();
     assert!(
         crate::run_store::ledger::finalize_attempt(&db, &registration, &conflict, &root,).is_err()
     );

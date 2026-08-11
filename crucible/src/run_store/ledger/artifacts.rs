@@ -12,14 +12,17 @@ mod cas;
 mod directory;
 
 pub(super) use cas::{
-    cas_path, copy_cas_object, hash_file, hash_open_file, resolve_object,
-    scan_cas_objects_no_follow,
+    cas_path, copy_cas_object, hash_file, resolve_object, scan_cas_objects_no_follow,
 };
 #[cfg(unix)]
 pub(super) use cas::{
     copy_cas_object_to_open_directory, resolve_open_object, scan_open_cas_objects_no_follow,
 };
 pub(crate) use cas::{publish_staged_objects, remove_staged_objects, CreatedCasObject};
+
+pub(super) fn media_types_compatible(left: &str, right: &str) -> bool {
+    left == right || left == "application/octet-stream" || right == "application/octet-stream"
+}
 
 pub(super) fn verify_artifact_references(
     cas_root: &Path,

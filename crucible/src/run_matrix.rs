@@ -77,7 +77,7 @@ pub(crate) fn run(
     let mut receipts = Vec::with_capacity(prepared.len());
     let mut tracked_failures = Vec::new();
     for env in &prepared {
-        let options = RunOptions::default().with_ledger_db_path(db);
+        let options = RunOptions::default();
         let (report, stored) = spec_run::run_and_persist_loaded_spec(
             db,
             &env.transformed,

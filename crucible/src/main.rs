@@ -1023,8 +1023,7 @@ fn run_eval(
         let options = match model {
             Some(model) => spec_run::RunOptions::with_prompt_model(model),
             None => spec_run::RunOptions::default(),
-        }
-        .with_ledger_db_path(db);
+        };
         let loaded = spec_run::load_spec(spec_path)?;
         spec_run::run_and_persist_loaded_spec(db, &loaded, spec_path, out, &options, task_ids)?
     } else {

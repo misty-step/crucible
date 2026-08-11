@@ -114,17 +114,17 @@ fn default_required() -> bool {
 }
 
 /// Terminal outcome supplied by an adapter after provider work.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TerminalOutcome {
-    pub status: String,
-    pub outcome: String,
-    pub quality_eligible: bool,
+    status: String,
+    outcome: String,
+    quality_eligible: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failure_class: Option<String>,
+    failure_class: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failure_code: Option<String>,
+    failure_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retryable: Option<bool>,
+    retryable: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_model_provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -140,7 +140,7 @@ pub struct TerminalOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judge_calibration_status: Option<String>,
     #[serde(default)]
-    pub score: ScoreFields,
+    score: ScoreFields,
     #[serde(default)]
     pub usage: UsageFields,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -155,6 +155,229 @@ pub struct TerminalOutcome {
     pub artifacts: Vec<ArtifactPath>,
     #[serde(default)]
     pub missing_artifacts: Vec<MissingArtifact>,
+}
+
+#[derive(Deserialize)]
+struct UncheckedTerminalOutcome {
+    status: String,
+    outcome: String,
+    quality_eligible: bool,
+    #[serde(default)]
+    failure_class: Option<String>,
+    #[serde(default)]
+    failure_code: Option<String>,
+    #[serde(default)]
+    retryable: Option<bool>,
+    #[serde(default)]
+    observed_model_provider: Option<String>,
+    #[serde(default)]
+    observed_model_name: Option<String>,
+    #[serde(default)]
+    observed_reasoning_effort: Option<String>,
+    #[serde(default)]
+    observed_harness_name: Option<String>,
+    #[serde(default)]
+    observed_harness_version: Option<String>,
+    #[serde(default)]
+    observed_composition: Option<String>,
+    #[serde(default)]
+    judge_calibration_status: Option<String>,
+    #[serde(default)]
+    score: ScoreFields,
+    #[serde(default)]
+    usage: UsageFields,
+    #[serde(default)]
+    decision: Option<String>,
+    #[serde(default)]
+    started_at: Option<String>,
+    #[serde(default)]
+    finished_at: Option<String>,
+    #[serde(default)]
+    result_envelope: Option<Value>,
+    #[serde(default)]
+    artifacts: Vec<ArtifactPath>,
+    #[serde(default)]
+    missing_artifacts: Vec<MissingArtifact>,
+}
+
+impl From<UncheckedTerminalOutcome> for TerminalOutcome {
+    fn from(outcome: UncheckedTerminalOutcome) -> Self {
+        Self {
+            status: outcome.status,
+            outcome: outcome.outcome,
+            quality_eligible: outcome.quality_eligible,
+            failure_class: outcome.failure_class,
+            failure_code: outcome.failure_code,
+            retryable: outcome.retryable,
+            observed_model_provider: outcome.observed_model_provider,
+            observed_model_name: outcome.observed_model_name,
+            observed_reasoning_effort: outcome.observed_reasoning_effort,
+            observed_harness_name: outcome.observed_harness_name,
+            observed_harness_version: outcome.observed_harness_version,
+            observed_composition: outcome.observed_composition,
+            judge_calibration_status: outcome.judge_calibration_status,
+            score: outcome.score,
+            usage: outcome.usage,
+            decision: outcome.decision,
+            started_at: outcome.started_at,
+            finished_at: outcome.finished_at,
+            result_envelope: outcome.result_envelope,
+            artifacts: outcome.artifacts,
+            missing_artifacts: outcome.missing_artifacts,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TerminalOutcome {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let outcome = Self::from(UncheckedTerminalOutcome::deserialize(deserializer)?);
+        validate_terminal(&outcome).map_err(serde::de::Error::custom)?;
+        Ok(outcome)
+    }
+}
+
+impl TerminalOutcome {
+    fn new(
+        status: &str,
+        outcome: &str,
+        quality_eligible: bool,
+        failure_class: Option<String>,
+        failure_code: Option<String>,
+        retryable: Option<bool>,
+        score: ScoreFields,
+    ) -> Self {
+        Self {
+            status: status.to_string(),
+            outcome: outcome.to_string(),
+            quality_eligible,
+            failure_class,
+            failure_code,
+            retryable,
+            observed_model_provider: None,
+            observed_model_name: None,
+            observed_reasoning_effort: None,
+            observed_harness_name: None,
+            observed_harness_version: None,
+            observed_composition: None,
+            judge_calibration_status: None,
+            score,
+            usage: UsageFields::default(),
+            decision: None,
+            started_at: None,
+            finished_at: None,
+            result_envelope: None,
+            artifacts: Vec::new(),
+            missing_artifacts: Vec::new(),
+        }
+    }
+
+    fn completed_scored(outcome: &str, score: ScoreFields, quality_eligible: bool) -> Result<Self> {
+        let outcome = Self::new(
+            "completed",
+            outcome,
+            quality_eligible,
+            None,
+            None,
+            None,
+            score,
+        );
+        validate_terminal(&outcome)?;
+        Ok(outcome)
+    }
+
+    pub(crate) fn completed_pass(score: ScoreFields, quality_eligible: bool) -> Result<Self> {
+        Self::completed_scored("pass", score, quality_eligible)
+    }
+
+    pub(crate) fn completed_fail(score: ScoreFields, quality_eligible: bool) -> Result<Self> {
+        Self::completed_scored("fail", score, quality_eligible)
+    }
+
+    pub(crate) fn completed_unknown() -> Self {
+        Self::new(
+            "completed",
+            "unknown",
+            false,
+            None,
+            None,
+            None,
+            ScoreFields::default(),
+        )
+    }
+
+    fn failure(
+        status: &str,
+        failure_class: String,
+        failure_code: String,
+        retryable: Option<bool>,
+    ) -> Result<Self> {
+        let outcome = Self::new(
+            status,
+            "unknown",
+            false,
+            Some(failure_class),
+            Some(failure_code),
+            retryable,
+            ScoreFields::default(),
+        );
+        validate_terminal(&outcome)?;
+        Ok(outcome)
+    }
+
+    pub(crate) fn failed(
+        failure_class: String,
+        failure_code: String,
+        retryable: Option<bool>,
+    ) -> Result<Self> {
+        Self::failure("failed", failure_class, failure_code, retryable)
+    }
+
+    pub(crate) fn invalid(
+        failure_class: String,
+        failure_code: String,
+        retryable: Option<bool>,
+    ) -> Result<Self> {
+        Self::failure("invalid", failure_class, failure_code, retryable)
+    }
+
+    pub(crate) fn lost(
+        failure_class: String,
+        failure_code: String,
+        retryable: Option<bool>,
+    ) -> Result<Self> {
+        Self::failure("lost", failure_class, failure_code, retryable)
+    }
+
+    pub(crate) fn status(&self) -> &str {
+        &self.status
+    }
+
+    pub(crate) fn outcome(&self) -> &str {
+        &self.outcome
+    }
+
+    pub(crate) fn quality_eligible(&self) -> bool {
+        self.quality_eligible
+    }
+
+    pub(crate) fn failure_class(&self) -> Option<&str> {
+        self.failure_class.as_deref()
+    }
+
+    pub(crate) fn failure_code(&self) -> Option<&str> {
+        self.failure_code.as_deref()
+    }
+
+    pub(crate) fn retryable(&self) -> Option<bool> {
+        self.retryable
+    }
+
+    pub(crate) fn score(&self) -> &ScoreFields {
+        &self.score
+    }
 }
 
 /// An optional artifact that was absent and recorded as provenance.
@@ -680,28 +903,19 @@ pub(super) fn validate_terminal(outcome: &TerminalOutcome) -> Result<()> {
             .as_deref()
             .is_some_and(|value| !value.trim().is_empty())
     };
+    let has_failure = outcome.failure_class.is_some()
+        || outcome.failure_code.is_some()
+        || outcome.retryable.is_some();
     if non_completed && (!has_text(&outcome.failure_class) || !has_text(&outcome.failure_code)) {
         bail!("non-completed attempts require failure class and code")
     }
     if non_completed && outcome.outcome != "unknown" {
         bail!("non-completed attempts must have outcome unknown")
     }
-    if outcome.quality_eligible
-        && (outcome.failure_class.is_some()
-            || outcome.failure_code.is_some()
-            || outcome.retryable.is_some())
-    {
-        bail!("failure metadata is incompatible with quality-eligible attempts")
+    if !non_completed && has_failure {
+        bail!("failure metadata is incompatible with completed attempts")
     }
     let score = &outcome.score;
-    if outcome.quality_eligible
-        && (outcome.status != "completed"
-            || outcome.outcome == "unknown"
-            || score.sample_size.unwrap_or(0) == 0
-            || score.point.is_none())
-    {
-        bail!("quality-eligible attempts require a completed scored outcome")
-    }
     let has_score = score.metric.is_some()
         || score.successes.is_some()
         || score.sample_size.is_some()
@@ -710,11 +924,24 @@ pub(super) fn validate_terminal(outcome: &TerminalOutcome) -> Result<()> {
         || score.upper.is_some()
         || score.confidence.is_some()
         || score.interval_method.is_some();
+    if outcome.quality_eligible
+        && (non_completed
+            || outcome.outcome == "unknown"
+            || score.sample_size.unwrap_or(0) == 0
+            || score.point.is_none())
+    {
+        bail!("quality-eligible attempts require a completed scored outcome")
+    }
     if non_completed && has_score {
         bail!("non-completed attempts must not carry score fields")
     }
     if outcome.outcome == "unknown" && has_score {
         bail!("unknown outcomes must not carry score fields")
+    }
+    if outcome.outcome != "unknown"
+        && (score.sample_size.unwrap_or(0) == 0 || score.point.is_none())
+    {
+        bail!("pass and fail outcomes require a positive sample_size and point")
     }
     if score.successes.is_some() != score.sample_size.is_some() {
         bail!("score successes and sample_size must be provided together")

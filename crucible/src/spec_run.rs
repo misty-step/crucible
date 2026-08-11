@@ -63,8 +63,6 @@ pub(crate) struct RunOptions {
     pub prompt_temperature: Option<u32>,
     /// Named prompt variant selected by a matrix run; persisted in evidence.
     pub prompt_variant: Option<String>,
-    /// Database used by native Harbor's durable per-task attempts.
-    pub ledger_db_path: Option<PathBuf>,
 }
 
 impl RunOptions {
@@ -80,11 +78,6 @@ impl RunOptions {
             prompt_variant: Some(variant.into()),
             ..Self::default()
         }
-    }
-
-    pub(crate) fn with_ledger_db_path(mut self, db_path: &Path) -> Self {
-        self.ledger_db_path = Some(db_path.to_path_buf());
-        self
     }
 }
 
@@ -177,6 +170,7 @@ fn ordinary_eval_result(eval: EvalReport, outcome: OrdinarySourceOutcome) -> Ord
 }
 
 fn run_loaded_spec_with_harbor_tasks(
+    db_path: &Path,
     spec: &EvalSpec,
     spec_path: &Path,
     out: Option<&Path>,
@@ -195,8 +189,15 @@ fn run_loaded_spec_with_harbor_tasks(
             spec_path.display()
         )
     })?;
-    let execution =
-        run_runner_with_harbor_tasks(spec, runner, spec_path, &out, options, harbor_task_ids)?;
+    let execution = run_runner_with_harbor_tasks(
+        db_path,
+        spec,
+        runner,
+        spec_path,
+        &out,
+        options,
+        harbor_task_ids,
+    )?;
     let (eval, outcome) = match execution {
         RunnerExecution::Ordinary(result) => {
             let result = *result;
@@ -328,7 +329,15 @@ fn run_runner(
     options: &RunOptions,
 ) -> anyhow::Result<EvalReport> {
     Ok(
-        match run_runner_with_harbor_tasks(spec, runner, spec_path, out, options, &[])? {
+        match run_runner_with_harbor_tasks(
+            &crate::run_store::default_db_path(),
+            spec,
+            runner,
+            spec_path,
+            out,
+            options,
+            &[],
+        )? {
             RunnerExecution::Ordinary(result) => result.eval,
             RunnerExecution::Harbor(eval) => *eval,
         },
@@ -336,6 +345,7 @@ fn run_runner(
 }
 
 fn run_runner_with_harbor_tasks(
+    db_path: &Path,
     spec: &EvalSpec,
     runner: &RunnerSpec,
     spec_path: &Path,
@@ -357,7 +367,7 @@ fn run_runner_with_harbor_tasks(
         RunnerKind::AgenticJudge => run_agentic_judge(spec, runner, spec_path, out)
             .map(|result| RunnerExecution::Ordinary(Box::new(result))),
         RunnerKind::HarborTask => {
-            run_harbor_task_with_selection(spec, runner, spec_path, out, options, harbor_task_ids)
+            run_harbor_task_with_selection(db_path, spec, runner, spec_path, out, harbor_task_ids)
                 .map(|eval| RunnerExecution::Harbor(Box::new(eval)))
         }
     }
@@ -3702,6 +3712,7 @@ mod tests {
             },
         };
         let err = run_runner_with_harbor_tasks(
+            &crate::run_store::default_db_path(),
             &spec,
             &runner,
             Path::new("spec.json"),
@@ -4991,7 +5002,6 @@ mod tests {
             prompt_max_output_units: Some(32),
             prompt_temperature: Some(1),
             prompt_variant: None,
-            ledger_db_path: None,
         };
 
         let effective = prompt_config_with_overrides(&config, &options);
@@ -6862,29 +6872,23 @@ mod tests {
             attempt_id: "ordinary:test".to_string(),
             message: "provider failed".to_string(),
         });
-        assert_eq!(execution.status, "failed");
-        assert_eq!(execution.outcome, "unknown");
-        assert_eq!(execution.failure_class.as_deref(), Some("execution"));
-        assert_eq!(
-            execution.failure_code.as_deref(),
-            Some("runner_execution_failed")
-        );
-        assert!(!execution.quality_eligible);
+        assert_eq!(execution.status(), "failed");
+        assert_eq!(execution.outcome(), "unknown");
+        assert_eq!(execution.failure_class(), Some("execution"));
+        assert_eq!(execution.failure_code(), Some("runner_execution_failed"));
+        assert!(!execution.quality_eligible());
 
         let infrastructure = ordinary_failure_outcome(OrdinaryFailureTransition::Persistence {
             report_path: "runs/test/run-report.json".to_string(),
             message: "database failed".to_string(),
         });
-        assert_eq!(infrastructure.status, "failed");
-        assert_eq!(infrastructure.outcome, "unknown");
+        assert_eq!(infrastructure.status(), "failed");
+        assert_eq!(infrastructure.outcome(), "unknown");
+        assert_eq!(infrastructure.failure_class(), Some("infrastructure"));
         assert_eq!(
-            infrastructure.failure_class.as_deref(),
-            Some("infrastructure")
-        );
-        assert_eq!(
-            infrastructure.failure_code.as_deref(),
+            infrastructure.failure_code(),
             Some("run_persistence_failed")
         );
-        assert!(!infrastructure.quality_eligible);
+        assert!(!infrastructure.quality_eligible());
     }
 }

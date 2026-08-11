@@ -373,42 +373,8 @@ fn harbor_terminal_outcome(
     use crate::run_store::ledger::{ScoreFields, TerminalOutcome, UsageFields};
 
     let finished_at = now_rfc3339();
-    let observed_harness_version = harbor_version.map(str::to_string);
-    let mut outcome = TerminalOutcome {
-        status: "completed".to_string(),
-        outcome: if result.passed == Some(true) {
-            "pass".to_string()
-        } else {
-            "fail".to_string()
-        },
-        quality_eligible: result.passed.is_some(),
-        observed_model_provider: None,
-        observed_model_name: None,
-        observed_reasoning_effort: config
-            .agent_kwargs
-            .get("reasoning_effort")
-            .or_else(|| config.agent_kwargs.get("thinking"))
-            .cloned(),
-        observed_harness_name: Some(config.agent.clone()),
-        observed_harness_version,
-        observed_composition: config.agent_kwargs.get("composition").cloned(),
-        score: ScoreFields {
-            metric: result.passed.map(|_| "harbor_reward".to_string()),
-            successes: result.passed.map(u64::from),
-            sample_size: result.passed.map(|_| 1),
-            point: result.reward,
-            ..ScoreFields::default()
-        },
-        usage: UsageFields {
-            latency_ms: Some(result.latency_ms),
-            ..UsageFields::default()
-        },
-        started_at: Some(started_at.to_string()),
-        finished_at: Some(finished_at),
-        artifacts: harbor_artifact_paths(out, result)?,
-        ..TerminalOutcome::default()
-    };
-    if let Some(failure) = result.reliability_failure.as_ref() {
+    let artifacts = harbor_artifact_paths(out, result)?;
+    let mut outcome = if let Some(failure) = result.reliability_failure.as_ref() {
         let code = failure
             .get("code")
             .and_then(serde_json::Value::as_str)
@@ -420,19 +386,51 @@ fn harbor_terminal_outcome(
             .get("retryable")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(policy.retryable);
-        outcome.status =
-            if crucible_core::harbor_reliability_is_runtime(policy.class, policy.code, retryable) {
-                "failed".to_string()
-            } else {
-                "invalid".to_string()
-            };
-        outcome.outcome = "unknown".to_string();
-        outcome.quality_eligible = false;
-        outcome.failure_class = Some(policy.class.to_string());
-        outcome.failure_code = Some(policy.code.to_string());
-        outcome.retryable = Some(retryable);
-        outcome.score = ScoreFields::default();
-    }
+        if crucible_core::harbor_reliability_is_runtime(policy.class, policy.code, retryable) {
+            TerminalOutcome::failed(
+                policy.class.to_string(),
+                policy.code.to_string(),
+                Some(retryable),
+            )?
+        } else {
+            TerminalOutcome::invalid(
+                policy.class.to_string(),
+                policy.code.to_string(),
+                Some(retryable),
+            )?
+        }
+    } else {
+        let passed = result
+            .passed
+            .context("completed Harbor task requires a pass result")?;
+        let score = ScoreFields {
+            metric: Some("harbor_reward".to_string()),
+            successes: Some(u64::from(passed)),
+            sample_size: Some(1),
+            point: result.reward,
+            ..ScoreFields::default()
+        };
+        if passed {
+            TerminalOutcome::completed_pass(score, true)?
+        } else {
+            TerminalOutcome::completed_fail(score, true)?
+        }
+    };
+    outcome.observed_reasoning_effort = config
+        .agent_kwargs
+        .get("reasoning_effort")
+        .or_else(|| config.agent_kwargs.get("thinking"))
+        .cloned();
+    outcome.observed_harness_name = Some(config.agent.clone());
+    outcome.observed_harness_version = harbor_version.map(str::to_string);
+    outcome.observed_composition = config.agent_kwargs.get("composition").cloned();
+    outcome.usage = UsageFields {
+        latency_ms: Some(result.latency_ms),
+        ..UsageFields::default()
+    };
+    outcome.started_at = Some(started_at.to_string());
+    outcome.finished_at = Some(finished_at);
+    outcome.artifacts = artifacts;
     Ok(outcome)
 }
 
@@ -671,7 +669,8 @@ mod tests {
     fn declared_artifacts_must_exist_and_stay_under_output() {
         let root = scratch("artifact-boundary");
         let mut result = completed_result(&harbor_task("task"));
-        result.artifacts = vec![root.join("missing.txt").display().to_string()];
+        let missing_paths = vec![root.join("missing.txt").display().to_string()];
+        result.artifacts = missing_paths;
         let missing =
             harbor_artifact_paths(&root, &result).expect_err("missing declared artifact must fail");
         assert!(missing
@@ -680,10 +679,13 @@ mod tests {
 
         let outside = root.with_file_name("crucible-harbor-ledger-adapter-outside");
         std::fs::write(&outside, "outside").expect("outside artifact");
-        result.artifacts = vec![outside.display().to_string()];
-        let escaping = harbor_artifact_paths(&root, &result)
+        let outside_paths = vec![outside.display().to_string()];
+        result.artifacts = outside_paths;
+        let outside_error = harbor_artifact_paths(&root, &result)
             .expect_err("escaping declared artifact must fail");
-        assert!(escaping.to_string().contains("outside run output root"));
+        assert!(outside_error
+            .to_string()
+            .contains("outside run output root"));
         let _ = std::fs::remove_file(outside);
     }
 }

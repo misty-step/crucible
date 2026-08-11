@@ -14,71 +14,121 @@ fn system_prompt_changes_definition_digest() {
     );
 }
 #[test]
-fn terminal_validation_rejects_missing_failures_and_invalid_scores() {
-    let missing_failure = TerminalOutcome {
-        status: "failed".to_string(),
-        outcome: "unknown".to_string(),
-        ..TerminalOutcome::default()
+fn terminal_deserialization_rejects_invalid_state_combinations() {
+    let error = |value| {
+        serde_json::from_value::<TerminalOutcome>(value)
+            .unwrap_err()
+            .to_string()
     };
-    assert!(validate_terminal(&missing_failure)
-        .unwrap_err()
-        .to_string()
-        .contains("failure class and code"));
-    let mut denominator = missing_failure.clone();
-    denominator.failure_class = Some("provider".to_string());
-    denominator.failure_code = Some("timeout".to_string());
-    denominator.score.successes = Some(1);
-    denominator.score.sample_size = Some(1);
-    assert!(validate_terminal(&denominator)
-        .unwrap_err()
-        .to_string()
-        .contains("must not carry score fields"));
-    let mut failure_metadata = TerminalOutcome {
-        status: "completed".to_string(),
-        outcome: "pass".to_string(),
-        quality_eligible: true,
-        score: ScoreFields {
+    assert!(error(serde_json::json!({
+        "status": "",
+        "outcome": "unknown",
+        "quality_eligible": false
+    }))
+    .contains("terminal status"));
+    assert!(error(serde_json::json!({
+        "status": "completed",
+        "outcome": "pass",
+        "quality_eligible": false
+    }))
+    .contains("positive sample_size and point"));
+    assert!(error(serde_json::json!({
+        "status": "failed",
+        "outcome": "unknown",
+        "quality_eligible": false
+    }))
+    .contains("failure class and code"));
+    assert!(error(serde_json::json!({
+        "status": "failed",
+        "outcome": "unknown",
+        "quality_eligible": false,
+        "failure_class": "provider",
+        "failure_code": "timeout",
+        "score": {"successes": 1, "sample_size": 1}
+    }))
+    .contains("must not carry score fields"));
+    assert!(error(serde_json::json!({
+        "status": "completed",
+        "outcome": "pass",
+        "quality_eligible": true,
+        "failure_class": "provider",
+        "score": {"successes": 1, "sample_size": 1, "point": 1.0}
+    }))
+    .contains("failure metadata"));
+    assert!(error(serde_json::json!({
+        "status": "completed",
+        "outcome": "fail",
+        "quality_eligible": false,
+        "score": {"successes": 2, "sample_size": 1, "point": 1.0}
+    }))
+    .contains("must not exceed"));
+    assert!(error(serde_json::json!({
+        "status": "completed",
+        "outcome": "fail",
+        "quality_eligible": false,
+        "score": {
+            "successes": 1,
+            "sample_size": 1,
+            "point": 1.0,
+            "lower": 0.9,
+            "upper": 0.8,
+            "confidence": 0.95,
+            "interval_method": "wilson"
+        }
+    }))
+    .contains("lower bound"));
+    assert!(error(serde_json::json!({
+        "status": "completed",
+        "outcome": "fail",
+        "quality_eligible": false,
+        "score": {"successes": 0, "sample_size": 1, "point": 0.0},
+        "usage": {"cost_usd": -0.1}
+    }))
+    .contains("cost_usd"));
+}
+
+#[test]
+fn terminal_constructors_preserve_wire_fields() {
+    let completed = TerminalOutcome::completed_pass(
+        ScoreFields {
             successes: Some(1),
             sample_size: Some(1),
             point: Some(1.0),
             ..ScoreFields::default()
         },
-        ..TerminalOutcome::default()
-    };
-    failure_metadata.failure_class = Some("provider".to_string());
-    assert!(validate_terminal(&failure_metadata)
-        .unwrap_err()
-        .to_string()
-        .contains("failure metadata"));
-    let mut bad_score = TerminalOutcome {
-        status: "completed".to_string(),
-        outcome: "fail".to_string(),
-        score: ScoreFields {
-            successes: Some(2),
-            sample_size: Some(1),
-            point: Some(1.0),
-            ..ScoreFields::default()
-        },
-        ..TerminalOutcome::default()
-    };
-    assert!(validate_terminal(&bad_score)
-        .unwrap_err()
-        .to_string()
-        .contains("must not exceed"));
-    bad_score.score.successes = Some(1);
-    bad_score.score.lower = Some(0.9);
-    bad_score.score.upper = Some(0.8);
-    bad_score.score.confidence = Some(0.95);
-    bad_score.score.interval_method = Some("wilson".to_string());
-    assert!(validate_terminal(&bad_score)
-        .unwrap_err()
-        .to_string()
-        .contains("lower bound"));
-    bad_score.score.lower = Some(0.0);
-    bad_score.score.upper = Some(1.0);
-    bad_score.usage.cost_usd = Some(-0.1);
-    assert!(validate_terminal(&bad_score)
-        .unwrap_err()
-        .to_string()
-        .contains("cost_usd"));
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(completed).unwrap(),
+        serde_json::json!({
+            "status": "completed",
+            "outcome": "pass",
+            "quality_eligible": true,
+            "score": {"successes": 1, "sample_size": 1, "point": 1.0},
+            "usage": {},
+            "artifacts": [],
+            "missing_artifacts": []
+        })
+    );
+
+    let invalid =
+        TerminalOutcome::invalid("provider".to_string(), "timeout".to_string(), Some(true))
+            .unwrap();
+    assert_eq!(
+        serde_json::to_value(invalid).unwrap(),
+        serde_json::json!({
+            "status": "invalid",
+            "outcome": "unknown",
+            "quality_eligible": false,
+            "failure_class": "provider",
+            "failure_code": "timeout",
+            "retryable": true,
+            "score": {},
+            "usage": {},
+            "artifacts": [],
+            "missing_artifacts": []
+        })
+    );
+    assert!(TerminalOutcome::failed(" ".to_string(), "timeout".to_string(), Some(true)).is_err());
 }

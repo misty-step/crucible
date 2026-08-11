@@ -1789,7 +1789,7 @@ fn run_single_spec(
 ) -> Result<RunSpecResponse> {
     let out_dir = resolve_requested_run_out(out, spec_path)?;
     let spec = spec_run::load_spec(spec_path)?;
-    let options = spec_run::RunOptions::default().with_ledger_db_path(db_path);
+    let options = spec_run::RunOptions::default();
     let (report, stored) = spec_run::run_and_persist_loaded_spec(
         db_path,
         &spec,
@@ -1859,7 +1859,6 @@ fn run_controlled_comparison(
             prompt_max_output_units: runner.max_output_units,
             prompt_temperature: runner.temperature,
             prompt_variant: None,
-            ledger_db_path: Some(db_path.to_path_buf()),
         };
         let (report, stored) = spec_run::run_and_persist_loaded_spec(
             db_path,

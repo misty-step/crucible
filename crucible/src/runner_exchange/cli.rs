@@ -204,30 +204,42 @@ pub(crate) fn ledger_registration(
 pub(crate) fn ledger_outcome(
     result: &RunnerExchangeResult,
 ) -> Result<crate::run_store::ledger::TerminalOutcome> {
-    use crate::run_store::ledger::{ArtifactPath, ScoreFields, TerminalOutcome, UsageFields};
+    use crate::run_store::ledger::{ArtifactPath, TerminalOutcome, UsageFields};
 
-    let (status, outcome, quality_eligible) = match result.status {
-        ExchangeStatus::Success => ("completed", "unknown", false),
-        ExchangeStatus::Timeout | ExchangeStatus::ExecutionError => ("failed", "unknown", false),
-        ExchangeStatus::Refused | ExchangeStatus::MalformedOutput => ("invalid", "unknown", false),
+    let mut outcome = match result.status {
+        ExchangeStatus::Success => TerminalOutcome::completed_unknown(),
+        status => {
+            let error = result
+                .error
+                .as_ref()
+                .context("non-completed attempts require failure class and code")?;
+            let failure_class = match status {
+                ExchangeStatus::Refused => "refused",
+                ExchangeStatus::Timeout => "timeout",
+                ExchangeStatus::MalformedOutput => "malformed_output",
+                ExchangeStatus::ExecutionError => "execution_error",
+                ExchangeStatus::Success => unreachable!(),
+            }
+            .to_string();
+            match status {
+                ExchangeStatus::Timeout | ExchangeStatus::ExecutionError => {
+                    TerminalOutcome::failed(
+                        failure_class,
+                        error.code.clone(),
+                        Some(error.retryable),
+                    )?
+                }
+                ExchangeStatus::Refused | ExchangeStatus::MalformedOutput => {
+                    TerminalOutcome::invalid(
+                        failure_class,
+                        error.code.clone(),
+                        Some(error.retryable),
+                    )?
+                }
+                ExchangeStatus::Success => unreachable!(),
+            }
+        }
     };
-    let (failure_class, failure_code, retryable) =
-        result.error.as_ref().map_or((None, None, None), |error| {
-            (
-                Some(
-                    match result.status {
-                        ExchangeStatus::Refused => "refused",
-                        ExchangeStatus::Timeout => "timeout",
-                        ExchangeStatus::MalformedOutput => "malformed_output",
-                        ExchangeStatus::ExecutionError => "execution_error",
-                        ExchangeStatus::Success => "error",
-                    }
-                    .to_string(),
-                ),
-                Some(error.code.clone()),
-                Some(error.retryable),
-            )
-        });
     let (observed_model_provider, observed_model_name) = result
         .provenance
         .response_model
@@ -251,57 +263,45 @@ pub(crate) fn ledger_outcome(
         "Runner Exchange result envelope",
     )?
     .0;
-    Ok(TerminalOutcome {
-        status: status.to_string(),
-        outcome: outcome.to_string(),
-        quality_eligible,
-        failure_class,
-        failure_code,
-        retryable,
-        observed_model_provider,
-        observed_model_name,
-        observed_reasoning_effort: result
-            .candidate
-            .reasoning_effort
-            .clone()
-            .filter(|value| !value.is_empty()),
-        observed_harness_name: Some(result.candidate.harness.clone()),
-        observed_harness_version: Some(result.candidate.harness_version.clone()),
-        observed_composition,
-        judge_calibration_status: None,
-        score: ScoreFields::default(),
-        usage: result
-            .usage
-            .as_ref()
-            .map_or_else(UsageFields::default, |usage| {
-                let input = usage.input_tokens;
-                let cache = usage.cache_tokens;
-                let output = usage.output_tokens;
-                UsageFields {
-                    input_tokens: input,
-                    cache_tokens: cache,
-                    output_tokens: output,
-                    cost_usd: usage.cost_usd,
-                    latency_ms: Some(usage.latency_ms),
-                }
-            }),
-        decision: None,
-        started_at: Some(result.provenance.started_at.clone()),
-        finished_at: Some(result.provenance.finished_at.clone()),
-        result_envelope: Some(result_envelope),
-        artifacts: result
-            .evidence
-            .iter()
-            .map(|evidence| ArtifactPath {
-                kind: evidence.kind.clone(),
-                path: PathBuf::from(&evidence.path),
-                expected_sha256: Some(evidence.sha256.clone()),
-                media_type: Some(evidence.media_type.clone()),
-                required: true,
-            })
-            .collect(),
-        missing_artifacts: Vec::new(),
-    })
+    outcome.observed_model_provider = observed_model_provider;
+    outcome.observed_model_name = observed_model_name;
+    outcome.observed_reasoning_effort = result
+        .candidate
+        .reasoning_effort
+        .clone()
+        .filter(|value| !value.is_empty());
+    outcome.observed_harness_name = Some(result.candidate.harness.clone());
+    outcome.observed_harness_version = Some(result.candidate.harness_version.clone());
+    outcome.observed_composition = observed_composition;
+    outcome.usage = result
+        .usage
+        .as_ref()
+        .map_or_else(UsageFields::default, |usage| {
+            let (input, cache, output) =
+                (usage.input_tokens, usage.cache_tokens, usage.output_tokens);
+            UsageFields {
+                input_tokens: input,
+                cache_tokens: cache,
+                output_tokens: output,
+                cost_usd: usage.cost_usd,
+                latency_ms: Some(usage.latency_ms),
+            }
+        });
+    outcome.started_at = Some(result.provenance.started_at.clone());
+    outcome.finished_at = Some(result.provenance.finished_at.clone());
+    outcome.result_envelope = Some(result_envelope);
+    outcome.artifacts = result
+        .evidence
+        .iter()
+        .map(|evidence| ArtifactPath {
+            kind: evidence.kind.clone(),
+            path: PathBuf::from(&evidence.path),
+            expected_sha256: Some(evidence.sha256.clone()),
+            media_type: Some(evidence.media_type.clone()),
+            required: true,
+        })
+        .collect();
+    Ok(outcome)
 }
 /// Finalize canonical request/result data and project compatibility atomically.
 pub(crate) fn finalize_and_project(

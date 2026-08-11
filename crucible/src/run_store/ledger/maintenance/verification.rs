@@ -8,7 +8,9 @@ use rusqlite::{params, Connection};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::super::artifacts::{artifacts_root, resolve_object, scan_cas_objects_no_follow};
+use super::super::artifacts::{
+    artifacts_root, media_types_compatible, resolve_object, scan_cas_objects_no_follow,
+};
 #[cfg(target_os = "linux")]
 use super::super::artifacts::{resolve_open_object, scan_open_cas_objects_no_follow};
 use super::super::model::{
@@ -165,16 +167,44 @@ fn verify_registered_projection(
     outcome: &str,
     quality_eligible: bool,
     envelope: &AttemptRecordEnvelope,
-    actual_terminal: Option<&TerminalOutcome>,
+    actual_projection: Option<&Value>,
     actual_artifacts: &[ArtifactReference],
     findings: &mut Vec<String>,
 ) {
-    let expected_terminal = TerminalOutcome {
-        status: "registered".to_string(),
-        outcome: "unknown".to_string(),
-        quality_eligible: false,
-        ..TerminalOutcome::default()
-    };
+    let expected_projection = serde_json::json!({
+        "status": "registered",
+        "outcome": "unknown",
+        "quality_eligible": false,
+        "failure_class": null,
+        "failure_code": null,
+        "retryable": null,
+        "observed_model_provider": null,
+        "observed_model_name": null,
+        "observed_reasoning_effort": null,
+        "observed_harness_name": null,
+        "observed_harness_version": null,
+        "observed_composition": null,
+        "score": {
+            "metric": null,
+            "successes": null,
+            "sample_size": null,
+            "point": null,
+            "lower": null,
+            "upper": null,
+            "confidence": null,
+            "interval_method": null
+        },
+        "usage": {
+            "input_tokens": null,
+            "cache_tokens": null,
+            "output_tokens": null,
+            "cost_usd": null,
+            "latency_ms": null
+        },
+        "decision": null,
+        "started_at": null,
+        "finished_at": null
+    });
     let invalid = outcome != "unknown"
         || quality_eligible
         || envelope.status.as_deref() != Some("registered")
@@ -182,7 +212,7 @@ fn verify_registered_projection(
         || envelope.quality_eligible != Some(false)
         || envelope.terminal.is_some()
         || !envelope.artifacts.is_empty()
-        || actual_terminal != Some(&expected_terminal)
+        || actual_projection != Some(&expected_projection)
         || !actual_artifacts.is_empty();
     if invalid {
         findings.push(format!(
@@ -190,6 +220,37 @@ fn verify_registered_projection(
         ));
     }
 }
+
+fn terminal_projection_matches(actual: &TerminalOutcome, expected: &TerminalOutcome) -> bool {
+    actual.status() == expected.status()
+        && actual.outcome() == expected.outcome()
+        && actual.quality_eligible() == expected.quality_eligible()
+        && actual.failure_class() == expected.failure_class()
+        && actual.failure_code() == expected.failure_code()
+        && actual.retryable() == expected.retryable()
+        && actual.observed_model_provider == expected.observed_model_provider
+        && actual.observed_model_name == expected.observed_model_name
+        && actual.observed_reasoning_effort == expected.observed_reasoning_effort
+        && actual.observed_harness_name == expected.observed_harness_name
+        && actual.observed_harness_version == expected.observed_harness_version
+        && actual.observed_composition == expected.observed_composition
+        && actual.score() == expected.score()
+        && actual.usage == expected.usage
+        && actual.decision == expected.decision
+        && actual.started_at == expected.started_at
+        && actual.finished_at == expected.finished_at
+}
+
+fn artifact_projection_matches(actual: &ArtifactReference, expected: &ArtifactReference) -> bool {
+    actual.kind == expected.kind
+        && actual.sha256 == expected.sha256
+        && actual.size_bytes == expected.size_bytes
+        && media_types_compatible(&actual.media_type, &expected.media_type)
+        && actual.cas_uri == expected.cas_uri
+        && actual.source_name == expected.source_name
+        && actual.required == expected.required
+}
+
 fn logical_corruptions(conn: &Connection) -> Result<Vec<String>> {
     let mut findings = Vec::new();
     let mut definitions = conn.prepare(
@@ -437,8 +498,7 @@ fn logical_corruptions(conn: &Connection) -> Result<Vec<String>> {
             ));
         }
 
-        let actual_terminal: Option<TerminalOutcome> = match serde_json::from_str(&projection_json)
-        {
+        let actual_projection: Option<Value> = match serde_json::from_str(&projection_json) {
             Ok(value) => Some(value),
             Err(error) => {
                 findings.push(format!(
@@ -456,23 +516,30 @@ fn logical_corruptions(conn: &Connection) -> Result<Vec<String>> {
                     "attempt {attempt_id}: terminal record contains a flat projection"
                 ));
             }
+            let actual_terminal = actual_projection.as_ref().and_then(|projection| {
+                match serde_json::from_value::<TerminalOutcome>(projection.clone()) {
+                    Ok(value) => Some(value),
+                    Err(error) => {
+                        findings.push(format!(
+                            "attempt {attempt_id}: invalid stored projection: {error:#}"
+                        ));
+                        None
+                    }
+                }
+            });
             if let Some(expected_terminal) = envelope.terminal.as_ref() {
                 if let Err(error) = validate_terminal(expected_terminal) {
                     findings.push(format!(
                         "attempt {attempt_id}: invalid terminal projection: {error:#}"
                     ));
                 }
-                if let Some(mut actual_terminal) = actual_terminal.clone() {
-                    actual_terminal.artifacts = expected_terminal.artifacts.clone();
-                    actual_terminal.judge_calibration_status =
-                        expected_terminal.judge_calibration_status.clone();
-                    actual_terminal.missing_artifacts = expected_terminal.missing_artifacts.clone();
-                    actual_terminal.result_envelope = expected_terminal.result_envelope.clone();
-                    if actual_terminal != *expected_terminal {
-                        findings.push(format!(
-                            "attempt {attempt_id}: terminal projection does not match record JSON"
-                        ));
-                    }
+                if actual_terminal
+                    .as_ref()
+                    .is_some_and(|actual| !terminal_projection_matches(actual, expected_terminal))
+                {
+                    findings.push(format!(
+                        "attempt {attempt_id}: terminal projection does not match record JSON"
+                    ));
                 }
             } else {
                 findings.push(format!(
@@ -491,20 +558,23 @@ fn logical_corruptions(conn: &Connection) -> Result<Vec<String>> {
                 Vec::new()
             }
         };
-        let artifact_key = |artifact: &ArtifactReference| {
-            (
-                artifact.kind.clone(),
-                artifact.sha256.clone(),
-                artifact.source_name.clone(),
-                artifact.size_bytes,
-                artifact.media_type.clone(),
-                artifact.cas_uri.clone(),
-                artifact.required,
-            )
+        let artifact_order = |left: &ArtifactReference, right: &ArtifactReference| {
+            left.kind
+                .cmp(&right.kind)
+                .then_with(|| left.sha256.cmp(&right.sha256))
+                .then_with(|| left.source_name.cmp(&right.source_name))
+                .then_with(|| left.size_bytes.cmp(&right.size_bytes))
+                .then_with(|| left.cas_uri.cmp(&right.cas_uri))
+                .then_with(|| left.required.cmp(&right.required))
         };
-        expected_artifacts.sort_by_key(artifact_key);
-        actual_artifacts.sort_by_key(artifact_key);
-        if actual_artifacts != expected_artifacts {
+        expected_artifacts.sort_by(artifact_order);
+        actual_artifacts.sort_by(artifact_order);
+        if actual_artifacts.len() != expected_artifacts.len()
+            || actual_artifacts
+                .iter()
+                .zip(&expected_artifacts)
+                .any(|(actual, expected)| !artifact_projection_matches(actual, expected))
+        {
             findings.push(format!(
                 "attempt {attempt_id}: linked artifact set does not match record JSON"
             ));
@@ -515,7 +585,7 @@ fn logical_corruptions(conn: &Connection) -> Result<Vec<String>> {
                 &outcome,
                 quality_eligible,
                 &envelope,
-                actual_terminal.as_ref(),
+                actual_projection.as_ref(),
                 &actual_artifacts,
                 &mut findings,
             );

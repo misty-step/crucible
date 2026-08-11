@@ -39,14 +39,12 @@ fn direct_harbor_runtime_reliability_is_failed() {
         detail: serde_json::Value::Null,
     });
 
-    let outcome = direct_harbor_outcome(&request, &result, &receipt, Vec::new());
-    assert_eq!(outcome.status, "failed");
-    assert_eq!(outcome.failure_class.as_deref(), Some("harness"));
-    assert_eq!(
-        outcome.failure_code.as_deref(),
-        Some("harbor_execution_failed")
-    );
-    assert_eq!(outcome.retryable, Some(true));
+    let outcome = direct_harbor_outcome(&request, &result, &receipt, Vec::new())
+        .expect("valid direct Harbor outcome");
+    assert_eq!(outcome.status(), "failed");
+    assert_eq!(outcome.failure_class(), Some("harness"));
+    assert_eq!(outcome.failure_code(), Some("harbor_execution_failed"));
+    assert_eq!(outcome.retryable(), Some(true));
 }
 
 #[test]
@@ -63,12 +61,10 @@ fn direct_harbor_non_runtime_reliability_is_invalid() {
         detail: serde_json::Value::Null,
     });
 
-    let outcome = direct_harbor_outcome(&request, &result, &receipt, Vec::new());
-    assert_eq!(outcome.status, "invalid");
-    assert_eq!(outcome.failure_class.as_deref(), Some("scope"));
-    assert_eq!(
-        outcome.failure_code.as_deref(),
-        Some("confinement_violation")
-    );
-    assert_eq!(outcome.retryable, Some(false));
+    let outcome = direct_harbor_outcome(&request, &result, &receipt, Vec::new())
+        .expect("valid direct Harbor outcome");
+    assert_eq!(outcome.status(), "invalid");
+    assert_eq!(outcome.failure_class(), Some("scope"));
+    assert_eq!(outcome.failure_code(), Some("confinement_violation"));
+    assert_eq!(outcome.retryable(), Some(false));
 }

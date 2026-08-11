@@ -5,6 +5,8 @@ use crate::run_store::ledger::maintenance::backup::backup;
 use crate::run_store::ledger::maintenance::restore_validation::load_backup;
 use crate::run_store::ledger::maintenance::verification::verify;
 use crate::run_store::ledger::tests::{completed, registration, scratch};
+#[cfg(target_os = "linux")]
+use rusqlite::Connection;
 use std::fs;
 
 #[cfg(not(target_os = "linux"))]
@@ -302,17 +304,20 @@ fn restore_retries_owned_stage_directory_collision_without_removing_it() {
         &backup_dir,
         &db_target,
         &artifacts_target,
-        |db_stage, _| {
-            if first {
-                fs::create_dir(db_stage).unwrap();
-                fs::write(db_stage.join("owner"), b"preexisting").unwrap();
-                collision = Some(db_stage.to_path_buf());
-                first = false;
-            }
-        },
-        |_| {},
-        || {},
-        || {},
+        (
+            |db_stage, _| {
+                if first {
+                    fs::create_dir(db_stage).unwrap();
+                    fs::write(db_stage.join("owner"), b"preexisting").unwrap();
+                    collision = Some(db_stage.to_path_buf());
+                    first = false;
+                }
+            },
+            |_| {},
+            || {},
+            || {},
+            || {},
+        ),
     )
     .unwrap();
 
@@ -341,17 +346,20 @@ fn restore_refuses_stage_symlink_and_preserves_its_victim() {
         &backup_dir,
         &db_target,
         &artifacts_target,
-        |db_stage, artifacts_stage| {
-            if first {
-                std::os::unix::fs::symlink(&victim, artifacts_stage).unwrap();
-                created_db_stage = Some(db_stage.to_path_buf());
-                collision = Some(artifacts_stage.to_path_buf());
-                first = false;
-            }
-        },
-        |_| {},
-        || {},
-        || {},
+        (
+            |db_stage, artifacts_stage| {
+                if first {
+                    std::os::unix::fs::symlink(&victim, artifacts_stage).unwrap();
+                    created_db_stage = Some(db_stage.to_path_buf());
+                    collision = Some(artifacts_stage.to_path_buf());
+                    first = false;
+                }
+            },
+            |_| {},
+            || {},
+            || {},
+            || {},
+        ),
     )
     .unwrap_err();
 
@@ -378,10 +386,13 @@ fn restore_rejects_staged_database_manifest_mismatch() {
         &backup_dir,
         &db_target,
         &artifacts_target,
-        |_, _| {},
-        |staged_db| fs::write(staged_db, b"corrupt staged database").unwrap(),
-        || {},
-        || {},
+        (
+            |_, _| {},
+            |staged_db| fs::write(staged_db, b"corrupt staged database").unwrap(),
+            || {},
+            || {},
+            || {},
+        ),
     )
     .unwrap_err();
 
@@ -402,15 +413,72 @@ fn restore_install_race_preserves_concurrent_database_winner() {
         &backup_dir,
         &db_target,
         &artifacts_target,
-        |_, _| {},
-        |_| {},
-        || fs::write(&db_target, b"concurrent winner").unwrap(),
-        || {},
+        (
+            |_, _| {},
+            |_| {},
+            || fs::write(&db_target, b"concurrent winner").unwrap(),
+            || {},
+            || {},
+        ),
     )
     .unwrap_err();
 
     assert!(format!("{error:#}").contains("installing restored database"));
     assert_eq!(fs::read(&db_target).unwrap(), b"concurrent winner");
+    assert!(artifacts_target.is_dir());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn restore_rejects_journal_created_after_install_before_final_validation() {
+    let (root, backup_dir, _) = restore_fixture("restore-final-sidecar-race");
+    let restored = root.join("restored");
+    let db_target = restored.join("ledger.sqlite");
+    let artifacts_target = restored.join("artifacts");
+    let expected_database = fs::read(backup_dir.join("ledger.sqlite")).unwrap();
+    let mut journal_name = db_target.file_name().unwrap().to_os_string();
+    journal_name.push("-journal");
+    let journal = db_target.with_file_name(journal_name);
+    let writer_target = db_target.clone();
+    let writer_journal = journal.clone();
+
+    let error = restore_with_install_hook(
+        &backup_dir,
+        &db_target,
+        &artifacts_target,
+        (
+            |_, _| {},
+            |_| {},
+            || {},
+            || {},
+            move || {
+                let connection = Connection::open(&writer_target).unwrap();
+                connection
+                    .pragma_update(None, "journal_mode", "PERSIST")
+                    .unwrap();
+                connection
+                    .execute_batch(
+                        "BEGIN IMMEDIATE;
+                 UPDATE eval_attempts SET status = 'registered';
+                 ROLLBACK;",
+                    )
+                    .unwrap();
+                drop(connection);
+                assert!(writer_journal.is_file());
+            },
+        ),
+    )
+    .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "restore destination SQLite sidecar {} already exists",
+            journal.display()
+        )
+    );
+    assert_eq!(fs::read(&db_target).unwrap(), expected_database);
+    assert!(journal.is_file());
     assert!(artifacts_target.is_dir());
 }
 #[cfg(target_os = "linux")]
@@ -440,10 +508,13 @@ fn restore_retry_after_crash_between_atomic_artifacts_and_database_finishes() {
             &backup_dir,
             &db_target,
             &artifacts_target,
-            |_, _| {},
-            |_| {},
-            || {},
-            || panic!("simulated restore crash"),
+            (
+                |_, _| {},
+                |_| {},
+                || {},
+                || panic!("simulated restore crash"),
+                || {},
+            ),
         )
     }));
     assert!(interrupted.is_err());
@@ -471,13 +542,16 @@ fn restore_parent_replacement_never_redirects_installation() {
         &backup_dir,
         &db_target,
         &artifacts_target,
-        |_, _| {},
-        |_| {},
-        || {
-            fs::rename(&restored, &displaced).unwrap();
-            std::os::unix::fs::symlink(&victim, &restored).unwrap();
-        },
-        || {},
+        (
+            |_, _| {},
+            |_| {},
+            || {
+                fs::rename(&restored, &displaced).unwrap();
+                std::os::unix::fs::symlink(&victim, &restored).unwrap();
+            },
+            || {},
+            || {},
+        ),
     )
     .unwrap_err();
 

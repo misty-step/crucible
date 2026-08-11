@@ -755,8 +755,7 @@ fn crucible_run(arguments: Value) -> Result<Value> {
         let options = match args.model.as_deref() {
             Some(model) => spec_run::RunOptions::with_prompt_model(model),
             None => spec_run::RunOptions::default(),
-        }
-        .with_ledger_db_path(&db_path);
+        };
         let loaded = spec_run::load_spec(&spec)?;
         spec_run::run_and_persist_loaded_spec(
             &db_path,

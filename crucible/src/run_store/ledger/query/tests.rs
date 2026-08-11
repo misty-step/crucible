@@ -15,14 +15,12 @@ fn list_filters_every_operational_attempt_dimension() {
     failed_registration.identity.attempt_id = "attempt-2".to_string();
     failed_registration.identity.idempotency_key = "key-2".to_string();
     register_attempt(&db, &failed_registration).unwrap();
-    let failed = TerminalOutcome {
-        status: "invalid".to_string(),
-        outcome: "unknown".to_string(),
-        quality_eligible: false,
-        failure_class: Some("infrastructure".to_string()),
-        failure_code: Some("provider_timeout".to_string()),
-        ..TerminalOutcome::default()
-    };
+    let failed = TerminalOutcome::invalid(
+        "infrastructure".to_string(),
+        "provider_timeout".to_string(),
+        None,
+    )
+    .unwrap();
     finalize_attempt(&db, &failed_registration, &failed, &root).unwrap();
 
     let list = list_attempts(

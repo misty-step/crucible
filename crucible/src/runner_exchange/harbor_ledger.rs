@@ -166,7 +166,7 @@ fn direct_harbor_outcome(
     result: &RunnerExchangeResult,
     receipt: &CanonicalTaskReceipt,
     artifacts: Vec<crate::run_store::ledger::ArtifactPath>,
-) -> crate::run_store::ledger::TerminalOutcome {
+) -> Result<crate::run_store::ledger::TerminalOutcome> {
     use crate::run_store::ledger::{ScoreFields, TerminalOutcome, UsageFields};
 
     let (observed_model_provider, observed_model_name) = result
@@ -202,9 +202,8 @@ fn direct_harbor_outcome(
         .usage
         .as_ref()
         .map_or_else(UsageFields::default, |value| {
-            let input = value.input_tokens;
-            let cache = value.cache_tokens;
-            let output = value.output_tokens;
+            let (input, cache, output) =
+                (value.input_tokens, value.cache_tokens, value.output_tokens);
             UsageFields {
                 input_tokens: input,
                 cache_tokens: cache,
@@ -226,61 +225,49 @@ fn direct_harbor_outcome(
                 retryable.unwrap_or(policy.retryable),
             )
         });
-    if receipt.trial_status == "reliability_failure" {
-        return TerminalOutcome {
-            status: if runtime_failure {
-                "failed".to_string()
-            } else {
-                "invalid".to_string()
-            },
-            outcome: "unknown".to_string(),
-            quality_eligible: false,
-            failure_class: receipt.failure_class.clone(),
-            failure_code: receipt.failure_code.clone(),
-            retryable,
-            observed_model_provider,
-            observed_model_name,
-            observed_reasoning_effort: observed_harbor_reasoning_effort(
-                receipt.response_effort_attestation.as_deref(),
-                receipt.provider_effort_resolved.as_deref(),
-            ),
-            observed_harness_name: Some(request.candidate.harness.clone()),
-            observed_harness_version: Some(request.candidate.harness_version.clone()),
-            observed_composition: Some(receipt.composition.clone()),
-            usage,
-            started_at: Some(result.provenance.started_at.clone()),
-            finished_at: Some(result.provenance.finished_at.clone()),
-            artifacts,
-            ..TerminalOutcome::default()
-        };
-    }
-    let passed = receipt.hard_pass == Some(true);
-    TerminalOutcome {
-        status: "completed".to_string(),
-        outcome: if passed { "pass" } else { "fail" }.to_string(),
-        quality_eligible: true,
-        observed_model_provider,
-        observed_model_name,
-        observed_reasoning_effort: observed_harbor_reasoning_effort(
-            receipt.response_effort_attestation.as_deref(),
-            receipt.provider_effort_resolved.as_deref(),
-        ),
-        observed_harness_name: Some(request.candidate.harness.clone()),
-        observed_harness_version: Some(request.candidate.harness_version.clone()),
-        observed_composition: Some(receipt.composition.clone()),
-        score: ScoreFields {
+    let mut outcome = if receipt.trial_status == "reliability_failure" {
+        let failure_class = receipt
+            .failure_class
+            .clone()
+            .context("Harbor reliability failure is missing failure_class")?;
+        let failure_code = receipt
+            .failure_code
+            .clone()
+            .context("Harbor reliability failure is missing failure_code")?;
+        if runtime_failure {
+            TerminalOutcome::failed(failure_class, failure_code, retryable)?
+        } else {
+            TerminalOutcome::invalid(failure_class, failure_code, retryable)?
+        }
+    } else {
+        let passed = receipt.hard_pass == Some(true);
+        let score = ScoreFields {
             metric: Some("hard_pass".to_string()),
             successes: Some(u64::from(passed)),
             sample_size: Some(1),
             point: receipt.task_points,
             ..ScoreFields::default()
-        },
-        usage,
-        started_at: Some(result.provenance.started_at.clone()),
-        finished_at: Some(result.provenance.finished_at.clone()),
-        artifacts,
-        ..TerminalOutcome::default()
-    }
+        };
+        if passed {
+            TerminalOutcome::completed_pass(score, true)?
+        } else {
+            TerminalOutcome::completed_fail(score, true)?
+        }
+    };
+    outcome.observed_model_provider = observed_model_provider;
+    outcome.observed_model_name = observed_model_name;
+    outcome.observed_reasoning_effort = observed_harbor_reasoning_effort(
+        receipt.response_effort_attestation.as_deref(),
+        receipt.provider_effort_resolved.as_deref(),
+    );
+    outcome.observed_harness_name = Some(request.candidate.harness.clone());
+    outcome.observed_harness_version = Some(request.candidate.harness_version.clone());
+    outcome.observed_composition = Some(receipt.composition.clone());
+    outcome.usage = usage;
+    outcome.started_at = Some(result.provenance.started_at.clone());
+    outcome.finished_at = Some(result.provenance.finished_at.clone());
+    outcome.artifacts = artifacts;
+    Ok(outcome)
 }
 
 pub(crate) fn ingest_harbor_files(
@@ -309,7 +296,7 @@ pub(crate) fn ingest_harbor_files(
         &result,
         &prepared.receipt,
     )?;
-    let outcome = direct_harbor_outcome(&request, &result, &prepared.receipt, artifacts);
+    let outcome = direct_harbor_outcome(&request, &result, &prepared.receipt, artifacts)?;
     let prevalidated =
         match crate::run_store::prevalidate_harbor_trial(&options.root, &prepared.receipt) {
             Ok(prevalidated) => Some(prevalidated),
