@@ -1,6 +1,6 @@
 use super::*;
 #[cfg(target_os = "macos")]
-use crate::unix_fs::{metadata_at_no_follow, open_directory_at, remove_at};
+use crate::unix_fs::{c_string, metadata_at_no_follow, open_directory_at, remove_at};
 
 pub(super) fn build_command(
     request: &RunnerExchangeRequest,
@@ -27,6 +27,8 @@ pub(super) fn build_command(
             .saturating_div(1_000)
             .max(1);
         let file_limit_bytes = storage_limit_bytes(request.limits.storage_mb)?;
+        // SAFETY: The post-fork closure calls only fork-safe syscalls, passes initialized
+        // stack `rlimit` pointers, uses current-process IDs, and transfers no ownership.
         unsafe {
             command.pre_exec(move || {
                 if libc::setpgid(0, 0) != 0 {
@@ -243,18 +245,20 @@ fn open_cleanup_root(root: &Path) -> std::io::Result<(std::fs::File, CString, u3
     let name = root.file_name().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "cleanup root has no name")
     })?;
-    let parent_path = CString::new(parent.as_os_str().as_bytes()).map_err(|_| {
+    let parent_path = c_string(parent.as_os_str()).map_err(|_| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "cleanup parent contains NUL",
         )
     })?;
-    let name = CString::new(name.as_bytes()).map_err(|_| {
+    let name = c_string(name).map_err(|_| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "cleanup name contains NUL",
         )
     })?;
+    // SAFETY: `parent_path` is a live NUL-terminated pointer for this call, `open`
+    // retains no pointer, and a successful result is a fresh owned descriptor.
     let fd = unsafe {
         libc::open(
             parent_path.as_ptr(),
@@ -264,6 +268,7 @@ fn open_cleanup_root(root: &Path) -> std::io::Result<(std::fs::File, CString, u3
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: `fd` is a fresh nonnegative descriptor whose ownership transfers here once.
     let parent = unsafe { std::fs::File::from_raw_fd(fd) };
     let parent_mode = parent.metadata()?.permissions().mode() & 0o777;
     Ok((parent, name, parent_mode))
@@ -294,6 +299,8 @@ fn cleanup_entry_at(parent: &std::fs::File, name: &CStr) -> std::io::Result<()> 
         return remove_at(parent, name_os, false);
     }
     const AT_SYMLINK_NOFOLLOW_ANY: libc::c_int = 0x0800;
+    // SAFETY: `parent` owns a valid descriptor, `name` is a live NUL-terminated pointer,
+    // and `fchmodat` retains neither the pointer nor descriptor ownership.
     if unsafe {
         libc::fchmodat(
             parent.as_raw_fd(),
@@ -318,12 +325,17 @@ fn cleanup_entry_at(parent: &std::fs::File, name: &CStr) -> std::io::Result<()> 
         }
         Err(error) => return Err(error),
     };
+    // SAFETY: `directory` owns a valid descriptor, and `dup` creates an independently
+    // owned descriptor without consuming the original.
     let iterator_fd = unsafe { libc::dup(directory.as_raw_fd()) };
     if iterator_fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: `iterator_fd` is a valid owned duplicate; success transfers its ownership
+    // to `stream`, while failure leaves ownership here for the explicit `close`.
     let stream = unsafe { libc::fdopendir(iterator_fd) };
     if stream.is_null() {
+        // SAFETY: `fdopendir` failed, so `iterator_fd` remains owned and is closed once.
         unsafe {
             libc::close(iterator_fd);
         }
@@ -332,10 +344,14 @@ fn cleanup_entry_at(parent: &std::fs::File, name: &CStr) -> std::io::Result<()> 
 
     let mut first_error = None;
     loop {
+        // SAFETY: `stream` is open and exclusively used by this loop; `readdir`
+        // retains ownership and returns storage owned by the stream.
         let entry = unsafe { libc::readdir(stream) };
         if entry.is_null() {
             break;
         }
+        // SAFETY: A nonnull `readdir` result contains an inline NUL-terminated `d_name`;
+        // this borrow ends before the next `readdir` call or `closedir`.
         let child = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
         if child.to_bytes() == b"." || child.to_bytes() == b".." {
             continue;
@@ -344,6 +360,8 @@ fn cleanup_entry_at(parent: &std::fs::File, name: &CStr) -> std::io::Result<()> 
             first_error.get_or_insert(error);
         }
     }
+    // SAFETY: `stream` remains open and owned here; `closedir` consumes it and closes
+    // its transferred duplicate descriptor exactly once.
     unsafe {
         libc::closedir(stream);
     }

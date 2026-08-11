@@ -250,6 +250,8 @@ fn open_restore_target(target: &RestoreTarget, directory: bool) -> Result<Option
 fn target_entry_matches(target: &RestoreTarget, opened: &File) -> Result<bool> {
     let name = component_name(target.name(), "restore target name")?;
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `target.parent` owns a valid descriptor, `name` is a live
+    // NUL-terminated pointer, and `stat` is writable storage initialized only on success.
     if unsafe {
         libc::fstatat(
             target.parent.as_raw_fd(),
@@ -270,6 +272,7 @@ fn target_entry_matches(target: &RestoreTarget, opened: &File) -> Result<bool> {
             )
         });
     }
+    // SAFETY: The successful `fstatat` call initialized every byte of `stat`.
     let stat = unsafe { stat.assume_init() };
     let metadata = opened.metadata()?;
     Ok(stat.st_dev == metadata.dev()

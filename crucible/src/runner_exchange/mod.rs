@@ -6,8 +6,6 @@ use std::ffi::{CStr, CString};
 use std::io::{self, Read, Write};
 #[cfg(target_os = "macos")]
 use std::os::fd::{AsRawFd, FromRawFd};
-#[cfg(target_os = "macos")]
-use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};

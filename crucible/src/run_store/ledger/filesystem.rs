@@ -3,7 +3,7 @@ use std::fs::{File, Metadata, OpenOptions};
 use std::path::{Component, Path};
 
 #[cfg(unix)]
-use crate::unix_fs::metadata_at_no_follow;
+use crate::unix_fs::{self, metadata_at_no_follow};
 #[cfg(unix)]
 pub(super) use crate::unix_fs::{open_directory_at, open_entry_at, open_file_at, remove_at};
 use anyhow::{bail, Context, Result};
@@ -14,8 +14,6 @@ use std::ffi::CStr;
 use std::ffi::CString;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd};
-#[cfg(unix)]
-use std::os::unix::ffi::OsStrExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStringExt;
 #[cfg(unix)]
@@ -62,7 +60,7 @@ pub(super) fn file_identity(metadata: &Metadata) -> FileIdentity {
 
 #[cfg(unix)]
 pub(super) fn c_string(value: &OsStr, field: &str) -> Result<CString> {
-    CString::new(value.as_bytes()).with_context(|| format!("{field} contains NUL"))
+    unix_fs::c_string(value).with_context(|| format!("{field} contains NUL"))
 }
 
 #[cfg(unix)]
@@ -72,12 +70,6 @@ pub(super) fn component_name(name: &OsStr, field: &str) -> Result<CString> {
         bail!("{field} must be one path component")
     }
     c_string(name, field)
-}
-
-#[cfg(unix)]
-fn io_c_string(value: &OsStr) -> std::io::Result<CString> {
-    CString::new(value.as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))
 }
 
 #[cfg(unix)]
@@ -213,7 +205,9 @@ pub(super) fn open_regular_file_beneath(_root: &Path, _relative: &Path) -> std::
 
 #[cfg(unix)]
 pub(super) fn create_file_at(parent: &File, name: &OsStr) -> std::io::Result<File> {
-    let name = io_c_string(name)?;
+    let name = unix_fs::c_string(name)?;
+    // SAFETY: `parent` owns a valid descriptor, `name` is a live NUL-terminated pointer,
+    // and `openat` retains neither the pointer nor descriptor ownership.
     let fd = unsafe {
         libc::openat(
             parent.as_raw_fd(),
@@ -225,6 +219,7 @@ pub(super) fn create_file_at(parent: &File, name: &OsStr) -> std::io::Result<Fil
     if fd < 0 {
         Err(std::io::Error::last_os_error())
     } else {
+        // SAFETY: `fd` is a fresh nonnegative descriptor whose ownership transfers here once.
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 }
@@ -235,7 +230,9 @@ pub(super) fn create_directory_at(
     name: &OsStr,
     mode: libc::mode_t,
 ) -> std::io::Result<()> {
-    let name = io_c_string(name)?;
+    let name = unix_fs::c_string(name)?;
+    // SAFETY: `parent` owns a valid descriptor, `name` is a live NUL-terminated pointer,
+    // and `mkdirat` retains neither the pointer nor descriptor ownership.
     if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), mode) } == 0 {
         Ok(())
     } else {
@@ -250,8 +247,10 @@ pub(super) fn link_at(
     target_parent: &File,
     target_name: &OsStr,
 ) -> std::io::Result<()> {
-    let source_name = io_c_string(source_name)?;
-    let target_name = io_c_string(target_name)?;
+    let source_name = unix_fs::c_string(source_name)?;
+    let target_name = unix_fs::c_string(target_name)?;
+    // SAFETY: Both files own valid directory descriptors, both names are live
+    // NUL-terminated pointers, and `linkat` retains no pointer or descriptor ownership.
     if unsafe {
         libc::linkat(
             source_parent.as_raw_fd(),
@@ -270,6 +269,8 @@ pub(super) fn link_at(
 
 #[cfg(unix)]
 pub(super) fn lock_exclusive(file: &File) -> std::io::Result<()> {
+    // SAFETY: `file` owns a valid descriptor for this call, and `flock` neither
+    // accesses pointers nor changes descriptor ownership.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
         Ok(())
     } else {
@@ -284,8 +285,10 @@ pub(super) fn rename_noreplace_at(
     target_parent: &File,
     target_name: &OsStr,
 ) -> std::io::Result<()> {
-    let source_name = io_c_string(source_name)?;
-    let target_name = io_c_string(target_name)?;
+    let source_name = unix_fs::c_string(source_name)?;
+    let target_name = unix_fs::c_string(target_name)?;
+    // SAFETY: Both files own valid directory descriptors, both names are live
+    // NUL-terminated pointers, and `renameat2` retains no pointer or descriptor ownership.
     if unsafe {
         libc::renameat2(
             source_parent.as_raw_fd(),
@@ -326,13 +329,18 @@ pub(super) fn sync_parent_directory(path: &Path) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 pub(super) fn entry_names(directory: &File) -> std::io::Result<Vec<OsString>> {
+    // SAFETY: `directory` owns a valid descriptor, and `fcntl` creates an independently
+    // owned duplicate without consuming the original descriptor.
     let fd = unsafe { libc::fcntl(directory.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: `fd` is a valid owned duplicate; success transfers its ownership to `stream`,
+    // while failure leaves ownership here for the explicit `close` below.
     let stream = unsafe { libc::fdopendir(fd) };
     if stream.is_null() {
         let error = std::io::Error::last_os_error();
+        // SAFETY: `fdopendir` failed, so `fd` remains owned here and is closed exactly once.
         unsafe {
             libc::close(fd);
         }
@@ -341,22 +349,29 @@ pub(super) fn entry_names(directory: &File) -> std::io::Result<Vec<OsString>> {
 
     let mut names = Vec::new();
     let result = loop {
+        // SAFETY: `__errno_location` returns writable thread-local initialized errno storage.
         unsafe {
             *libc::__errno_location() = 0;
         }
+        // SAFETY: `stream` is open and exclusively used by this loop; `readdir` retains ownership.
         let entry = unsafe { libc::readdir(stream) };
         if entry.is_null() {
+            // SAFETY: `__errno_location` returns readable thread-local initialized errno storage.
             let errno = unsafe { *libc::__errno_location() };
             if errno == 0 {
                 break Ok(names);
             }
             break Err(std::io::Error::from_raw_os_error(errno));
         }
+        // SAFETY: A nonnull `readdir` result contains an inline NUL-terminated `d_name`;
+        // this borrow ends before the next `readdir` call or `closedir`.
         let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
         if name != b"." && name != b".." {
             names.push(OsString::from_vec(name.to_vec()));
         }
     };
+    // SAFETY: `stream` remains open and owned here; `closedir` consumes it and closes
+    // its transferred duplicate descriptor exactly once.
     let close_error = if unsafe { libc::closedir(stream) } == 0 {
         None
     } else {
