@@ -39,7 +39,6 @@ pub struct HarborReliabilityPolicy {
     pub class: &'static str,
     pub stage: &'static str,
     pub retryable: bool,
-    pub quality_eligible: bool,
     pub runtime: bool,
 }
 /// The two outcome classes a completed Harbor process can produce.
@@ -104,7 +103,6 @@ pub fn harbor_reliability_policy(code: &str) -> Option<HarborReliabilityPolicy> 
         class,
         stage,
         retryable,
-        quality_eligible: false,
         runtime,
     })
 }
@@ -115,11 +113,10 @@ pub fn harbor_reliability_policy(code: &str) -> Option<HarborReliabilityPolicy> 
 /// retryability inputs preserve generic ordinary-runner behavior.
 pub fn harbor_reliability_is_runtime(class: &str, code: &str, retryable: bool) -> bool {
     harbor_reliability_policy(code).is_some_and(|policy| policy.runtime)
+        || matches!(code, "spawn_error" | "pipe_capture_error" | "process_exit")
         || matches!(class, "timeout" | "execution" | "runtime")
         || (class == "provider" && retryable)
 }
-
-/// Resolve Harbor's named or sole verifier reward with one bounded policy.
 pub fn harbor_reward(trial: &Value) -> Result<HarborReward, String> {
     let rewards = trial
         .pointer("/verifier_result/rewards")

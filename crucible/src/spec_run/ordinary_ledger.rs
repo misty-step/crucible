@@ -327,22 +327,21 @@ pub(crate) fn run_and_persist_loaded_spec(
             return Err(error);
         }
     };
-    match execution {
-        LoadedSpecExecution::Ordinary(result) => {
-            let result = *result;
+    let ExecutionResult {
+        report,
+        ordinary_outcome,
+    } = execution;
+    match ordinary_outcome {
+        Some(outcome) => {
             let registration = registration
                 .as_ref()
                 .context("ordinary execution completed without its registration")?;
-            let terminal_outcome = terminal_outcome(spec, &result.report, result.outcome)?;
-            let stored = persist_registered_report(
-                db_path,
-                &result.report,
-                registration,
-                &terminal_outcome,
-            )?;
-            Ok((result.report, stored))
+            let terminal_outcome = terminal_outcome(spec, &report, outcome)?;
+            let stored =
+                persist_registered_report(db_path, &report, registration, &terminal_outcome)?;
+            Ok((report, stored))
         }
-        LoadedSpecExecution::Harbor(report) => {
+        None => {
             let stored = persist_native_harbor_aggregate_report(db_path, spec, spec_path, &report)?;
             Ok((report, stored))
         }

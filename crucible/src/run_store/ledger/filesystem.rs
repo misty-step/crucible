@@ -2,6 +2,10 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata, OpenOptions};
 use std::path::{Component, Path};
 
+#[cfg(unix)]
+use crate::unix_fs::metadata_at_no_follow;
+#[cfg(unix)]
+pub(super) use crate::unix_fs::{open_directory_at, open_entry_at, open_file_at, remove_at};
 use anyhow::{bail, Context, Result};
 
 #[cfg(target_os = "linux")]
@@ -78,24 +82,10 @@ fn io_c_string(value: &OsStr) -> std::io::Result<CString> {
 
 #[cfg(unix)]
 pub(super) fn entry_exists_at(parent: &File, name: &OsStr) -> std::io::Result<bool> {
-    let name = io_c_string(name)?;
-    let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
-    if unsafe {
-        libc::fstatat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            metadata.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    } == 0
-    {
-        return Ok(true);
-    }
-    let error = std::io::Error::last_os_error();
-    if error.kind() == std::io::ErrorKind::NotFound {
-        Ok(false)
-    } else {
-        Err(error)
+    match metadata_at_no_follow(parent, name) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -115,24 +105,6 @@ pub(super) fn open_file_no_follow(path: &Path) -> std::io::Result<File> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     options.open(path)
-}
-
-#[cfg(unix)]
-pub(super) fn open_directory_at(parent: &File, name: &OsStr) -> std::io::Result<File> {
-    open_at(
-        parent,
-        name,
-        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-    )
-}
-
-#[cfg(unix)]
-pub(super) fn open_file_at(parent: &File, name: &OsStr) -> std::io::Result<File> {
-    open_at(
-        parent,
-        name,
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-    )
 }
 
 #[cfg(unix)]
@@ -240,33 +212,6 @@ pub(super) fn open_regular_file_beneath(_root: &Path, _relative: &Path) -> std::
 }
 
 #[cfg(unix)]
-pub(super) fn open_entry_at(parent: &File, name: &OsStr, directory: bool) -> std::io::Result<File> {
-    open_at(
-        parent,
-        name,
-        libc::O_RDONLY
-            | libc::O_NOFOLLOW
-            | libc::O_CLOEXEC
-            | if directory {
-                libc::O_DIRECTORY
-            } else {
-                libc::O_NONBLOCK
-            },
-    )
-}
-
-#[cfg(unix)]
-fn open_at(parent: &File, name: &OsStr, flags: libc::c_int) -> std::io::Result<File> {
-    let name = io_c_string(name)?;
-    let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
-    if fd < 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(unsafe { File::from_raw_fd(fd) })
-    }
-}
-
-#[cfg(unix)]
 pub(super) fn create_file_at(parent: &File, name: &OsStr) -> std::io::Result<File> {
     let name = io_c_string(name)?;
     let fd = unsafe {
@@ -351,17 +296,6 @@ pub(super) fn rename_noreplace_at(
         )
     } == 0
     {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-#[cfg(unix)]
-pub(super) fn remove_at(parent: &File, name: &OsStr, directory: bool) -> std::io::Result<()> {
-    let name = io_c_string(name)?;
-    let flags = if directory { libc::AT_REMOVEDIR } else { 0 };
-    if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) } == 0 {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())

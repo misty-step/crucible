@@ -2,7 +2,24 @@ use serde::{Deserialize, Serialize};
 
 mod backup;
 mod recovery;
+#[cfg(target_os = "linux")]
 mod restore;
+#[cfg(not(target_os = "linux"))]
+mod restore {
+    use std::path::Path;
+
+    use anyhow::{bail, Result};
+
+    use super::RestoreReport;
+
+    pub(crate) fn restore(
+        _backup: &Path,
+        _db_path: &Path,
+        _artifacts_root: &Path,
+    ) -> Result<RestoreReport> {
+        bail!("ledger restore is supported only on Linux")
+    }
+}
 #[cfg(target_os = "linux")]
 mod restore_validation;
 mod stale;

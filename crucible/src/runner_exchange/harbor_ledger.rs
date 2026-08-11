@@ -214,26 +214,22 @@ fn direct_harbor_outcome(
         });
     usage.cost_usd = cost_usd;
     let retryable = result.error.as_ref().map(|error| error.retryable);
-    let runtime_failure = receipt
-        .failure_code
-        .as_deref()
-        .and_then(harbor_reliability_policy)
-        .is_some_and(|policy| {
-            crucible_core::harbor_reliability_is_runtime(
-                policy.class,
-                policy.code,
-                retryable.unwrap_or(policy.retryable),
-            )
-        });
+    let failure_class = receipt.failure_class.clone();
+    let failure_code = receipt.failure_code.clone();
+    let runtime_failure = match (failure_class.as_deref(), failure_code.as_deref()) {
+        (Some(class), Some(code)) => {
+            let effective_retryable = retryable.unwrap_or_else(|| {
+                harbor_reliability_policy(code).is_some_and(|policy| policy.retryable)
+            });
+            crucible_core::harbor_reliability_is_runtime(class, code, effective_retryable)
+        }
+        _ => false,
+    };
     let mut outcome = if receipt.trial_status == "reliability_failure" {
-        let failure_class = receipt
-            .failure_class
-            .clone()
-            .context("Harbor reliability failure is missing failure_class")?;
-        let failure_code = receipt
-            .failure_code
-            .clone()
-            .context("Harbor reliability failure is missing failure_code")?;
+        let failure_class =
+            failure_class.context("Harbor reliability failure is missing failure_class")?;
+        let failure_code =
+            failure_code.context("Harbor reliability failure is missing failure_code")?;
         if runtime_failure {
             TerminalOutcome::failed(failure_class, failure_code, retryable)?
         } else {

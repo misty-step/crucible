@@ -151,6 +151,8 @@ mod spec_run;
 mod spec_save;
 #[cfg(test)]
 mod test_fixtures;
+#[cfg(unix)]
+mod unix_fs;
 mod validate;
 
 #[cfg(test)]

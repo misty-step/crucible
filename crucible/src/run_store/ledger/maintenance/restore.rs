@@ -1,54 +1,37 @@
-#[cfg(target_os = "linux")]
 use std::ffi::{OsStr, OsString};
-#[cfg(target_os = "linux")]
 use std::fs::File;
-#[cfg(target_os = "linux")]
 use std::io::ErrorKind;
 use std::io::Write;
-#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
-#[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt;
-#[cfg(target_os = "linux")]
 use std::path::Component;
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "linux")]
 use std::sync::atomic::Ordering;
 
 use anyhow::{bail, Context, Result};
-#[cfg(target_os = "linux")]
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
-#[cfg(target_os = "linux")]
 use super::super::artifacts::{cas_path, copy_cas_object_to_open_directory};
-#[cfg(target_os = "linux")]
 use super::super::filesystem::{
     component_name, create_directory_at, create_file_at, entry_exists_at, file_identity, link_at,
     open_directory, open_directory_at, open_entry_at, open_file_at, open_file_no_follow, remove_at,
     rename_noreplace_at, sync_directory, FileIdentity,
 };
-#[cfg(target_os = "linux")]
 use super::super::model::normalize_digest;
-#[cfg(target_os = "linux")]
 use super::super::CAS_TEMP_COUNTER;
-#[cfg(target_os = "linux")]
 use super::restore_validation::{
     load_backup, restore_report, validate_artifacts_against_manifest,
     validate_database_against_manifest, validate_open_artifacts_against_manifest,
     validate_open_database_against_manifest,
 };
-#[cfg(target_os = "linux")]
 use super::verification::verify_open_cas;
-#[cfg(target_os = "linux")]
 use super::BackupManifest;
 use super::RestoreReport;
 
-#[cfg(target_os = "linux")]
 fn sqlite_fd_path(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
-#[cfg(target_os = "linux")]
 fn absolute_target_path(path: &Path) -> Result<PathBuf> {
     if path
         .components()
@@ -81,14 +64,12 @@ fn absolute_target_path(path: &Path) -> Result<PathBuf> {
     Ok(normalized)
 }
 
-#[cfg(target_os = "linux")]
 struct RestoreTarget {
     display_path: PathBuf,
     parent_path: PathBuf,
     parent: File,
 }
 
-#[cfg(target_os = "linux")]
 impl RestoreTarget {
     fn name(&self) -> &OsStr {
         self.display_path
@@ -158,7 +139,6 @@ impl RestoreTarget {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn prepare_restore_target_with_sync<F>(
     path: &Path,
     create_parents: bool,
@@ -227,14 +207,13 @@ where
     })
 }
 
-#[cfg(target_os = "linux")]
 fn prepare_restore_target(path: &Path, create_parents: bool) -> Result<RestoreTarget> {
     prepare_restore_target_with_sync(path, create_parents, &mut |directory, path| {
         sync_directory(directory, path, "restore")
     })
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 pub(crate) fn create_restore_target_parent_with_sync<F>(path: &Path, mut sync: F) -> Result<()>
 where
     F: FnMut(&Path) -> Result<()>,
@@ -242,7 +221,6 @@ where
     prepare_restore_target_with_sync(path, true, &mut |_, parent| sync(parent)).map(|_| ())
 }
 
-#[cfg(target_os = "linux")]
 fn open_restore_target(target: &RestoreTarget, directory: bool) -> Result<Option<File>> {
     let file = match open_entry_at(&target.parent, target.name(), directory) {
         Ok(file) => file,
@@ -269,7 +247,6 @@ fn open_restore_target(target: &RestoreTarget, directory: bool) -> Result<Option
     Ok(Some(file))
 }
 
-#[cfg(target_os = "linux")]
 fn target_entry_matches(target: &RestoreTarget, opened: &File) -> Result<bool> {
     let name = component_name(target.name(), "restore target name")?;
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -300,7 +277,6 @@ fn target_entry_matches(target: &RestoreTarget, opened: &File) -> Result<bool> {
         && (!metadata.is_file()
             || (stat.st_ctime == metadata.ctime() && stat.st_ctime_nsec == metadata.ctime_nsec())))
 }
-#[cfg(target_os = "linux")]
 fn ensure_target_parent_current(target: &RestoreTarget) -> Result<()> {
     let current = prepare_restore_target(&target.display_path, false)?;
     if file_identity(&current.parent.metadata()?) != file_identity(&target.parent.metadata()?) {
@@ -312,7 +288,6 @@ fn ensure_target_parent_current(target: &RestoreTarget) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn validate_existing_database(
     target: &RestoreTarget,
     manifest: &BackupManifest,
@@ -331,7 +306,6 @@ fn validate_existing_database(
     Ok(Some(file))
 }
 
-#[cfg(target_os = "linux")]
 fn validate_existing_artifacts(
     target: &RestoreTarget,
     manifest: &BackupManifest,
@@ -350,7 +324,6 @@ fn validate_existing_artifacts(
     Ok(Some(directory))
 }
 
-#[cfg(target_os = "linux")]
 fn validate_complete_targets(
     db_target: &RestoreTarget,
     artifacts_target: &RestoreTarget,
@@ -365,7 +338,6 @@ fn validate_complete_targets(
     Ok((database, artifacts))
 }
 
-#[cfg(target_os = "linux")]
 fn final_restore_report(
     backup: &Path,
     db_target: &RestoreTarget,
@@ -401,7 +373,6 @@ fn final_restore_report(
     )
 }
 
-#[cfg(target_os = "linux")]
 struct RestoreInstall<'a> {
     db_stage: &'a File,
     db_name: &'a OsStr,
@@ -412,7 +383,6 @@ struct RestoreInstall<'a> {
     selection: (bool, bool),
 }
 
-#[cfg(target_os = "linux")]
 fn install_staged_restore<F, A>(
     install: RestoreInstall<'_>,
     before_install: F,
@@ -456,7 +426,6 @@ where
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn remove_owned_entry(
     parent: &File,
     parent_path: &Path,
@@ -479,7 +448,6 @@ fn remove_owned_entry(
     }
 }
 
-#[cfg(target_os = "linux")]
 struct OwnedStage {
     path: PathBuf,
     parent_path: PathBuf,
@@ -489,7 +457,7 @@ struct OwnedStage {
     identity: FileIdentity,
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 fn open_owned_stage(path: &Path) -> Result<OwnedStage> {
     let target = prepare_restore_target(path, false)?;
     let directory =
@@ -506,7 +474,6 @@ fn open_owned_stage(path: &Path) -> Result<OwnedStage> {
     })
 }
 
-#[cfg(target_os = "linux")]
 fn cleanup_restore_stages(
     db_stage: &OwnedStage,
     staged_db_name: &OsStr,
@@ -547,7 +514,7 @@ fn cleanup_restore_stages(
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 fn install_restore_targets_selected_inner<F, A>(
     staged_db: &Path,
     staged_artifacts: &Path,
@@ -607,7 +574,7 @@ where
     result
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 pub(crate) fn install_restore_targets_selected_with_hooks<F, A>(
     staged_db: &Path,
     staged_artifacts: &Path,
@@ -632,7 +599,6 @@ where
     )
 }
 
-#[cfg(target_os = "linux")]
 fn create_owned_stage(
     parent: &File,
     parent_path: &Path,
@@ -683,7 +649,6 @@ fn create_owned_stage(
     }))
 }
 
-#[cfg(target_os = "linux")]
 fn allocate_restore_stage_dirs<F: FnMut(&Path, &Path)>(
     db_parent: &File,
     db_parent_path: &Path,
@@ -727,7 +692,6 @@ fn allocate_restore_stage_dirs<F: FnMut(&Path, &Path)>(
     }
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) fn restore_stage_paths(db_parent: &Path, artifacts_parent: &Path) -> (PathBuf, PathBuf) {
     let nonce = CAS_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     (
@@ -742,7 +706,6 @@ pub(crate) fn restore_stage_paths(db_parent: &Path, artifacts_parent: &Path) -> 
     )
 }
 
-#[cfg(target_os = "linux")]
 fn restore_inner<S, C, I, A, V>(
     backup: &Path,
     db_path: &Path,
@@ -898,7 +861,6 @@ where
 }
 
 /// Restore a verified backup into absent targets, or complete a matching partial install.
-#[cfg(target_os = "linux")]
 pub(crate) fn restore(
     backup: &Path,
     db_path: &Path,
@@ -912,16 +874,7 @@ pub(crate) fn restore(
     )
 }
 
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn restore(
-    _backup: &Path,
-    _db_path: &Path,
-    _artifacts_root: &Path,
-) -> Result<RestoreReport> {
-    bail!("ledger restore is supported only on Linux")
-}
-
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 pub(crate) fn restore_with_install_hook<S, C, I, A, V>(
     backup: &Path,
     db_path: &Path,

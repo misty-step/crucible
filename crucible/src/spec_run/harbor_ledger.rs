@@ -380,8 +380,7 @@ fn harbor_terminal_outcome(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("harbor_execution_failed");
         let policy = harbor_reliability_policy(code)
-            .or_else(|| harbor_reliability_policy("harbor_execution_failed"))
-            .expect("Harbor default reliability policy must be supported");
+            .with_context(|| format!("unsupported Harbor reliability code {code:?}"))?;
         let retryable = failure
             .get("retryable")
             .and_then(serde_json::Value::as_bool)

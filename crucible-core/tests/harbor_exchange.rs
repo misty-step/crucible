@@ -251,10 +251,9 @@ fn assert_policy(
             policy.class,
             policy.stage,
             policy.retryable,
-            policy.quality_eligible,
             policy.runtime,
         ),
-        (code, class, stage, retryable, false, runtime),
+        (code, class, stage, retryable, runtime),
         "{code}"
     );
     assert_eq!(

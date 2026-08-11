@@ -27,24 +27,30 @@ fn direct_fixture() -> (
 
 #[test]
 fn direct_harbor_runtime_reliability_is_failed() {
-    let (request, mut result, mut receipt) = direct_fixture();
-    receipt.trial_status = "reliability_failure".to_string();
-    receipt.failure_class = Some("harness".to_string());
-    receipt.failure_stage = Some("run".to_string());
-    receipt.failure_code = Some("harbor_execution_failed".to_string());
-    result.error = Some(crucible_core::ExchangeError {
-        code: "harbor_execution_failed".to_string(),
-        message: "Harbor execution failed".to_string(),
-        retryable: true,
-        detail: serde_json::Value::Null,
-    });
+    for (class, code, retryable) in [
+        ("harness", "harbor_execution_failed", true),
+        ("timeout", "timeout", true),
+        ("harness", "spawn_error", false),
+    ] {
+        let (request, mut result, mut receipt) = direct_fixture();
+        receipt.trial_status = "reliability_failure".to_string();
+        receipt.failure_class = Some(class.to_string());
+        receipt.failure_stage = Some("run".to_string());
+        receipt.failure_code = Some(code.to_string());
+        result.error = Some(crucible_core::ExchangeError {
+            code: code.to_string(),
+            message: format!("{code} failure"),
+            retryable,
+            detail: serde_json::Value::Null,
+        });
 
-    let outcome = direct_harbor_outcome(&request, &result, &receipt, Vec::new())
-        .expect("valid direct Harbor outcome");
-    assert_eq!(outcome.status(), "failed");
-    assert_eq!(outcome.failure_class(), Some("harness"));
-    assert_eq!(outcome.failure_code(), Some("harbor_execution_failed"));
-    assert_eq!(outcome.retryable(), Some(true));
+        let outcome = direct_harbor_outcome(&request, &result, &receipt, Vec::new())
+            .expect("valid direct Harbor outcome");
+        assert_eq!(outcome.status(), "failed", "{code}");
+        assert_eq!(outcome.failure_class(), Some(class), "{code}");
+        assert_eq!(outcome.failure_code(), Some(code), "{code}");
+        assert_eq!(outcome.retryable(), Some(retryable), "{code}");
+    }
 }
 
 #[test]

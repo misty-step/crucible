@@ -29,7 +29,7 @@ pub(crate) fn run(
     let variants = select_variants(&base_spec, requested)?;
     let base_out = match out {
         Some(out) => out.to_path_buf(),
-        None => spec_run::default_output_dir(spec_path)?,
+        None => spec_run::default_output_dir_for_spec(&base_spec, spec_path),
     };
     let prepared = prepare(&base_spec, &base_out, &variants)?;
 

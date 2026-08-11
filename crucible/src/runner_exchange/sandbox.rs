@@ -1,4 +1,7 @@
 use super::*;
+#[cfg(target_os = "macos")]
+use crate::unix_fs::{metadata_at_no_follow, open_directory_at, remove_at};
+
 pub(super) fn build_command(
     request: &RunnerExchangeRequest,
     executable: &Path,
@@ -219,7 +222,7 @@ impl Drop for InvocationArtifacts {
             let _ = self
                 .parent
                 .set_permissions(std::fs::Permissions::from_mode(0o700));
-            let _ = cleanup_entry_at(self.parent.as_raw_fd(), &self.name);
+            let _ = cleanup_entry_at(&self.parent, &self.name);
             let _ = self
                 .parent
                 .set_permissions(std::fs::Permissions::from_mode(self.parent_mode));
@@ -272,58 +275,49 @@ pub(super) fn cleanup_invocation_artifacts(root: &Path) {
         return;
     };
     let _ = parent.set_permissions(std::fs::Permissions::from_mode(0o700));
-    let _ = cleanup_entry_at(parent.as_raw_fd(), &name);
+    let _ = cleanup_entry_at(&parent, &name);
     let _ = parent.set_permissions(std::fs::Permissions::from_mode(parent_mode));
 }
 
 #[cfg(target_os = "macos")]
-fn cleanup_entry_at(parent_fd: libc::c_int, name: &CStr) -> std::io::Result<()> {
+fn cleanup_entry_at(parent: &std::fs::File, name: &CStr) -> std::io::Result<()> {
     // The process group is fully reaped before this cleanup runs, so no runner
     // can replace an entry between classification and permission repair. All
-    // traversal and deletion after repair stays relative to held directory FDs.
-    let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // traversal and deletion after repair stays relative to held directory files.
+    let name_os = std::ffi::OsStr::from_bytes(name.to_bytes());
+    let metadata = match metadata_at_no_follow(parent, name_os) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if metadata.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        return remove_at(parent, name_os, false);
+    }
+    const AT_SYMLINK_NOFOLLOW_ANY: libc::c_int = 0x0800;
     if unsafe {
-        libc::fstatat(
-            parent_fd,
+        libc::fchmodat(
+            parent.as_raw_fd(),
             name.as_ptr(),
-            metadata.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
+            0o700,
+            AT_SYMLINK_NOFOLLOW_ANY,
         )
     } != 0
     {
-        let error = std::io::Error::last_os_error();
-        if error.kind() == std::io::ErrorKind::NotFound {
-            return Ok(());
-        }
-        return Err(error);
-    }
-    let metadata = unsafe { metadata.assume_init() };
-    if metadata.st_mode & libc::S_IFMT != libc::S_IFDIR {
-        return unlink_entry_at(parent_fd, name, 0);
-    }
-    const AT_SYMLINK_NOFOLLOW_ANY: libc::c_int = 0x0800;
-    if unsafe { libc::fchmodat(parent_fd, name.as_ptr(), 0o700, AT_SYMLINK_NOFOLLOW_ANY) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
 
-    let directory_fd = unsafe {
-        libc::openat(
-            parent_fd,
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if directory_fd < 0 {
-        let error = std::io::Error::last_os_error();
-        if matches!(
-            error.raw_os_error(),
-            Some(libc::ELOOP) | Some(libc::ENOTDIR)
-        ) {
-            return unlink_entry_at(parent_fd, name, 0);
+    let directory = match open_directory_at(parent, name_os) {
+        Ok(directory) => directory,
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ELOOP) | Some(libc::ENOTDIR)
+            ) =>
+        {
+            return remove_at(parent, name_os, false);
         }
-        return Err(error);
-    }
-    let directory = unsafe { std::fs::File::from_raw_fd(directory_fd) };
+        Err(error) => return Err(error),
+    };
     let iterator_fd = unsafe { libc::dup(directory.as_raw_fd()) };
     if iterator_fd < 0 {
         return Err(std::io::Error::last_os_error());
@@ -346,7 +340,7 @@ fn cleanup_entry_at(parent_fd: libc::c_int, name: &CStr) -> std::io::Result<()> 
         if child.to_bytes() == b"." || child.to_bytes() == b".." {
             continue;
         }
-        if let Err(error) = cleanup_entry_at(directory.as_raw_fd(), child) {
+        if let Err(error) = cleanup_entry_at(&directory, child) {
             first_error.get_or_insert(error);
         }
     }
@@ -354,19 +348,10 @@ fn cleanup_entry_at(parent_fd: libc::c_int, name: &CStr) -> std::io::Result<()> 
         libc::closedir(stream);
     }
     drop(directory);
-    if let Err(error) = unlink_entry_at(parent_fd, name, libc::AT_REMOVEDIR) {
+    if let Err(error) = remove_at(parent, name_os, true) {
         first_error.get_or_insert(error);
     }
     first_error.map_or(Ok(()), Err)
-}
-
-#[cfg(target_os = "macos")]
-fn unlink_entry_at(parent_fd: libc::c_int, name: &CStr, flags: libc::c_int) -> std::io::Result<()> {
-    if unsafe { libc::unlinkat(parent_fd, name.as_ptr(), flags) } == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]

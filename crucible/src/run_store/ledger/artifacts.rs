@@ -18,6 +18,8 @@ pub(super) use cas::{
 pub(super) use cas::{
     copy_cas_object_to_open_directory, resolve_open_object, scan_open_cas_objects_no_follow,
 };
+#[cfg(target_os = "linux")]
+pub(super) use cas::{open_recovery_root, strict_snapshot_and_remove};
 pub(crate) use cas::{publish_staged_objects, remove_staged_objects, CreatedCasObject};
 
 pub(super) fn media_types_compatible(left: &str, right: &str) -> bool {

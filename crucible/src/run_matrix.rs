@@ -65,7 +65,7 @@ pub(crate) fn run(
     let base_spec = spec_run::load_spec(spec_path)?;
     let base_out = match out {
         Some(out) => out.to_path_buf(),
-        None => spec_run::default_output_dir(spec_path)?,
+        None => spec_run::default_output_dir_for_spec(&base_spec, spec_path),
     };
 
     // Resolve and validate every environment before spending on any model

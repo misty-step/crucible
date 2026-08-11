@@ -91,7 +91,7 @@ pub(super) fn run_agentic_judge(
     runner: &RunnerSpec,
     spec_path: &Path,
     out: &Path,
-) -> anyhow::Result<OrdinaryEvalResult> {
+) -> anyhow::Result<ExecutionResult<EvalReport>> {
     preflight_spec(spec, RunnerKind::AgenticJudge)?;
 
     let CorpusSpec::AgenticJudge { config, tasks } = &runner.corpus else {
@@ -109,7 +109,7 @@ pub(super) fn run_agentic_judge_with_client(
     config: &AgenticJudgeConfig,
     tasks: &[AgenticJudgeTask],
     model_client: &dyn ModelClient,
-) -> anyhow::Result<OrdinaryEvalResult> {
+) -> anyhow::Result<ExecutionResult<EvalReport>> {
     if config.provider != ModelProvider::OpenRouter {
         anyhow::bail!("unsupported agentic judge provider: {:?}", config.provider);
     }
@@ -534,9 +534,9 @@ pub(super) fn run_agentic_judge_with_client(
         Some(_) => (false, "locked"),
         None => (false, "missing"),
     };
-    Ok(ordinary_eval_result(
-        eval,
-        OrdinarySourceOutcome {
+    Ok(ExecutionResult {
+        report: eval,
+        ordinary_outcome: Some(OrdinarySourceOutcome {
             allowed_for_quality,
             observed_model_provider: Some(model_provider_label(config.provider).to_string()),
             observed_model_name: consistent_response_model(
@@ -555,8 +555,8 @@ pub(super) fn run_agentic_judge_with_client(
                 )
             })),
             ..OrdinarySourceOutcome::default()
-        },
-    ))
+        }),
+    })
 }
 
 /// Parse a judge response for the `VERDICT: PASS`/`VERDICT: FAIL`/`VERDICT:
