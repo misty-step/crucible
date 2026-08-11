@@ -97,7 +97,7 @@ fn native_harbor_aggregate_terminal(
     crate::run_store::ledger::TerminalOutcome,
 )> {
     use crate::run_store::ledger::{
-        AttemptIdentity, AttemptRegistration, NormalizedDefinition, RequestedTreatment, UsageFields,
+        AttemptIdentity, AttemptRegistration, NormalizedDefinition, UsageFields,
     };
 
     let runner = spec
@@ -115,29 +115,9 @@ fn native_harbor_aggregate_terminal(
     let report_digest =
         crate::runner_exchange::canonical_json_sha256(report, "native Harbor aggregate report")?;
     let attempt_id = format!("harbor-aggregate:{report_digest}");
-    let reasoning_effort = config
-        .agent_kwargs
-        .get("reasoning_effort")
-        .or_else(|| config.agent_kwargs.get("thinking"))
-        .cloned();
-    let model_provider = config
-        .model
-        .as_deref()
-        .and_then(|model| model.split_once('/'))
-        .map(|(provider, _)| provider.to_string());
-    let requested = serde_json::json!({
-        "runner_kind": "harbor_task",
-        "agent": config.agent,
-        "agent_import_path": config.agent_import_path,
-        "model_name": config.model,
-        "composition": config.agent_kwargs.get("composition"),
-        "reasoning_effort": reasoning_effort,
-        "network_authority": if config.agent_allowed_hosts.is_empty() { "task_manifest" } else { "agent_allowlist" },
-        "agent_allowed_hosts": config.agent_allowed_hosts,
-        "resource_envelope": config.resource_envelope,
-        "harbor_version": super::harbor_runner::REQUIRED_HARBOR_VERSION,
-        "job_timeout_ms": config.job_timeout_ms,
-    });
+    let treatment = super::harbor_ledger::harbor_requested_treatment(config);
+    let model_provider = treatment.model_provider.clone();
+    let reasoning_effort = treatment.reasoning_effort.clone();
     let (source_revision, source_repo) = crate::run_store::git_provenance(spec_path.to_str());
     let registration = AttemptRegistration {
         identity: AttemptIdentity {
@@ -154,15 +134,7 @@ fn native_harbor_aggregate_terminal(
             source_repo,
             source_revision,
         },
-        treatment: RequestedTreatment {
-            model_provider: model_provider.clone(),
-            model_name: config.model.clone(),
-            reasoning_effort: reasoning_effort.clone(),
-            harness_name: Some(config.agent.clone()),
-            harness_version: Some(super::harbor_runner::REQUIRED_HARBOR_VERSION.to_string()),
-            composition: config.agent_kwargs.get("composition").cloned(),
-            requested,
-        },
+        treatment,
         request_envelope: None,
     };
     let outcome =

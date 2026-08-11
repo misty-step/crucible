@@ -20,6 +20,25 @@ fn runner_exchange_definition_excludes_model_and_harness_treatment() {
 }
 
 #[test]
+fn runner_exchange_identity_encoding_does_not_alias_delimited_pairs() {
+    let root = temp_root("ledger-identity-pairs");
+    let mut first = request(&root, "runner.sh");
+    first.provenance.invocation_id = "a:b".to_string();
+    first.exchange_id = "c".to_string();
+    let mut second = first.clone();
+    second.provenance.invocation_id = "a".to_string();
+    second.exchange_id = "b:c".to_string();
+
+    let first = super::ledger_registration(&first).unwrap();
+    let second = super::ledger_registration(&second).unwrap();
+    assert_ne!(first.identity.attempt_id, second.identity.attempt_id);
+    assert_ne!(
+        first.identity.idempotency_key,
+        second.identity.idempotency_key
+    );
+}
+
+#[test]
 fn runner_exchange_runtime_and_invalid_failures_have_distinct_statuses() {
     let root = temp_root("ledger-failure-statuses");
     let request = request(&root, "runner.sh");

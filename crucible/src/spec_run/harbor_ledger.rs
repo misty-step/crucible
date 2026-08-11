@@ -238,12 +238,39 @@ impl NativeHarborLedger {
     }
 }
 
-fn harbor_model_provider(model: Option<&str>) -> Option<String> {
-    model.and_then(|value| {
-        value
-            .split_once('/')
-            .map(|(provider, _)| provider.to_string())
-    })
+pub(super) fn harbor_requested_treatment(
+    config: &HarborRunConfig,
+) -> crate::run_store::ledger::RequestedTreatment {
+    let reasoning_effort = config
+        .agent_kwargs
+        .get("reasoning_effort")
+        .or_else(|| config.agent_kwargs.get("thinking"))
+        .cloned();
+    crate::run_store::ledger::RequestedTreatment {
+        model_provider: config
+            .model
+            .as_deref()
+            .and_then(|model| model.split_once('/'))
+            .map(|(provider, _)| provider.to_string()),
+        model_name: config.model.clone(),
+        reasoning_effort,
+        harness_name: Some(config.agent.clone()),
+        harness_version: Some(REQUIRED_HARBOR_VERSION.to_string()),
+        composition: config.agent_kwargs.get("composition").cloned(),
+        requested: serde_json::json!({
+            "runner_kind": "harbor_task",
+            "agent": config.agent,
+            "agent_import_path": config.agent_import_path,
+            "model_name": config.model,
+            "composition": config.agent_kwargs.get("composition"),
+            "reasoning_effort": config.agent_kwargs.get("reasoning_effort").or_else(|| config.agent_kwargs.get("thinking")),
+            "network_authority": if config.agent_allowed_hosts.is_empty() { "task_manifest" } else { "agent_allowlist" },
+            "agent_allowed_hosts": config.agent_allowed_hosts,
+            "resource_envelope": config.resource_envelope,
+            "harbor_version": REQUIRED_HARBOR_VERSION,
+            "job_timeout_ms": config.job_timeout_ms,
+        }),
+    }
 }
 
 fn harbor_registration(
@@ -253,25 +280,12 @@ fn harbor_registration(
     config: &HarborRunConfig,
     task: &HarborTaskSpec,
 ) -> anyhow::Result<crate::run_store::ledger::AttemptRegistration> {
-    use crate::run_store::ledger::{AttemptIdentity, NormalizedDefinition, RequestedTreatment};
+    use crate::run_store::ledger::{AttemptIdentity, NormalizedDefinition};
 
     let (source_revision, source_repo) = crate::run_store::git_provenance(spec_path.to_str());
 
     let benchmark_id = spec_id(spec, spec_path);
     let definition = serde_json::to_value(spec)?;
-    let requested = serde_json::json!({
-        "runner_kind": "harbor_task",
-        "agent": config.agent,
-        "agent_import_path": config.agent_import_path,
-        "model_name": config.model,
-        "composition": config.agent_kwargs.get("composition"),
-        "reasoning_effort": config.agent_kwargs.get("reasoning_effort").or_else(|| config.agent_kwargs.get("thinking")),
-        "network_authority": if config.agent_allowed_hosts.is_empty() { "task_manifest" } else { "agent_allowlist" },
-        "agent_allowed_hosts": config.agent_allowed_hosts,
-        "resource_envelope": config.resource_envelope,
-        "harbor_version": REQUIRED_HARBOR_VERSION,
-        "job_timeout_ms": config.job_timeout_ms,
-    });
     let attempt_id = format!("harbor:{execution_id}:{benchmark_id}:{}", task.task_id);
     Ok(crate::run_store::ledger::AttemptRegistration {
         identity: AttemptIdentity {
@@ -288,19 +302,7 @@ fn harbor_registration(
             source_repo,
             source_revision,
         },
-        treatment: RequestedTreatment {
-            model_provider: harbor_model_provider(config.model.as_deref()),
-            model_name: config.model.clone(),
-            reasoning_effort: config
-                .agent_kwargs
-                .get("reasoning_effort")
-                .or_else(|| config.agent_kwargs.get("thinking"))
-                .cloned(),
-            harness_name: Some(config.agent.clone()),
-            harness_version: Some(REQUIRED_HARBOR_VERSION.to_string()),
-            composition: config.agent_kwargs.get("composition").cloned(),
-            requested,
-        },
+        treatment: harbor_requested_treatment(config),
         request_envelope: None,
     })
 }

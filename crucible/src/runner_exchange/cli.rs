@@ -154,10 +154,7 @@ pub(crate) fn ledger_registration(
     Ok(AttemptRegistration {
         identity: AttemptIdentity {
             attempt_id: format!("runner_exchange:{identity_hex}"),
-            idempotency_key: format!(
-                "runner_exchange:{}:{}",
-                request.provenance.invocation_id, request.exchange_id
-            ),
+            idempotency_key: format!("runner_exchange:{identity_hex}"),
             source: "runner_exchange".to_string(),
             benchmark_id: eval_id.clone(),
             task_id: Some(request.task_id.clone()),
