@@ -100,7 +100,7 @@ cargo run -p crucible -- author --interactive --out evals/my-eval-v0.json
 Covers `key_recall` (over a Daedalus `trials.jsonl` corpus, `--key-recall-*`
 flags) and `prompt_benchmark` (`--prompt-*` flags, one authored task per
 invocation — hand-edit the `tasks` array or re-run `author` for additional
-tasks). `agentic_judge` authoring is a documented Powder follow-up:
+tasks). `agentic_judge` authoring is a documented candidate follow-up:
 its judge-gaming canary and calibration-probe shape need a richer prompt
 flow than this pass's flag/stdin surface covers well. When no `--grader` is
 named, one canonical grader of the chosen runner's required kind is added
@@ -120,7 +120,7 @@ human to explain an undocumented step.
 `crucible import <adapter> <source>` projects an externally-authored
 eval/benchmark definition into a valid `EvalSpec`, run through the exact same
 validate-then-save gate `crucible author` uses — the missing "import"
-direction `VISION.md` names alongside export (backlog/Powder crucible-026).
+direction `VISION.md` names alongside export (historical work item crucible-026).
 The first (and, for now, only) adapter is `promptfoo`, projecting a
 [Promptfoo](https://promptfoo.dev)-style YAML eval config onto the
 `prompt_benchmark` runner Crucible already owns and executes:
